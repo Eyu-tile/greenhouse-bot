@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import time
+import weakref
 from dataclasses import replace
 from html import escape, unescape
 from pathlib import Path
@@ -77,6 +78,9 @@ CAPTION_LIMIT = 1024
 TEXT_LIMIT = 4096
 MAX_PER_DISH = 50     # more of one dish than this from the app: please call us
 MAX_LINES = 100       # different dishes in one app order
+DB_REFRESH = 30 * 60  # seconds between background reloads of the in-memory database copy
+TG_PER_SECOND = 25        # messages a second, all chats (Telegram allows 30)
+TG_GROUP_PER_MINUTE = 18  # messages a minute into the staff group (Telegram allows 20)
 RECEIPT_HOURS = 3     # a transfer receipt is taken this long after the payment step
 RETRY_PAUSE = 1.0     # seconds before trying a Telegram call again after a network error
 MAX_RETRY_WAIT = 5.0  # longest we wait when Telegram says "too many requests"
@@ -151,7 +155,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
         self._menu_key: tuple | None = None
         self._menu: Menu | None = None
         self._waiter_key: tuple | None = None
-        self._locks: dict[int, asyncio.Lock] = {}  # per customer: their updates and app orders, one at a time
+        # per customer: their updates and app orders, one at a time (a lock nobody holds or waits for is dropped)
+        self._locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
         self.text_block = True  # build_app turns this off in production (see register)
         screens.TZ_HOURS = cfg.tz_offset_hours
         self._sync_waiter()
@@ -200,7 +205,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
             self._waiter_key = key
 
     def _user_lock(self, user_id: int) -> asyncio.Lock:
-        return self._locks.setdefault(user_id, asyncio.Lock())
+        lock = self._locks.get(user_id)
+        if lock is None:
+            lock = self._locks[user_id] = asyncio.Lock()
+        return lock
 
     @staticmethod
     async def _safely(what: str, coro) -> None:
@@ -766,8 +774,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
         s.reset_order()
         self.store.save_session(s)
         # the order is saved: from here on, one failing message must not stop the next
-        await self._safely("order confirmation", self.render(update, ctx, screens.confirmed(m, order, lang)))
-        await self._safely("kitchen ticket", self.post_to_kitchen(ctx, order, receipt, warning))
+        await self.later(("chat", order.id), ("order confirmation", self.render(update, ctx, screens.confirmed(m, order, lang))))
+        await self.later(("group", order.id), ("kitchen ticket", self.post_to_kitchen(ctx, order, receipt, warning)))
         return order
 
     def awaiting_receipt(self, user_id: int) -> dict | None:
@@ -932,8 +940,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
             s.reset_order()
             self.store.save_session(s)
             # saved: the app must get its answer even if Telegram is having a bad moment
-            await self._safely("order confirmation", self.send(ctx, s.chat_id, screens.confirmed(m, order, lang)))
-            await self._safely("kitchen ticket", self.post_to_kitchen(ctx, order))
+            await self.later(("chat", order.id), ("order confirmation", self.send(ctx, s.chat_id, screens.confirmed(m, order, lang))))
+            await self.later(("group", order.id), ("kitchen ticket", self.post_to_kitchen(ctx, order)))
             return self._placed(order)
         if method == "chapa" and self.chapa:
             self._set_pending(s.user_id, None)
@@ -1130,6 +1138,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
     async def post_to_kitchen(self, ctx: Ctx, o: Order, receipt: Message | None = None, warning: str = "") -> None:
         """A new order: to the admins in private (staff.py) and to the staff group as a log. Each step on its
         own, so one failing doesn't keep the order from the others. `warning`: a note for the team (HTML)."""
+        o = self.store.get_order(o.id) or o   # sent a moment later: show it as it is now
         await self._safely("new-order DMs", self.notify_new_order(ctx, o))
         if warning:
             await self._safely("order warning", self.dm(ctx, self.ids_with_role(*MANAGERS), f"<b>{o.code}</b>: {warning}"))
@@ -1453,6 +1462,16 @@ class RestaurantBot(StaffMixin, OpsMixin):
             app.job_queue.run_repeating(self.refresh_menu, interval=minutes * 60, first=1, name="menu-sync")
             app.job_queue.run_once(self.resume_ratings, when=3, name="resume-ratings")
             app.job_queue.run_repeating(self.watchdog, interval=60, first=20, name="watchdog")
+            if hasattr(self.store.conn, "refresh"):   # Turso with a copy in memory: check it against Turso now and then
+                app.job_queue.run_repeating(self.refresh_db_copy, interval=DB_REFRESH, first=DB_REFRESH,
+                                            name="db-copy")
+
+    async def refresh_db_copy(self, ctx: Ctx) -> None:
+        """Reload the in-memory database copy from Turso, in a thread so nothing waits for it."""
+        try:
+            await asyncio.to_thread(self.store.refresh_copy)
+        except Exception as e:
+            log.warning("could not refresh the database copy: %s", e)
 
 
 def _plain(html: str) -> str:
@@ -1479,6 +1498,15 @@ def build_app(cfg: Config | None = None, request=None, sync_menu: bool = True) -
     bot = RestaurantBot(cfg, source, store, waiter)
 
     builder = ApplicationBuilder().token(cfg.bot_token).defaults(Defaults(parse_mode=ParseMode.HTML))
+    if cfg.background_messages:
+        # Queue messages within Telegram's limits (30 a second, 20 a minute into one group) instead of
+        # having them refused at a rush; they go out in the background, so nobody waits for the queue.
+        # Evenly spaced, a little under the limits: a burst allowance would let a rush through at twice
+        # the rate, and a "too many requests" answer pauses every message the bot sends, chats included.
+        from telegram.ext import AIORateLimiter
+        builder = builder.rate_limiter(AIORateLimiter(
+            overall_max_rate=1, overall_time_period=1 / TG_PER_SECOND,
+            group_max_rate=1, group_time_period=60 / TG_GROUP_PER_MINUTE, max_retries=6))
     if cfg.telegram_api_base:
         builder = builder.base_url(cfg.telegram_api_base)
     if request is not None:
@@ -1529,7 +1557,14 @@ def web_app(app: Application):
             except Exception:
                 checked["ok"] = False
             checked["at"] = now
-        return PlainTextResponse("ok") if checked["ok"] else PlainTextResponse("database unreachable", 503)
+        if checked["ok"]:
+            return PlainTextResponse("ok")
+        waiting, age = store.backlog() if hasattr(store, "backlog") else (0, 0)
+        if getattr(getattr(store, "conn", None), "local", None) is not None:
+            # Turso is away but the copy in memory keeps the bot working: a restart now would lose the
+            # changes still waiting, so don't ask Render for one
+            return PlainTextResponse(f"ok (Turso unreachable; {waiting} change(s) waiting {age:.0f}s)")
+        return PlainTextResponse("database unreachable", 503)
 
     import webapp
     return Starlette(routes=[Route("/telegram", telegram, methods=["POST"]),
@@ -1555,12 +1590,22 @@ async def run_webhook(app: Application, cfg: Config) -> None:
     import uvicorn
 
     server = uvicorn.Server(uvicorn.Config(web_app(app), host="0.0.0.0", port=cfg.port, log_level="warning"))
+    # uvicorn stops the web server on SIGTERM (Render's "please stop"), then sends the signal again to
+    # whatever handler was there before: Python's default one would end the process on the spot, before
+    # the last messages and database changes below are sent. With this one, the clean-up runs.
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: log.info("stopping: sending what's left first"))
     async with app:
         await app.start()
         try:
             await _serve(app, cfg, server)
         finally:
+            await app.bot_data["restaurant_bot"].settle(timeout=15)   # let the last messages go out
             await app.stop()
+            # save the last changes on Turso and hand the database copy to the next instance
+            saved = await asyncio.to_thread(app.bot_data["restaurant_bot"].store.close, 10)   # Render waits 30 s in all
+            log.info("stopped%s", "" if saved else " (some changes could not be saved on Turso)")
 
 
 async def _serve(app: Application, cfg: Config, server) -> None:
@@ -1595,6 +1640,7 @@ def main() -> None:
     else:
         log.info("Polling mode. Press Ctrl+C to stop.")
         app.run_polling(allowed_updates=Update.ALL_TYPES)  # also removes any old webhook
+        store.close()  # save the last changes on Turso
 
 
 if __name__ == "__main__":

@@ -83,6 +83,9 @@ class Config:
     webapp_url: str = ""    # the Mini App page; by default <webhook_url>/app
     owner_ids: tuple[int, ...] = ()  # Telegram user ids of the owner(s): full access to the staff app
     tz_offset_hours: int = 3         # for "today" in the staff app (Ethiopia = UTC+3)
+    # Telegram messages that follow a change (order placed, accepted...) go out after the app has its answer,
+    # paced to Telegram's limits. Tests turn it off to check the messages right after each step.
+    background_messages: bool = True
     keep_awake: bool = False         # ping our own address every 10 min so a free server doesn't sleep
     chapa_secret_key: str = ""       # online payments (chapa.py); empty = off
     chapa_webhook_secret: str = ""

@@ -1,5 +1,5 @@
 # Upper bounds stop a surprise major version (with breaking changes) on the next deploy.
-python-telegram-bot[job-queue]>=22.0,<23
+python-telegram-bot[job-queue,rate-limiter]>=22.0,<23
 anthropic>=2.22,<3
 httpx>=0.27,<1
 pydantic>=2.7,<3

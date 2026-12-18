@@ -41,6 +41,7 @@ from i18n import lang_of, tr
 from i18n_extra import t
 from staff import ADMIN, KITCHEN, MANAGERS, OWNER, RIDER, distance_km, order_lines, ride_minutes, valid_point
 
+DB_ALARM_SECONDS = 3 * 60  # changes waiting this long for Turso: tell the owners
 log = logging.getLogger("greenhouse-bot")
 
 VEHICLES = {"moto": "🏍 Motorbike", "bike": "🚲 Bicycle", "foot": "🚶 On foot", "car": "🚗 Car"}
@@ -513,6 +514,25 @@ class OpsMixin:
             await self._keep_awake()
         except Exception:
             log.exception("watchdog: keep-awake failed")
+        try:
+            await self._watch_database(ctx)
+        except Exception:
+            log.exception("watchdog: database check failed")
+
+    async def _watch_database(self, ctx) -> None:
+        """Changes waiting long for Turso (it's down, or the token is wrong): tell the owners once.
+        The bot keeps working from its copy meanwhile; only a restart now would lose those changes."""
+        waiting, age = self.store.backlog()
+        if waiting and age >= DB_ALARM_SECONDS and not self.__dict__.get("_db_alarm"):
+            self._db_alarm = True
+            await self.dm(ctx, self.ids_with_role(OWNER) or self.ids_with_role(ADMIN),
+                          f"⚠️ <b>The database (Turso) hasn't answered for {int(age // 60)} min.</b>\n"
+                          f"The bot keeps working, and {waiting} change(s) are waiting to be saved. "
+                          "Please don't restart or redeploy it until this clears; check Turso's status page "
+                          "and the TURSO_AUTH_TOKEN on Render.")
+        elif not waiting and self.__dict__.pop("_db_alarm", None):
+            await self.dm(ctx, self.ids_with_role(OWNER) or self.ids_with_role(ADMIN),
+                          "✅ The database is answering again; every change is saved.")
 
     def _mark(self, o: Order, flag: str) -> Order:
         flags = [f for f in o.alarms.split(",") if f]
@@ -953,8 +973,8 @@ class OpsMixin:
             self.store.save_session(s)
         ctx = self.ctx
         import screens
-        await self._quietly(self.send(ctx, o.chat_id, screens.confirmed(self.menu, o)), "Chapa confirmation")
-        await self._quietly(self.post_to_kitchen(ctx, o), "Chapa kitchen ticket")
+        await self.later(("chat", o.id), ("Chapa confirmation", self.send(ctx, o.chat_id, screens.confirmed(self.menu, o))))
+        await self.later(("group", o.id), ("Chapa kitchen ticket", self.post_to_kitchen(ctx, o)))
         return {"status": "paid", "code": o.code, "order_id": o.id}
 
     def _order_from_payment(self, tx_ref: str, p: dict) -> Order:

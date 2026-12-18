@@ -27,7 +27,7 @@ STAFF_CHAT = -100500
 # to run these flows against that database instead of a SQLite file.
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "")
 TABLES = ("sessions", "orders", "support_links", "staff", "invites", "settings", "rider_locations", "applications",
-          "cash_handovers", "payments")
+          "cash_handovers", "payments", "replica_sync")
 # most flows test other things than the anti-fake-order rules, which have their own tests
 EASY_RULES = {"limits": {"verify_cash": False, "max_open": 20}}
 
@@ -73,6 +73,7 @@ class Harness:
             database_token=os.getenv("TEST_DATABASE_TOKEN", ""),
             webhook_url="",
             owner_ids=(STAFF["id"],),  # the staff group's buttons only work for the team
+            background_messages=False,
         )
         self.cfg = replace(cfg, **overrides)
         self.app = build_app(self.cfg, request=self.fake, sync_menu=False)
@@ -89,6 +90,7 @@ class Harness:
     async def __aexit__(self, *exc):
         await self.app.stop()
         await self.app.shutdown()
+        await asyncio.to_thread(self.bot.store.close, 5)   # like the real shutdown
 
     async def _process(self, data: dict) -> None:
         await self.app.process_update(Update.de_json(data, self.app.bot))

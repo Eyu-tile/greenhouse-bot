@@ -14,6 +14,7 @@ messages and the staff group all follow the same rules.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -159,6 +160,36 @@ class StaffMixin:
         self.__dict__["_board_cache"] = (time.time(), since, orders)
         return orders
 
+    async def later(self, key, *steps) -> None:
+        """Messages that follow a saved change: `steps` are (what, coroutine), sent in order.
+
+        In the background (cfg.background_messages) this returns at once, so the customer's app or the
+        staff screen gets its answer without waiting for Telegram. Steps with the same `key` (e.g.
+        ("chat", order id)) still go out one after another, in the order they were asked for; different
+        keys go side by side. A failing step is logged and the next one still runs."""
+        if not self.cfg.background_messages:
+            for what, coro in steps:
+                await self._quietly(coro, what)
+            return
+        chains = self.__dict__.setdefault("_chains", {})
+        before = chains.get(key)
+
+        async def run():
+            if before is not None:
+                await asyncio.wait([before])
+            for what, coro in steps:
+                await self._quietly(coro, what)
+        task = asyncio.get_running_loop().create_task(run())
+        chains[key] = task
+        task.add_done_callback(lambda t: chains.pop(key, None) if chains.get(key) is t else None)
+
+    async def settle(self, timeout: float = 30) -> None:
+        """Wait until the background messages have gone out (at shutdown, and in tests)."""
+        chains = self.__dict__.get("_chains", {})
+        end = asyncio.get_running_loop().time() + timeout
+        while chains and asyncio.get_running_loop().time() < end:
+            await asyncio.wait(list(chains.values()), timeout=max(0.1, end - asyncio.get_running_loop().time()))
+
     async def _quietly(self, coro, what: str) -> None:
         """A message after the change is saved: if it fails, log it and carry on with the next one."""
         try:
@@ -296,10 +327,12 @@ class StaffMixin:
         self.forget_board()
         ctx = self.ctx
         # the change is saved: from here on, one message failing must not stop the others
-        await self._quietly(self.refresh_group_card(ctx, o), "staff group card")
-        if new_status:
-            await self._quietly(self.notify_customer(ctx, o), "customer update")
-        await self._quietly(self.notify_team(ctx, o, action, actor, previous_rider), "team messages")
+        # people first (the customer, the team), each order's messages in order; the group log on its own
+        # line, since Telegram lets a bot post only 20 messages a minute into a group
+        steps = [("customer update", self.notify_customer(ctx, o))] if new_status else []
+        steps.append(("team messages", self.notify_team(ctx, o, action, actor, previous_rider)))
+        await self.later(("chat", o.id), *steps)
+        await self.later_card(ctx, o)
         return o
 
     async def _rider_may(self, o: Order, action: str, actor: dict, from_group: bool, code: str | None) -> None:
@@ -351,7 +384,20 @@ class StaffMixin:
                           f"⚠️ No rider is on duty for <b>{o.code}</b>. Assign one in the app, or deliver it yourself.",
                           self.staff_app_button("📋 Assign a rider"), skip=skip)
 
-    async def refresh_group_card(self, ctx, o: Order) -> None:
+    async def later_card(self, ctx, o: Order) -> None:
+        """Update the order's card in the staff group soon. Only the newest update of a card is sent:
+        at a rush, older ones still waiting for their turn are skipped."""
+        cards = self.__dict__.setdefault("_card_gen", {})
+        cards[o.id] = gen = cards.get(o.id, 0) + 1
+        await self.later(("group", o.id), ("staff group card", self.refresh_group_card(ctx, o, gen)))
+
+    async def refresh_group_card(self, ctx, o: Order, gen: int | None = None) -> None:
+        cards = self.__dict__.get("_card_gen", {})
+        if gen is not None:
+            if cards.get(o.id) != gen:
+                return                      # a newer update of this card is on its way
+            cards.pop(o.id, None)
+        o = self.store.get_order(o.id) or o   # as it is now
         if not (self.cfg.kitchen_chat_id and o.kitchen_msg_id):
             return
         text, kb, _ = screens.kitchen_card(self.menu, o)
@@ -582,7 +628,7 @@ class StaffMixin:
             if o is None:
                 continue
             self.forget_board()
-            await self._quietly(self.refresh_group_card(ctx, o), "staff group card")
+            await self.later_card(ctx, o)
             if o.status in (db.ACCEPTED, db.READY) and not self.waiting_to_cook(o):
                 await self._quietly(self.offer_job(ctx, o, "🛵 <b>Delivery needs a rider</b>"), "job offer")
 

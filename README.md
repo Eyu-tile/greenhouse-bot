@@ -207,8 +207,36 @@ so orders and carts go in a free online database instead: Turso (`TURSO_DATABASE
    starting it on your computer turns the webhook off until Render restarts.
 
 Without `TURSO_DATABASE_URL` (or `DATABASE_URL`) the bot logs a loud warning on Render: everything would be
-lost on the next deploy. `/health` answers `ok` while the database answers and 503 when it doesn't, so Render
-restarts or flags a service that lost its database.
+lost on the next deploy. `/health` answers `ok` while the bot can work, and 503 when it can't reach its
+database at all, so Render restarts or flags a service that lost its database.
+
+### Busy evenings: how the bot keeps up
+
+Everything runs in one process, so nothing may make it wait:
+
+- **Database copy in memory.** With Turso, the bot keeps a copy of the whole database in memory. Reads
+  (menus, order tracking, the staff screens) and writes are answered from it at once. A background
+  thread sends each change on to Turso, in order, many in one round trip. If Turso is slow or away
+  for a while, the bot keeps working: the changes wait and go out when it's back. After 3 minutes of
+  waiting, the owners get a message. Don't redeploy then, or the waiting changes are lost.
+  `DB_MEMORY_COPY=sync` makes each change wait for Turso instead; `DB_MEMORY_COPY=0` turns the copy off.
+- **Deploys.** Render starts the new version before it stops the old one. Only one of them keeps a copy:
+  the new one works straight against Turso until the old one has saved its last changes and stopped
+  (or for 60 s at most), then loads its own. When stopping, the bot first sends its last messages and
+  saves its last changes.
+- **Edits by hand** in Turso's dashboard reach the bot's copy within 30 minutes, or straight away
+  after a restart.
+- **Telegram messages** go out in the background, so customers and staff get their answer without
+  waiting for Telegram. They're spaced to stay under Telegram's limits: 25 a second, and 18 a minute
+  into the staff group. At a big rush, cards in the staff group can run a few minutes behind. The staff
+  screen in the Mini App is always up to date.
+
+Measured on a test copy with Telegram's limits and a 20 ms database: 100 orders placed at the same
+moment were all saved in 0.2 s with different order numbers. 500 people opening the app in 10 seconds
+waited 7 ms (half of them) and under 25 ms (95 in 100). Render's free plan has a tenth of a CPU, which
+is plenty for an ordinary busy evening (a few hundred people in the app). For big rushes,
+Starter (half a CPU) gives five times the room. The bot is built to run as one instance, so it scales
+with a bigger plan, not with more instances.
 
 Render's free service sleeps after 15 minutes without messages and takes about a minute to wake
 up. Telegram keeps the messages and delivers them once it's awake. To keep it awake, have a free

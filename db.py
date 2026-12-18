@@ -7,6 +7,7 @@ use an online database instead: Turso (TURSO_DATABASE_URL + TURSO_AUTH_TOKEN) or
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -312,6 +313,8 @@ class Store:
         self._connect()
         if self.turso:
             self._migrate_turso()
+            if hasattr(self.conn, "start"):
+                self.conn.start()   # now the copy can be loaded
         elif self.pg:
             self._migrate_pg()
         else:
@@ -373,8 +376,14 @@ class Store:
 
     def _connect(self) -> None:
         if self.turso:
-            from turso import Turso
-            self.conn = Turso(self.url, self.token)
+            from turso import Replica, Turso
+            # a copy in memory answers reads and writes (see turso.Replica); DB_MEMORY_COPY=sync makes
+            # every write wait for Turso, DB_MEMORY_COPY=0 asks Turso every time
+            mode = os.getenv("DB_MEMORY_COPY", "1").strip().lower()
+            copy = mode != "0"
+            self.conn = Replica(self.url, self.token, behind=mode != "sync") if copy else Turso(self.url, self.token)
+            if copy:  # a fresh copy may hold changes made elsewhere: forget the settings kept here
+                self.conn.on_reload = lambda: self.__dict__.pop("_settings", None)
         elif self.pg:
             import psycopg
             from psycopg.rows import dict_row
@@ -450,8 +459,22 @@ class Store:
         with self._atomic():
             return [self._q(sql, params) for sql, params in statements]
 
+    def backlog(self) -> tuple[int, float]:
+        """Changes not yet saved on Turso, and how many seconds the oldest has waited (0, 0 if none)."""
+        return self.conn.backlog() if hasattr(self.conn, "backlog") else (0, 0.0)
+
+    def close(self, timeout: float = 20) -> bool:
+        """At shutdown: save what's still waiting. True if nothing is left unsaved."""
+        return self.conn.close(timeout) if hasattr(self.conn, "backlog") else True
+
+    def refresh_copy(self) -> bool:
+        """Reload the in-memory copy of a Turso database from Turso (call it from a thread)."""
+        return bool(getattr(self.conn, "refresh", None) and self.conn.refresh())
+
     def ping(self) -> bool:
-        """Cheap health check."""
+        """Cheap health check (of the database itself, not the copy in memory)."""
+        if hasattr(self.conn, "ping"):
+            return self.conn.ping()
         try:
             return self._q("SELECT 1 AS ok").fetchone() is not None
         except Exception:
@@ -719,13 +742,21 @@ class Store:
         return cache[key] if cache[key] is not None else default
 
     def set_setting(self, key: str, value: str) -> None:
-        self._q("INSERT INTO settings (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+        try:
+            self._q("INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+        except Exception:
+            self.__dict__.get("_settings", {}).pop(key, None)   # maybe saved, maybe not: ask the database next time
+            raise
         self._commit()
         self.__dict__.setdefault("_settings", {})[key] = value
 
     def delete_setting(self, key: str) -> None:
-        self._q("DELETE FROM settings WHERE key = ?", (key,))
+        try:
+            self._q("DELETE FROM settings WHERE key = ?", (key,))
+        except Exception:
+            self.__dict__.get("_settings", {}).pop(key, None)
+            raise
         self._commit()
         self.__dict__.setdefault("_settings", {})[key] = None
 
