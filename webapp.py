@@ -42,10 +42,12 @@ ASSETS_DIR = HERE / "assets"   # the only other folder served (never the project
 MAX_AGE = 24 * 3600  # how long a Mini App session stays valid
 STAFF_MAX_AGE = 12 * 3600  # staff sessions last one shift; reopen the app after that
 MAX_JSON = 1 << 20    # 1 MB is plenty for any request the apps send
+MAX_FILE = 5 << 20    # a receipt or rider photo uploaded in the app
+MAX_UPLOAD_JSON = MAX_FILE * 4 // 3 + (64 << 10)   # that file as base64, plus the rest of the request
 SLOW_REQUEST = 1.0    # seconds; slower requests are logged
 MAX_PRICE = 10_000_000_00  # cents
 # requests per user: (bucket size, refills per second)
-LIMITS = {"order": (10, 10 / 60), "quote": (30, 30 / 60), "default": (60, 6.0)}
+LIMITS = {"order": (10, 10 / 60), "quote": (30, 30 / 60), "upload": (10, 10 / 60), "default": (60, 6.0)}
 CSP = ("default-src 'self'; script-src 'self' https://telegram.org; img-src 'self' data: blob: https:; "
        "style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; "
        "frame-ancestors https://web.telegram.org https://*.telegram.org")
@@ -263,7 +265,31 @@ class RateLimiter:
 
 
 def _kind(path: str) -> str:
-    return {"/api/order": "order", "/api/quote": "quote"}.get(path, "default")
+    return {"/api/order": "order", "/api/quote": "quote", "/api/receipt": "upload",
+            "/api/rider/apply": "upload"}.get(path, "default")
+
+
+def decode_upload(value) -> tuple[bytes, str] | None:
+    """A file sent by the app as a data: URL (or bare base64) -> (bytes, "photo" | "pdf"), or None if it
+    isn't a JPEG, PNG, WebP or PDF under MAX_FILE. The bytes are checked, not the name the phone gave it."""
+    import base64
+    import binascii
+    if not isinstance(value, str) or not value:
+        return None
+    raw = value.split(",", 1)[1] if value.startswith("data:") else value
+    if len(raw) > MAX_FILE * 4 // 3 + 8:
+        return None
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not data or len(data) > MAX_FILE:
+        return None
+    if data[:4] == b"%PDF":
+        return data, "pdf"
+    if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        return data, "photo"
+    return None
 
 
 class Guard:
@@ -342,9 +368,9 @@ def routes(app) -> list:
             return Response(status_code=304, headers=headers)
         return Response(body, media_type="application/json", headers=headers)
 
-    async def _user(request: Request, max_age: int = MAX_AGE) -> tuple[dict | None, dict]:
+    async def _user(request: Request, max_age: int = MAX_AGE, limit: int = MAX_JSON) -> tuple[dict | None, dict]:
         try:
-            body = json.loads(await read_body(request) or b"null")
+            body = json.loads(await read_body(request, limit) or b"null")
         except ValueError:
             return None, {}
         if not isinstance(body, dict):
@@ -379,6 +405,8 @@ def routes(app) -> list:
                              "pin": {"lat": pin[0], "lon": pin[1]} if pin else None, "role": role,
                              "open": bot.accepting(), "verified": s.phone_verified, "places": s.places,
                              "lang": s.lang, "loyalty": bot.loyalty(user["id"]),
+                             "awaiting_receipt": bot.awaiting_receipt(user["id"]),
+                             "rider_app": bot.application_status(user["id"]),
                              "trusted": bool(s.phone_verified or bot.store.count_orders(user["id"], ("delivered",)))})
 
     async def order(request: Request):
@@ -392,6 +420,39 @@ def routes(app) -> list:
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
         return JSONResponse(result)
+
+    async def receipt_upload(request: Request):
+        """The telebirr / bank receipt, uploaded in the app instead of sent in the chat."""
+        user, body = await _user(request, limit=MAX_UPLOAD_JSON)
+        if not user:
+            return _no_user()
+        lang = lang_of_user(user)
+        got = decode_upload(body.get("file"))
+        if not got:
+            return JSONResponse({"error": t(lang, "bad_file")}, 400)
+        try:
+            return JSONResponse(await bot.receipt_from_app(user, *got))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+
+    async def rider_apply(request: Request):
+        """The rider form: phone (shared from Telegram), vehicle, plate, and an optional photo."""
+        user, body = await _user(request, limit=MAX_UPLOAD_JSON)
+        if not user:
+            return _no_user()
+        lang = lang_of_user(user)
+        photo = None
+        if body.get("photo"):
+            got = decode_upload(body.get("photo"))
+            if not got or got[1] != "photo":
+                return JSONResponse({"error": t(lang, "bad_photo")}, 400)
+            photo = got[0]
+        try:
+            return JSONResponse(await bot.apply_from_app(user, body, photo))
+        except NeedPhone as e:
+            return JSONResponse({"error": str(e), "need": "phone"}, 400)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
 
     async def my_orders(request: Request):
         user, _ = await _user(request)
@@ -879,6 +940,8 @@ def routes(app) -> list:
         r("/api/menu", menu, ["GET"]),
         r("/api/me", me, post),
         r("/api/order", order, post),
+        r("/api/receipt", receipt_upload, post),
+        r("/api/rider/apply", rider_apply, post),
         r("/api/my-orders", my_orders, post),
         r("/api/staff/board", board, post),
         r("/api/staff/action", action, post),

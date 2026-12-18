@@ -463,3 +463,16 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .field, .search input, .oc-rider select { font-size: 16px; }
 .sheet:focus { outline: none; }
 .offline-strip { margin: 0 16px 6px; padding: 8px 12px; border-radius: 14px; background: #FFF1E6; color: #8A4B14; font-weight: 700; font-size: 12px; text-align: center; }
+
+/* the receipt and the rider photo, uploaded in the app */
+.rc-box { width: 100%; max-width: 360px; margin-top: 16px; text-align: center; }
+.rc-box img { max-width: 220px; max-height: 300px; border-radius: 16px; box-shadow: 0 10px 22px -16px rgba(16,41,30,.7); }
+.rc-box .rc-pdf { display: inline-block; padding: 18px 26px; border-radius: 16px; background: var(--tile); font-weight: 700; }
+.rc-box .err { margin: 10px 0 0; }
+.done .linkbtn + .linkbtn { margin-top: 10px; }
+.ok-line { font-weight: 700; color: var(--green); padding: 4px 0; }
+.rd-photo { text-align: center; }
+.rd-photo h3 { text-align: left; }
+.rd-ph { width: 112px; height: 112px; border-radius: 50%; object-fit: cover; display: block; margin: 4px auto 0; box-shadow: 0 0 0 4px var(--tile); }
+.rd-photo .ghost { margin-top: 4px; }
+#rd-plate { text-transform: uppercase; letter-spacing: 1px; }

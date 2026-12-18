@@ -667,7 +667,7 @@
     document.documentElement.lang = lang;
     if (initData) api("/api/lang", { lang }).catch(() => {});
     closeSheet();
-    go(["cart", "track", "history", "chapa"].includes(view) ? view : "menu");
+    go(["cart", "track", "history", "chapa", "rider"].includes(view) ? view : "menu");
   }
 
   // ---------------- render: cart / checkout ----------------
@@ -944,8 +944,14 @@
     openSheetHtml('<h3 class="display picker-h">' + T("verify_h") + '</h3><p class="hint">' + T("verify_text") + '</p><div class="err" id="v-err" hidden></div>' +
       '<button class="btn block" id="verify-go" style="margin-top:14px">' + T("share_phone") + " <i>📱</i></button>");
   }
-  function verifyPhone() {
-    const fail = () => { const e = $("#v-err"); if (e) { e.textContent = t("verify_fail"); e.hidden = false; } haptic("heavy"); };
+  async function verifyPhone() {
+    if (!(await shareContact())) { const e = $("#v-err"); if (e) { e.textContent = t("verify_fail"); e.hidden = false; } haptic("heavy"); return; }
+    closeSheet(); haptic("ok"); renderCart(); placeOrder();
+  }
+  // the customer's own Telegram number, signed by Telegram: true once the server has it
+  function shareContact() {
+    return new Promise((done) => {
+    const fail = () => done(false);
     if (!(tg && tg.requestContact && tg.isVersionAtLeast && tg.isVersionAtLeast("6.9"))) return fail();
     tg.requestContact(async (ok, res) => {
       if (!ok) return fail();
@@ -963,8 +969,120 @@
           if (!me.verified) return fail();
         }
       } catch (e) { return fail(); }
-      save(); closeSheet(); haptic("ok"); renderCart(); placeOrder();
+      save(); done(true);
     });
+    });
+  }
+
+  // ---------------- files: a receipt or a photo, made small on the phone before it's sent ----------------
+  function readAs(file) {
+    return new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(file); });
+  }
+  async function prepFile(file, side, pdfOk) {
+    if (pdfOk && (file.type === "application/pdf" || /\.pdf$/i.test(file.name || ""))) {
+      if (file.size > 5 * 1024 * 1024) throw new Error(t("bad_file"));
+      return { data: await readAs(file), pdf: true };
+    }
+    const bad = () => new Error(t(pdfOk ? "bad_file" : "bad_photo"));
+    if (file.type && !/^image\//.test(file.type)) throw bad();
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = url; });
+      const k = Math.min(1, side / Math.max(img.naturalWidth, img.naturalHeight, 1));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.naturalWidth * k)); c.height = Math.max(1, Math.round(img.naturalHeight * k));
+      const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+      return { data: c.toDataURL("image/jpeg", 0.85) };
+    } catch (e) { throw bad(); } finally { URL.revokeObjectURL(url); }
+  }
+  document.addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (e.target.id === "rc-file" && f) sendReceipt(f);
+    if (e.target.id === "rd-photo" && f) riderPhoto(f);
+    if (e.target.files) e.target.value = "";   // the same file can be picked again
+  });
+
+  // ---------------- the transfer receipt, uploaded here instead of in the chat ----------------
+  let rcBusy = false, doneRes = null;
+  async function sendReceipt(file) {
+    if (rcBusy) return;
+    const err = (msg) => { const el = $("#rc-err"); if (el) { el.textContent = msg; el.hidden = false; } haptic("heavy"); };
+    let f;
+    try { f = await prepFile(file, 1600, true); } catch (e) { return err(e.message); }
+    rcBusy = true;
+    const btn = $("#rc-pick"), box = $("#rc-box");
+    if (btn) { btn.disabled = true; btn.innerHTML = T("receipt_sending"); }
+    if (box) box.innerHTML = (f.pdf ? '<div class="rc-pdf">📄 PDF</div>' : '<img src="' + f.data + '" alt="">') + '<div class="err" id="rc-err" hidden></div>';
+    try {
+      const r = await api("/api/receipt", { file: f.data }, 60000);
+      rcBusy = false; me.awaiting = null;
+      renderDone({ next: "placed", code: r.code, total: r.total, drop_code: r.drop_code, fulfillment: r.fulfillment || (doneRes && doneRes.fulfillment),
+        lines: doneRes && doneRes.lines, when: doneRes && doneRes.when });
+    } catch (e) {
+      rcBusy = false;
+      if (btn) { btn.disabled = false; btn.innerHTML = T("upload_receipt") + " <i>📎</i>"; }
+      err(e.message);
+      kickLive();   // it may have gone through before the connection dropped
+    }
+  }
+
+  // ---------------- become a rider: one form instead of a chat back-and-forth ----------------
+  const VEH = [["moto", "🏍"], ["bike", "🚲"], ["foot", "🚶"], ["car", "🚗"]];
+  const rider = { vehicle: "", plate: "", photo: null, busy: false, err: "" };
+  function renderRider() {
+    view = "rider"; syncBack();
+    const st = me.role ? "team" : me.riderApp;
+    let body, dock = "";
+    if (!initData) body = '<div class="empty" style="padding-top:60px">' + T("rider_open_tg") + "</div>";
+    else if (st === "team") {
+      body = '<div class="done" style="min-height:0;padding-top:24px"><div class="check"><span>🛵</span></div><h1 class="display">' + T("rider_team_h") + "</h1><p>" + T("rider_team_s") + "</p></div>";
+      dock = '<div class="dock"><button class="btn block" data-go="staff">' + T("open_staff") + " <i>→</i></button></div>";
+    } else if (st === "pending") {
+      body = '<div class="done" style="min-height:0;padding-top:24px"><div class="check"><span>✓</span></div><h1 class="display">' + T("rider_pending_h") + "</h1><p>" + T("rider_pending_s") + "</p></div>";
+      dock = '<div class="dock"><button class="btn block" data-go="menu">' + T("back_menu") + "</button></div>";
+    } else {
+      const plate = rider.vehicle === "moto" || rider.vehicle === "car";
+      body = '<p class="hint" style="margin:4px 20px 0">' + T("rider_intro") + "</p>" +
+        (st === "rejected" ? '<div class="card"><p class="hint" style="margin:0">' + T("rider_rejected") + "</p></div>" : "") +
+        '<div class="card"><h3>' + T("rider_phone_h") + "</h3>" +
+          (me.verified && form.phone ? '<div class="ok-line">✅ ' + esc(form.phone) + "</div>" : '<button class="btn block" id="rd-phone">' + T("use_tg_phone") + "</button>") +
+          '<p class="hint">' + T("rider_phone_s") + "</p></div>" +
+        '<div class="card"><h3>' + T("rider_how_h") + "</h3>" + VEH.map(([k, ic]) => '<button class="pay' + (rider.vehicle === k ? " on" : "") + '" data-veh="' + k + '"><span class="ic">' + ic +
+          '</span><span class="t"><b>' + T("veh_" + k) + '</b></span><span class="dot"></span></button>').join("") + "</div>" +
+        (plate ? '<div class="card"><h3>' + T("rider_plate_h") + '</h3><input class="field" id="rd-plate" autocapitalize="characters" autocomplete="off" maxlength="15" placeholder="3-A12345" value="' + esc(rider.plate) + '"></div>' : "") +
+        '<div class="card rd-photo"><h3>' + T("rider_photo_h") + "</h3>" + (rider.photo ? '<img class="rd-ph" src="' + rider.photo + '" alt="">' : "") +
+          '<p class="hint">' + T("rider_photo_s") + '</p><input type="file" id="rd-photo" accept="image/*" capture="user" hidden>' +
+          '<button class="' + (rider.photo ? "ghost" : "btn block") + '" id="rd-photo-pick">' + (rider.photo ? T("rider_photo_change") : T("rider_photo_btn")) + "</button></div>" +
+        '<div class="err" id="rd-err"' + (rider.err ? "" : " hidden") + ' style="margin:12px 20px 0">' + esc(rider.err) + "</div>" +
+        '<div style="height:110px"></div>';
+      dock = '<div class="dock"><button class="btn block" id="rd-send"' + (rider.busy ? " disabled" : "") + ">" + (rider.busy ? T("receipt_sending") : T("rider_send") + " <i>→</i>") + "</button></div>";
+    }
+    $("#app").innerHTML = pageHead(t("rider_title")) + body + "</div>" + dock;
+    const p = $("#rd-plate"); if (p) p.addEventListener("input", () => { rider.plate = p.value; });
+  }
+  async function riderPhone() {
+    if (await shareContact()) { haptic("ok"); rider.err = ""; } else { rider.err = t("verify_fail"); haptic("heavy"); }
+    if (view === "rider") renderRider();
+  }
+  async function riderPhoto(file) {
+    try { rider.photo = (await prepFile(file, 1024, false)).data; rider.err = ""; } catch (e) { rider.err = e.message; }
+    if (view === "rider") renderRider();
+  }
+  async function riderSend() {
+    if (rider.busy) return;
+    const fail = (msg) => { rider.err = msg; haptic("heavy"); renderRider(); };
+    if (!(me.verified && form.phone)) return fail(t("rider_phone_first"));
+    if (!rider.vehicle) return fail(t("rider_choose"));
+    if ((rider.vehicle === "moto" || rider.vehicle === "car") && rider.plate.trim().length < 3) return fail(t("rider_plate_need"));
+    rider.busy = true; rider.err = ""; renderRider();
+    try {
+      await api("/api/rider/apply", { vehicle: rider.vehicle, plate: rider.plate, photo: rider.photo }, 60000);
+      rider.busy = false; me.riderApp = "pending"; rider.photo = null; haptic("ok"); renderRider();
+    } catch (e) {
+      rider.busy = false;
+      if (e.data && e.data.need === "phone") me.verified = false;
+      fail(e.message);
+    }
   }
 
   // ---------------- Chapa: pay online, then the order is made ----------------
@@ -1033,7 +1151,9 @@
     if (res.next === "receipt") {
       const a = res.account;
       body = '<div class="kicker">' + T("almost") + '</div><h1 class="display">' + T("send_amt", { total: money(res.total) }) + "</h1><p>" + T("transfer_text") + "</p>" +
-        '<div class="acct"><small>' + esc(a.name) + (a.holder ? " · " + esc(a.holder) : "") + '</small><div class="num">' + esc(a.account) + '</div><button class="linkbtn" data-copy="' + esc(a.account) + '">' + T("copy_num") + "</button></div>";
+        '<div class="acct"><small>' + esc(a.name) + (a.holder ? " · " + esc(a.holder) : "") + '</small><div class="num">' + esc(a.account) + '</div><button class="linkbtn" data-copy="' + esc(a.account) + '">' + T("copy_num") + "</button></div>" +
+        '<div class="rc-box" id="rc-box"><small>' + T("receipt_hint") + '</small><div class="err" id="rc-err" hidden></div></div>';
+      doneRes = res;
     } else if (res.next === "paid") {
       body = '<div class="kicker">' + T("paid") + (res.code ? " · " + esc(res.code) : "") + '</div><h1 class="display">' + T("thanks") + "</h1><p>" + T("paid_text") + "</p>";
     } else {
@@ -1045,8 +1165,9 @@
       res.lines.map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.r.name) + "</span><span>" + money(l.qty * l.r.price) + "</span></div>").join("") +
       '<div class="sum total"><span>' + T("total") + "</span><b>" + money(res.total) + "</b></div></div>" : "";
     $("#app").innerHTML = '<div class="done"><div class="check"><span>✓</span></div>' + body + receipt +
-      (res.next === "receipt" ? "" : '<button class="linkbtn" id="to-chat" style="margin-top:18px">' + T("back_chat") + "</button>") +
-      '</div><div class="dock">' + (res.next === "receipt" ? '<button class="btn block" id="to-chat">' + T("send_receipt") + " <i>→</i></button>" :
+      (res.next === "receipt" ? '<button class="linkbtn" id="to-chat" style="margin-top:14px">' + T("or_chat") + '</button><button class="linkbtn" data-go="menu">' + T("back_menu") + "</button>" :
+        '<button class="linkbtn" id="to-chat" style="margin-top:18px">' + T("back_chat") + "</button>") +
+      '</div><div class="dock">' + (res.next === "receipt" ? '<input type="file" id="rc-file" accept="image/*,application/pdf" hidden><button class="btn block" id="rc-pick">' + T("upload_receipt") + " <i>📎</i></button>" :
         '<button class="btn block" data-go="track">' + T("track_my") + " <i>→</i></button>") + "</div>";
     kickLive();
     refreshMe();
@@ -1065,6 +1186,7 @@
     else if (v === "cart") renderCart();
     else if (v === "history") renderHistory();
     else if (v === "chapa") renderChapa();
+    else if (v === "rider") renderRider();
     else { view = "menu"; renderMenu(); }
     if (v !== "track" && was === "staff") schedLive();   // back from the team screens: the customer poll resumes
     window.scrollTo(0, 0);
@@ -1072,7 +1194,7 @@
   }
   function syncBack() {
     if (!tg || !tg.BackButton) return;
-    if (sheetItem || ["cart", "track", "history", "chapa"].includes(view) || (view === "staff" && window.GHStaff && window.GHStaff.canGoBack())) tg.BackButton.show(); else tg.BackButton.hide();
+    if (sheetItem || ["cart", "track", "history", "chapa", "rider"].includes(view) || (view === "staff" && window.GHStaff && window.GHStaff.canGoBack())) tg.BackButton.show(); else tg.BackButton.hide();
   }
   function toast(msg) {
     const el = $("#toast"); el.textContent = msg; el.hidden = false;
@@ -1100,6 +1222,7 @@
     if (d.go) return go(d.go);
     if (d.langs) return langSheet();
     if (d.setlang) return setLang(d.setlang);
+    if (d.rider && initData) return go("rider");
     if (d.rider) { const u = "https://t.me/" + M.bot_username + "?start=rider"; if (tg && tg.openTelegramLink) tg.openTelegramLink(u); else window.open(u, "_blank"); return; }
     if (d.cat) { const s = $("#sec-" + CSS.escape(d.cat)); if (s) window.scrollTo({ top: s.offsetTop - 104, behavior: "smooth" }); return; }
     if (d.item && view === "menu") return openSheet(d.item);
@@ -1170,6 +1293,11 @@
       closeSheet(); haptic("ok"); renderCart(); return;
     }
     if (el.id === "to-chat") { if (tg) tg.close(); else go("menu"); return; }
+    if (el.id === "rc-pick") { const f = $("#rc-file"); if (f && !rcBusy) f.click(); return; }
+    if (el.id === "rd-photo-pick") { const f = $("#rd-photo"); if (f) f.click(); return; }
+    if (el.id === "rd-phone") return riderPhone();
+    if (el.id === "rd-send") return riderSend();
+    if (d.veh) { rider.vehicle = d.veh; rider.err = ""; haptic("light"); return renderRider(); }
     if (el.id === "share-phone" && tg && tg.requestContact) {
       tg.requestContact((ok, res) => {
         const p = ok && res && res.responseUnsafe && res.responseUnsafe.contact && res.responseUnsafe.contact.phone_number;
@@ -1194,7 +1322,8 @@
     if (!initData) return;
     try {
       const r = await api("/api/me", {});
-      me = { role: r.role, open: r.open !== false, places: r.places || {}, loyalty: r.loyalty, verified: !!r.verified };
+      me = { role: r.role, open: r.open !== false, places: r.places || {}, loyalty: r.loyalty, verified: !!r.verified,
+        awaiting: r.awaiting_receipt || null, riderApp: r.rider_app || "" };
       if (!store.get("gh_lang") && r.lang) { lang = I.pick(r.lang); document.documentElement.lang = lang; }
       if (!form.phone && r.phone) form.phone = r.phone;
       if (!form.address && r.address) form.address = r.address;
@@ -1246,9 +1375,11 @@
     if (!wantStaff) renderMenu();
     if (!initData) { if (wantStaff) renderMenu(); return; }
     await refreshMe();
+    if (location.hash === "#rider") return go("rider");
     if (crew(me.role)) store.set("gh_role", me.role); else store.remove("gh_role");
     if (me.role && (wantStaff || crew(me.role)) && !pendingPay()) return go("staff");
     if (pendingPay()) go("chapa");   // back from the payment page
+    else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });
     else if (view === "menu") renderMenu();
     kickLive();
   }

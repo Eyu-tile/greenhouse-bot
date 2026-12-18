@@ -726,7 +726,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
                     log.warning("could not copy the receipt to %s: %s", chat, e)
 
     async def finalize(self, update: Update, ctx: Ctx, s: Session, payment: str, paid: bool,
-                       receipt: Message | None = None) -> None:
+                       receipt: Message | None = None) -> Order | str | None:
+        """Place the order. Gives the order, or the reason (HTML) a receipt was refused, or None."""
         lang = s.lang or "en"
         m = self.menu
         q, scheduled_for, warning = self.session_quote(s), None, ""
@@ -749,9 +750,11 @@ class RestaurantBot(StaffMixin, OpsMixin):
             if payment == "card" and paid:  # the money is already taken: place it, the team decides
                 warning = (warning + "\n" if warning else "") + f"⚠️ Paid by card, but: {problem}"
             elif receipt is not None:
-                return await self._refuse_receipt(update, ctx, s, problem, receipt)
+                await self._refuse_receipt(update, ctx, s, problem, receipt)
+                return problem
             else:
-                return await self.advance(update, ctx, s)
+                await self.advance(update, ctx, s)
+                return None
         if payment.startswith("transfer"):
             self._set_pending(s.user_id, None)
         order = await self.create_order_from(s, payment, paid, q, scheduled_for)
@@ -765,6 +768,61 @@ class RestaurantBot(StaffMixin, OpsMixin):
         # the order is saved: from here on, one failing message must not stop the next
         await self._safely("order confirmation", self.render(update, ctx, screens.confirmed(m, order, lang)))
         await self._safely("kitchen ticket", self.post_to_kitchen(ctx, order, receipt, warning))
+        return order
+
+    def awaiting_receipt(self, user_id: int) -> dict | None:
+        """The transfer a customer was asked to make and hasn't sent the receipt for yet (for the Mini App)."""
+        s = self.store.get_session(user_id, user_id)
+        pending = self._json_setting(f"pending:{user_id}", {})
+        at, total = pending.get("at"), pending.get("total")
+        if (s.stage != "receipt" or not self.menu.cart_lines(s.cart) or not isinstance(at, (int, float))
+                or time.time() - at > RECEIPT_HOURS * 3600 or not isinstance(total, int)):
+            return None
+        for n, a in enumerate(self.menu.restaurant.active_transfer_accounts):
+            if a["name"] == s.pay_method:
+                return {"total": total, "account": {"index": n, "name": a["name"], "account": a["account"],
+                                                    "holder": a.get("holder", "")}}
+        return None
+
+    async def receipt_from_app(self, user: dict, data: bytes, kind: str) -> dict:
+        """A transfer receipt uploaded in the Mini App: the same as sending the screenshot in the chat.
+        `kind` is "photo" or "pdf". Raises ValueError with a message for the customer."""
+        async with self._user_lock(user["id"]):
+            s = self.store.get_session(user["id"], user["id"])
+            lang = s.lang or lang_of(user.get("language_code"))
+            if s.stage != "receipt" or not self.menu.cart_lines(s.cart):
+                raise ValueError(tr(lang, "receipt_none"))
+            ctx = self.ctx
+            caption = tr(lang, "receipt_from_app")
+            try:  # into their own chat: it gives Telegram's copy of the file, and the customer keeps a record
+                if kind == "pdf":
+                    sent = await tg_retry(ctx.bot.send_document, s.chat_id, data, filename="receipt.pdf",
+                                          caption=caption)
+                else:
+                    sent = await tg_retry(ctx.bot.send_photo, s.chat_id, data, caption=caption)
+            except TelegramError as e:
+                log.warning("could not upload a receipt for %s: %s", user["id"], e)
+                raise ValueError(tr(lang, "oops"))
+            update = Update(0, message=sent)
+            s = self.store.get_session(user["id"], user["id"])  # fresh, after the upload
+            if s.stage != "receipt":
+                raise ValueError(tr(lang, "receipt_none"))
+            pending = self._json_setting(f"pending:{s.user_id}", {})
+            at = pending.get("at")
+            if not isinstance(at, (int, float)) or time.time() - at > RECEIPT_HOURS * 3600:
+                self._set_pending(s.user_id, None)
+                reason = tr(lang, "receipt_expired")
+                await self._refuse_receipt(update, ctx, s, reason, sent)
+                raise ValueError(self._refused_text(lang, reason))
+            got = await self.finalize(update, ctx, s, payment=f"transfer:{s.pay_method}", paid=False, receipt=sent)
+            if isinstance(got, Order):
+                return {**self._placed(got), "fulfillment": got.fulfillment}
+            if isinstance(got, str):  # refused: they may have paid, and the team has the receipt
+                raise ValueError(self._refused_text(lang, got))
+            raise ValueError(tr(lang, "oops"))
+
+    def _refused_text(self, lang: str, reason: str) -> str:
+        return _plain(tr(lang, "receipt_refused", reason=reason, phone=escape(self.menu.restaurant.phone)))
 
     async def create_order_from(self, s: Session, payment: str, paid: bool, q: dict,
                                 scheduled_for: float | None = None, order_key: str | None = None) -> Order:
@@ -1395,6 +1453,11 @@ class RestaurantBot(StaffMixin, OpsMixin):
             app.job_queue.run_repeating(self.refresh_menu, interval=minutes * 60, first=1, name="menu-sync")
             app.job_queue.run_once(self.resume_ratings, when=3, name="resume-ratings")
             app.job_queue.run_repeating(self.watchdog, interval=60, first=20, name="watchdog")
+
+
+def _plain(html: str) -> str:
+    """Chat text (HTML) for the Mini App, which shows plain text."""
+    return unescape(re.sub(r"<[^>]+>", "", html)).strip()
 
 
 def _without_query(update: Update) -> Update:

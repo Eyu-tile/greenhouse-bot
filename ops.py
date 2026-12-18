@@ -30,7 +30,7 @@ from html import escape
 import httpx
 from telegram import InlineKeyboardButton as Btn
 from telegram import InlineKeyboardMarkup as Kb
-from telegram import InputFile, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram import InputFile, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, WebAppInfo
 from telegram.error import TelegramError
 
 import db
@@ -250,6 +250,12 @@ class OpsMixin:
         if a and a["status"] == "pending":
             await msg.reply_text("⏳ Your rider application is with the team. We'll message you here soon.")
             return
+        if self.cfg.webapp_url.startswith("https://"):  # one form in the Mini App instead of a chat back-and-forth
+            await msg.reply_text(
+                "🛵 <b>Ride with GREEN HOUSE</b>\n\nTap below to fill in the short rider form: your phone, how you "
+                "deliver, and a photo. It takes a minute.",
+                reply_markup=Kb([[Btn("🛵 Open the rider form", web_app=WebAppInfo(self.cfg.webapp_url + "#rider"))]]))
+            return
         name = " ".join(x for x in (user.first_name, user.last_name) if x) or "Rider"
         self.store.save_application(user.id, name=name, username=user.username or "", phone="", vehicle="",
                                     plate="", photo_file="", step="phone", status="draft", created_at=time.time())
@@ -375,6 +381,55 @@ class OpsMixin:
             await msg.edit_text("📨 <b>Application sent!</b> The GREEN HOUSE team will review it and message you "
                                 "here.")
             await self.notify_application(ctx, self.store.application(user.id))
+
+    def application_status(self, user_id: int) -> str:
+        """"pending", "approved", "rejected" or "" (none sent), for the Mini App."""
+        a = self.store.application(user_id)
+        return a["status"] if a and a["status"] in ("pending", "approved", "rejected") else ""
+
+    async def apply_from_app(self, user: dict, data: dict, photo: bytes | None) -> dict:
+        """The rider form in the Mini App. The phone must be the one shared from Telegram (verified).
+        Raises ValueError (NeedPhone for the phone) with a message for the applicant."""
+        uid = user["id"]
+        lang = self.lang_for(uid)
+        if self.role_of(uid):
+            raise ValueError(t(lang, "rider_already"))
+        a = self.store.application(uid)
+        if a and a["status"] == "pending":
+            raise ValueError(t(lang, "rider_pending"))
+        s = self.store.get_session(uid, uid)
+        if not (s.phone and s.phone_verified):
+            raise NeedPhone(t(lang, "rider_phone"))
+        vehicle = str(data.get("vehicle") or "")
+        if vehicle not in VEHICLES:
+            raise ValueError(t(lang, "rider_vehicle"))
+        plate = ""
+        if vehicle in ("moto", "car"):
+            plate = re.sub(r"\s+", " ", str(data.get("plate") or "")).strip().upper()[:15]
+            if len(plate) < 3:
+                raise ValueError(t(lang, "rider_plate"))
+        name = (" ".join(x for x in (user.get("first_name", ""), user.get("last_name", "")) if x) or "Rider")[:60]
+        ctx = self.ctx
+        photo_file = ""
+        if photo:  # into their own chat: Telegram keeps the file, and they see what the team will see
+            try:
+                sent = await ctx.bot.send_photo(uid, photo, caption="📸 Your rider photo. The team will see it with "
+                                                                     "your application.")
+                photo_file = sent.photo[-1].file_id if sent and sent.photo else ""
+            except TelegramError as e:
+                log.warning("could not upload the rider photo of %s: %s", uid, e)
+                raise ValueError(t(lang, "oops"))
+        self._applying.discard(uid)
+        a = self.store.save_application(uid, name=name, username=user.get("username") or "", phone=s.phone,
+                                        vehicle=vehicle, plate=plate, photo_file=photo_file, step="",
+                                        status="pending", created_at=time.time())
+        try:
+            await ctx.bot.send_message(uid, "📨 <b>Application sent!</b> The GREEN HOUSE team will review it and "
+                                            "message you here.")
+        except TelegramError:
+            pass
+        await self.notify_application(ctx, a)
+        return {"status": "pending"}
 
     async def notify_application(self, ctx, a: dict) -> None:
         plate = f" · {escape(a['plate'])}" if a["plate"] else ""

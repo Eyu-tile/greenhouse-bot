@@ -14,8 +14,8 @@ menu with photos, order, pay and track delivery in Telegram. The kitchen gets ev
    things like "mango juice please, and no onions".
 4. **Delivery or pickup**, then the address (with a "Same as last time" button) and phone number
    (one tap to share). The delivery fee can grow with the distance, and spots too far away are refused.
-5. **Payment**: cash on delivery or pickup, telebirr / CBE transfer (the customer sends a receipt
-   screenshot), or card if a provider is connected.
+5. **Payment**: cash on delivery or pickup, telebirr / CBE transfer (the customer uploads the receipt
+   screenshot or PDF right in the app, or sends it in the chat), or card if a provider is connected.
 6. **Live updates**: accepted with a ready time, ready, rider on the way, delivered.
 7. **Star rating**: 4–5 stars shows your social links. 1–3 stars tells the staff group and offers a chat.
    Customers rate the rider too.
@@ -68,8 +68,8 @@ customers can follow their order live in the app.
 ## Running the shop day to day
 
 **Riders sign up themselves.** Share `https://t.me/<your bot>?start=rider` (Team tab → Find riders, or
-customers tap "Become a rider" in the app). The bot asks for their name, Telegram phone number (it must be
-their own), vehicle, plate and a photo. Owners and admins approve or reject in the Team tab or in the chat.
+customers tap "Become a rider" in the app). It opens a one-page form in the app: their Telegram phone number
+(one tap, it must be their own), vehicle, plate and a selfie. No ID documents. Owners and admins approve or reject in the Team tab or in the chat.
 Riders switch **on / off duty** in their screen or with `/duty`; only riders on duty get jobs.
 
 **Nothing gets forgotten.** Every minute the bot checks: a new order nobody accepted pings the admins
