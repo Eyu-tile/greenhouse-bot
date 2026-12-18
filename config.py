@@ -1,6 +1,7 @@
 """Settings, read from environment variables (or a .env file next to this one)."""
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,10 +11,47 @@ from dotenv import load_dotenv
 HERE = Path(__file__).resolve().parent
 load_dotenv(HERE / ".env")
 
+log = logging.getLogger("greenhouse-bot")
+DB_SCHEMES = ("libsql://", "https://", "http://", "postgres://", "postgresql://")  # what db.Store understands
+
+
+class ConfigError(SystemExit):
+    """A setting that can't be used; the message says which and how to fix it."""
+
 
 def _int_or_none(value: str | None) -> int | None:
     value = (value or "").strip()
     return int(value) if value.lstrip("-").isdigit() else None
+
+
+def _int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a whole number (it is {raw!r}). Fix it in .env or the hosting settings.")
+
+
+def _owner_ids(raw: str) -> tuple[int, ...]:
+    ids = []
+    for x in raw.replace(" ", "").split(","):
+        if not x:
+            continue
+        if x.lstrip("-").isdigit():
+            ids.append(int(x))
+        else:
+            log.warning("OWNER_IDS: %r is not a Telegram user id (send /myid to the bot to get yours); ignored", x)
+    return tuple(ids)
+
+
+def _database_url() -> str:
+    url = (os.getenv("TURSO_DATABASE_URL") or os.getenv("DATABASE_URL") or "").strip()
+    if url and not url.startswith(DB_SCHEMES):
+        raise ConfigError("The database address must start with libsql:// (Turso) or postgresql:// (Postgres); "
+                          f"got one starting with {url.split(':', 1)[0]!r}. Check TURSO_DATABASE_URL / DATABASE_URL.")
+    return url
 
 
 def _flag(name: str, default: bool) -> bool:
@@ -53,6 +91,9 @@ class Config:
 
 def load_config() -> Config:
     cfg = _load()
+    if os.getenv("RENDER") and not cfg.database_url:
+        log.warning("!!! Running on Render with no online database: every order, customer and team member is LOST "
+                    "on the next deploy or restart. Set TURSO_DATABASE_URL (and TURSO_AUTH_TOKEN) !!!")
     if not cfg.webapp_url and cfg.webhook_url:
         from dataclasses import replace
         cfg = replace(cfg, webapp_url=cfg.webhook_url.rstrip("/") + "/app")
@@ -72,18 +113,17 @@ def _load() -> Config:
         menu_snapshot_path=Path(os.getenv("MENU_SNAPSHOT_PATH", HERE / "menu_snapshot.json")),
         banner_path=Path(os.getenv("BANNER_PATH", HERE / "assets" / "banner.jpg")),
         db_path=Path(os.getenv("DB_PATH", HERE / "bot.db")),
-        review_delay_seconds=int(os.getenv("REVIEW_DELAY_SECONDS", "600")),
+        review_delay_seconds=_int("REVIEW_DELAY_SECONDS", 600),
         ai_enabled=_flag("AI_ENABLED", True),
         telegram_api_base=os.getenv("TELEGRAM_API_BASE", "").strip(),
-        database_url=(os.getenv("TURSO_DATABASE_URL") or os.getenv("DATABASE_URL") or "").strip(),
+        database_url=_database_url(),
         database_token=os.getenv("TURSO_AUTH_TOKEN", "").strip(),
         # Render sets RENDER_EXTERNAL_URL on every web service by itself
         webhook_url=(os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip(),
-        port=int(os.getenv("PORT", "10000")),
+        port=_int("PORT", 10000),
         webapp_url=os.getenv("WEBAPP_URL", "").strip(),
-        owner_ids=tuple(int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",")
-                        if x.lstrip("-").isdigit()),
-        tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "3")),
+        owner_ids=_owner_ids(os.getenv("OWNER_IDS", "")),
+        tz_offset_hours=_int("TZ_OFFSET_HOURS", 3),
         # on by default on Render's free plan, which sleeps after 15 minutes without visitors
         keep_awake=_flag("KEEP_AWAKE", bool(os.getenv("RENDER_EXTERNAL_URL"))),
         chapa_secret_key=os.getenv("CHAPA_SECRET_KEY", "").strip(),

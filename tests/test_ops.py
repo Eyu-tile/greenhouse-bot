@@ -55,7 +55,7 @@ async def test_rider_signs_up_and_an_admin_approves(tmp_path):
         assert "You're in!" in h.all_text(APPLICANT["id"])
         assert (await api.ok("/api/me", APPLICANT))["role"] == "rider"
         member = bot_of(h).store.staff_member(APPLICANT["id"])
-        assert member["phone"] == "+251911000999" and member["vehicle"] == "moto" and member["on_duty"] == 1
+        assert member["phone"] == "+251911000999" and member["vehicle"] == "moto" and member["on_duty"] == 0  # until they switch on
         # deciding twice is refused
         assert (await api.post("/api/staff/application", OWNER, id=APPLICANT["id"], approve=False)).status_code == 409
 

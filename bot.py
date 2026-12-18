@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import inspect
 import json
 import logging
 import re
 import time
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 
 from telegram import (
@@ -36,7 +38,7 @@ from telegram import (
     WebAppInfo,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -51,6 +53,7 @@ from telegram.ext import (
 )
 
 import db
+import rules as R
 import screens
 from ai import Interpretation, Waiter
 from cards import CardMaker
@@ -62,12 +65,71 @@ from screens import Screen
 from i18n import lang_of, tr
 from ops import NeedPhone, OpsMixin
 from rules import apply_menu_edits
-from staff import ActionError, StaffMixin, pin_from_address, valid_point
+from staff import MANAGERS, ActionError, StaffMixin, pin_from_address, valid_point
 
 log = logging.getLogger("greenhouse-bot")
 
 Ctx = ContextTypes.DEFAULT_TYPE
 CAPTION_LIMIT = 1024
+TEXT_LIMIT = 4096
+MAX_PER_DISH = 50     # more of one dish than this from the app: please call us
+MAX_LINES = 100       # different dishes in one app order
+RECEIPT_HOURS = 3     # a transfer receipt is taken this long after the payment step
+RETRY_PAUSE = 1.0     # seconds before trying a Telegram call again after a network error
+MAX_RETRY_WAIT = 5.0  # longest we wait when Telegram says "too many requests"
+
+
+def _seconds(value) -> float:
+    return value.total_seconds() if hasattr(value, "total_seconds") else float(value)
+
+
+async def tg_retry(call, *args, **kw):
+    """One Telegram call, tried again once after flood control (waiting up to 5 s) or a network hiccup.
+    BadRequest / Forbidden are raised at once: trying again won't change the answer."""
+    for attempt in (0, 1):
+        try:
+            return await call(*args, **kw)
+        except (BadRequest, Forbidden):
+            raise
+        except RetryAfter as e:
+            if attempt:
+                raise
+            await asyncio.sleep(min(_seconds(e.retry_after), MAX_RETRY_WAIT))
+        except (TimedOut, NetworkError):
+            if attempt:
+                raise
+            await asyncio.sleep(RETRY_PAUSE)
+
+
+def _plain(html_text: str) -> str:
+    return unescape(re.sub(r"<[^>]+>", "", html_text))
+
+
+def _with_lang(fn, *args, lang: str = "en", **kw):
+    """Call a shop helper (ops.py) in the customer's language when it takes one."""
+    try:
+        takes = "lang" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        takes = False
+    return fn(*args, lang=lang, **kw) if takes else fn(*args, **kw)
+
+
+def _to_int(value, default: int | None = None) -> int | None:
+    """A whole number from a button or the app, or `default` (never raises)."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else default
+    if isinstance(value, str) and re.fullmatch(r"\s*-?\d{1,15}\s*", value):
+        return int(value)
+    return default
+
+
+def _same_phone(a: str, b: str) -> bool:
+    da, db_ = re.sub(r"\D", "", a or ""), re.sub(r"\D", "", b or "")
+    return bool(da) and da[-9:] == db_[-9:]
 
 
 class RestaurantBot(StaffMixin, OpsMixin):
@@ -81,7 +143,11 @@ class RestaurantBot(StaffMixin, OpsMixin):
         self._applying = {a["user_id"] for a in store.applications("draft")}  # filling in a rider application
         self._menu_key: tuple | None = None
         self._menu: Menu | None = None
+        self._waiter_key: tuple | None = None
+        self._locks: dict[int, asyncio.Lock] = {}  # per customer: their updates and app orders, one at a time
+        self.text_block = True  # build_app turns this off in production (see register)
         screens.TZ_HOURS = cfg.tz_offset_hours
+        self._sync_waiter()
 
     @property
     def menu(self) -> Menu:
@@ -108,6 +174,42 @@ class RestaurantBot(StaffMixin, OpsMixin):
         """Use the designed cover assets/covers/<name>.jpg when there is one, else the website photo."""
         cover = self.cfg.banner_path.parent / "covers" / f"{name}.jpg"
         return screen._replace(photo=str(cover)) if cover.exists() else screen
+
+    @property
+    def base_delivery_fee(self) -> int:
+        """The delivery fee before any distance extra, from the shop rules."""
+        return R.delivery_fee(self.rules["delivery"], self.menu.restaurant.delivery_fee, None)[0]
+
+    @property
+    def pin_required(self) -> bool:
+        """Deliveries need a map pin when the shop only delivers up to some distance (and knows where it is)."""
+        return float(self.rules["delivery"].get("max_km") or 0) > 0 and self.shop_location is not None
+
+    def _sync_waiter(self) -> None:
+        """Give the AI waiter the menu customers see (owner edits included) and today's delivery fee."""
+        key = (id(self.menu), self.base_delivery_fee)
+        if key != self._waiter_key:
+            self.waiter.set_menu(self.menu, delivery_fee=key[1])
+            self._waiter_key = key
+
+    def _user_lock(self, user_id: int) -> asyncio.Lock:
+        return self._locks.setdefault(user_id, asyncio.Lock())
+
+    @staticmethod
+    async def _safely(what: str, coro) -> None:
+        """Run a step that comes after an order is saved: a failure is logged, and the next steps still run."""
+        try:
+            await coro
+        except Exception:
+            log.exception("%s failed (carrying on)", what)
+
+    def _set_phone(self, s: Session, phone: str, verified: bool = False) -> None:
+        """A new number is only verified when shared from the customer's own Telegram account."""
+        if not _same_phone(phone, s.phone):
+            s.phone_verified = verified
+        elif verified:
+            s.phone_verified = True
+        s.phone = phone
 
     def session(self, update: Update) -> Session:
         u = update.effective_user
@@ -157,25 +259,47 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 if "not modified" in str(e).lower():
                     return
                 log.debug("edit failed (%s); sending a new message", e)
+            except TelegramError as e:  # network trouble, flood control, blocked: try a fresh message
+                log.info("edit in chat %s failed (%s); sending a new message", chat_id, e)
+            except OSError as e:  # a local photo file went missing
+                log.warning("photo %s unreadable (%s)", photo, e)
+                photo = ""
         await self.send_screen(ctx, chat_id, Screen(text, kb, photo))
 
     async def send_screen(self, ctx: Ctx, chat_id: int, screen: Screen) -> Message | None:
+        """Send a screen (photo + caption, or text). Never raises: a failure is logged and gives None."""
         text, kb, photo = screen
         if photo and len(text) <= CAPTION_LIMIT:
             try:
-                sent = await ctx.bot.send_photo(chat_id, self._photo_input(photo), caption=text, reply_markup=kb)
+                sent = await tg_retry(ctx.bot.send_photo, chat_id, self._photo_input(photo), caption=text,
+                                      reply_markup=kb)
                 self._remember_file_id(photo, sent)
                 return sent
-            except BadRequest as e:  # Telegram couldn't fetch the photo: show the screen without it
+            except Forbidden:
+                log.warning("chat %s blocked the bot", chat_id)
+                return None
+            except (TelegramError, OSError) as e:  # e.g. Telegram couldn't fetch the photo: show the screen without it
                 log.warning("photo %s failed (%s); sending text only", photo, e)
         return await self.send(ctx, chat_id, text, kb)
 
     async def send(self, ctx: Ctx, chat_id: int, text: str, kb=None) -> Message | None:
+        """Send a message. Never raises (callers often run right after an order is saved): flood control and
+        network hiccups are retried once, then the failure is logged and None returned."""
         try:
-            return await ctx.bot.send_message(chat_id, text, reply_markup=kb)
+            return await tg_retry(ctx.bot.send_message, chat_id, text, reply_markup=kb)
         except Forbidden:
             log.warning("chat %s blocked the bot", chat_id)
         except BadRequest as e:
+            if len(text) > TEXT_LIMIT or "too long" in str(e).lower() or "parse entities" in str(e).lower():
+                short = _plain(text)
+                short = short if len(short) <= TEXT_LIMIT - 10 else short[:TEXT_LIMIT - 10] + "…"
+                try:  # too long, or broken HTML: plain text still gets the message through
+                    return await tg_retry(ctx.bot.send_message, chat_id, short, reply_markup=kb, parse_mode=None)
+                except TelegramError as e2:
+                    log.warning("could not message chat %s: %s", chat_id, e2)
+            else:
+                log.warning("could not message chat %s: %s", chat_id, e)
+        except TelegramError as e:
             log.warning("could not message chat %s: %s", chat_id, e)
         return None
 
@@ -190,8 +314,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
     # menu sync
     # =========================================================================
     async def refresh_menu(self, ctx: Ctx | None = None) -> None:
-        if await self.source.refresh():
-            self.waiter.set_menu(self.menu)
+        await self.source.refresh()
+        self._sync_waiter()
 
     # =========================================================================
     # customer: commands
@@ -208,8 +332,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if ctx.args and ctx.args[0] == "rider":  # t.me/<bot>?start=rider
             return await self.start_application(update, ctx)
         if ctx.args and ctx.args[0] == "paid":  # back from the Chapa payment page
-            return await update.effective_message.reply_text(
-                "🙏 Thanks! We're checking your payment; you'll get the confirmation here in a moment.")
+            return await self.send(ctx, s.chat_id, tr(s.lang, "paid_back"))
         if ctx.args and ctx.args[0] == "menu":  # deep link: t.me/<bot>?start=menu
             return await self.render(update, ctx, screens.categories(self.menu, s.cart, self.banner))
         await self.render(update, ctx, self.welcome(update.effective_user.first_name))
@@ -276,22 +399,26 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 return await self.render(update, ctx, screens.categories(m, s.cart, self.banner))
             return await self.render(update, ctx, self.with_cover(screens.category(m, data[4:], s.cart), data[4:]))
         if data.startswith("item:"):
-            _, item_id, variant_id, qty = data.split(":", 3)
-            if not m.item(item_id):  # menu changed since this button was shown
+            parts = data.split(":", 3)
+            if len(parts) != 4 or not m.item(parts[1]):  # menu changed since this button was shown
                 return await self.render(update, ctx, screens.categories(m, s.cart, self.banner))
-            screen = screens.item(m, item_id, variant_id, int(qty))
+            _, item_id, variant_id, qty = parts
+            screen = screens.item(m, item_id, variant_id, _to_int(qty, 1))
             card = await asyncio.to_thread(self.cards.card_for, m, m.item(item_id))
             return await self.render(update, ctx, screen._replace(photo=card) if card else screen)
         if data.startswith("add:"):
-            _, item_id, variant_id, qty = data.split(":", 3)
-            if item_id not in self.sold_out:
+            parts = data.split(":", 3)
+            if len(parts) != 4:
                 await q.answer()
-            key = m.line_key(item_id, variant_id or None)
+                return await self.render(update, ctx, screens.categories(m, s.cart, self.banner))
+            _, item_id, variant_id, qty = parts
             if item_id in self.sold_out:
-                await q.answer("Sorry, that one is sold out today 😔", show_alert=True)
+                await q.answer(tr(s.lang, "sold_out_one"), show_alert=True)
                 return
+            await q.answer()
+            key = m.line_key(item_id, variant_id or None)
             if m.is_valid_key(key):
-                s.cart[key] = min(screens.MAX_QTY, s.cart.get(key, 0) + int(qty))
+                s.cart[key] = min(screens.MAX_QTY, s.cart.get(key, 0) + max(1, _to_int(qty, 1)))
                 s.stage = "idle"
                 self.store.save_session(s)
             return await self.render(update, ctx, screens.cart(m, s.cart, s.notes))
@@ -351,7 +478,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if data.startswith("cancel:") and data[7:].isdigit():
             try:
                 await self.customer_cancel(s.user_id, int(data[7:]))
-            except ActionError as e:
+            except (ActionError, ValueError) as e:
                 return await self.send(ctx, s.chat_id, escape(str(e)))
             return await self.cmd_track(update, ctx)
 
@@ -361,7 +488,15 @@ class RestaurantBot(StaffMixin, OpsMixin):
     async def advance(self, update: Update, ctx: Ctx, s: Session) -> None:
         """Move the customer to the next missing step of checkout."""
         m = self.menu
-        s.cart = {k: v for k, v in s.cart.items() if m.is_valid_key(k)}  # drop dishes removed from the menu
+        lang = s.lang or "en"
+        removed = [k for k in s.cart if not m.is_valid_key(k)]
+        if removed:  # dishes taken off the menu since they were added: drop them, and say so
+            s.cart = {k: v for k, v in s.cart.items() if m.is_valid_key(k)}
+            self.store.save_session(s)
+            names = dict.fromkeys(escape(m.item(k.partition(":")[0]).name) if m.item(k.partition(":")[0])
+                                  else tr(lang, "a_dish") for k in removed)
+            await self.send(ctx, s.chat_id, tr(lang, "menu_removed", items=", ".join(names)))
+            update = _without_query(update)
         if not m.cart_lines(s.cart):
             s.stage = "idle"
             self.store.save_session(s)
@@ -369,8 +504,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if not self.accepting():
             s.stage = "idle"
             self.store.save_session(s)
+            later = (self.shop_open and self.rules["schedule"]["enabled"]
+                     and self.cfg.webapp_url.startswith("https://"))
             return await self.render(update, ctx, Screen(
-                self.closed_text() + "\nYour cart is saved. (In the app you can also order for later.)",
+                self.closed_msg(lang) + tr(lang, "closed_cart_saved") + (tr(lang, "closed_app_later") if later else ""),
                 screens.cart(m, s.cart, s.notes)[1]))
         gone = self.unavailable_lines(s.cart)
         if gone:
@@ -378,8 +515,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             s.cart = {k: v for k, v in s.cart.items() if k.partition(":")[0] not in out}
             s.stage = "idle"
             self.store.save_session(s)
-            await self.send(ctx, s.chat_id, "😔 Sold out today, so I took it out of your cart: "
-                                            + ", ".join(escape(n) for n in gone))
+            await self.send(ctx, s.chat_id, tr(lang, "sold_out_removed", items=", ".join(escape(n) for n in gone)))
             return await self.render(_without_query(update), ctx, screens.cart(m, s.cart, s.notes))
         if not s.upsell_done and m.should_offer_upsell(s.cart):
             s.stage = "upsell"
@@ -389,11 +525,17 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if s.fulfillment not in ("delivery", "pickup"):
             s.stage = "fulfillment"
             self.store.save_session(s)
-            return await self.render(update, ctx, screens.fulfillment(m))
+            return await self.render(update, ctx, screens.fulfillment(m, self.base_delivery_fee))
         if s.fulfillment == "delivery" and not s.address:
             s.stage = "address"
             self.store.save_session(s)
-            return await self.render(update, ctx, screens.ask_address(s.last_address))
+            last = s.last_address if not self.pin_required or pin_from_address(s.last_address) else ""
+            return await self.render(update, ctx, screens.ask_address(last, self.pin_required))
+        if s.fulfillment == "delivery" and self.pin_required and not pin_from_address(s.address):
+            # the shop delivers only so far: a typed address alone can't be checked
+            s.stage = "address"
+            self.store.save_session(s)
+            return await self.render(update, ctx, Screen(tr(lang, "share_location")))
         if s.fulfillment == "delivery" and not s.phone:
             s.stage = "phone"
             self.store.save_session(s)
@@ -409,9 +551,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if q["error"]:  # outside the delivery zone
             s.stage, s.address = "address", ""
             self.store.save_session(s)
-            await self.send(ctx, s.chat_id, "📍 " + escape(q["error"]) + " Please send another address, or choose "
-                                                                          "pickup.")
-            return await self.render(_without_query(update), ctx, screens.fulfillment(m))
+            await self.send(ctx, s.chat_id, tr(lang, "zone_error", error=escape(q["error"])))
+            return await self.render(_without_query(update), ctx, screens.fulfillment(m, self.base_delivery_fee))
         s.stage = "payment"
         self.store.save_session(s)
         await self.render(update, ctx, screens.summary(m, s.cart, s.notes, s.fulfillment, s.address, s.phone,
@@ -424,23 +565,50 @@ class RestaurantBot(StaffMixin, OpsMixin):
         contact = update.effective_message.contact
         if s.human_mode:
             return await self.relay_to_staff(update, ctx, s)
-        s.phone = contact.phone_number if contact.phone_number.startswith("+") else "+" + contact.phone_number
-        if contact.user_id == update.effective_user.id:
-            s.phone_verified = True
+        phone = contact.phone_number if contact.phone_number.startswith("+") else "+" + contact.phone_number
+        self._set_phone(s, phone, verified=contact.user_id == update.effective_user.id)
         self.store.save_session(s)
-        await ctx.bot.send_message(s.chat_id, f"Thanks! 📱 {escape(s.phone)} saved.", reply_markup=ReplyKeyboardRemove())
+        await self.send(ctx, s.chat_id, tr(s.lang, "phone_saved", phone=escape(s.phone)), ReplyKeyboardRemove())
         if s.stage == "phone":
             await self.advance(update, ctx, s)
 
+    # =========================================================================
+    # paying and placing the order
+    # =========================================================================
+    def closed_msg(self, lang: str) -> str:
+        return _with_lang(self.closed_text, lang=lang)
+
+    def order_problem(self, s: Session, lang: str, q: dict | None = None,
+                      scheduled_for: float | None = None) -> str | None:
+        """Why this chat order can't be placed right now (closed, sold out, outside the delivery zone),
+        translated; None when it can."""
+        if not self.shop_open or (scheduled_for is None and not self.accepting()):
+            return self.closed_msg(lang)
+        gone = self.unavailable_lines(s.cart)
+        if gone:
+            return tr(lang, "sold_out_app", items=", ".join(escape(n) for n in gone))
+        q = q or self.session_quote(s)
+        if q["error"]:
+            return tr(lang, "zone_error", error=escape(q["error"]))
+        return None
+
+    def _set_pending(self, user_id: int, value: dict | None) -> None:
+        """What the customer was shown for a transfer (total, promo, later time). Every payment choice
+        rewrites it, so an old promo or time can never reach a later receipt."""
+        self.store.set_setting(f"pending:{user_id}", json.dumps(value) if value else "")
+
     async def on_pay(self, update: Update, ctx: Ctx, s: Session, method: str) -> None:
         m = self.menu
+        lang = s.lang or "en"
         if s.stage not in ("payment", "receipt") or not m.cart_lines(s.cart):
-            return await self.render(update, ctx, Screen("This order was already placed or changed 🙂",
-                                                         self.welcome()[1]))
+            return await self.render(update, ctx, Screen(tr(lang, "already_placed"), self.welcome()[1]))
+        self._set_pending(s.user_id, None)
+        if self.order_problem(s, lang):  # closed, sold out or out of the zone since the summary: advance explains
+            return await self.advance(update, ctx, s)
         q = self.session_quote(s)
         total = q["total"]
         try:
-            self.order_guard(s, "cash" if method == "cash" else "transfer")
+            _with_lang(self.order_guard, s, "cash" if method == "cash" else "transfer", lang=lang)
         except NeedPhone as e:
             s.stage = "phone"
             self.store.save_session(s)
@@ -452,12 +620,13 @@ class RestaurantBot(StaffMixin, OpsMixin):
             return await self.finalize(update, ctx, s, payment="cash", paid=False)
         if method.startswith("tr:"):
             accounts = m.restaurant.active_transfer_accounts
-            n = int(method[3:])
-            if n < len(accounts):
+            n = _to_int(method[3:], -1)
+            if 0 <= n < len(accounts):
                 s.stage = "receipt"
                 s.pay_method = accounts[n]["name"]
                 self.store.save_session(s)
-                return await self.render(update, ctx, screens.transfer_instructions(m, accounts[n], total))
+                self._set_pending(s.user_id, {"at": time.time(), "total": total, "promo": "", "scheduled_for": None})
+                return await self.render(update, ctx, screens.transfer_instructions(m, accounts[n], total, lang))
         if method == "card" and self.cfg.payment_provider_token:
             prices = [LabeledPrice(f"{n_} × {n}"[:32], t) for _, n, n_, t in m.cart_lines(s.cart)]
             if s.fulfillment == "delivery" and q["fee"]:
@@ -465,15 +634,18 @@ class RestaurantBot(StaffMixin, OpsMixin):
             if q["discount"]:
                 prices.append(LabeledPrice("Discount", -q["discount"]))
             items = ", ".join(f"{n_}× {n}" for _, n, n_, _ in m.cart_lines(s.cart))
-            await ctx.bot.send_invoice(
-                chat_id=s.chat_id,
-                title=f"{m.restaurant.name} order"[:32],
-                description=items[:255],
-                payload=f"{s.user_id}:{total}:{int(time.time())}",
-                provider_token=self.cfg.payment_provider_token,
-                currency=self.cfg.currency_code,
-                prices=prices,
-            )
+            try:
+                await tg_retry(ctx.bot.send_invoice,
+                               chat_id=s.chat_id,
+                               title=f"{m.restaurant.name} order"[:32],
+                               description=items[:255],
+                               payload=f"{s.user_id}:{total}:{int(time.time())}",
+                               provider_token=self.cfg.payment_provider_token,
+                               currency=self.cfg.currency_code,
+                               prices=prices)
+            except TelegramError as e:
+                log.warning("could not send the card invoice: %s", e)
+                await self.send(ctx, s.chat_id, tr(lang, "oops"))
             return
         if method == "card" and self.cfg.demo_payments:
             return await self.render(update, ctx, screens.demo_pay(m, total))
@@ -484,6 +656,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
     async def on_precheckout(self, update: Update, ctx: Ctx) -> None:
         q = update.pre_checkout_query
         s = self.store.get_session(q.from_user.id, q.from_user.id)
+        lang = s.lang or lang_of(q.from_user.language_code)
+        problem = None
         try:
             user_id, total, _ = q.invoice_payload.split(":")
             ok = (int(user_id) == s.user_id and s.stage == "payment"
@@ -491,20 +665,25 @@ class RestaurantBot(StaffMixin, OpsMixin):
                   and q.total_amount == int(total))
         except ValueError:
             ok = False
-        if ok:
+        if ok:  # last chance to say no before the money is taken
+            problem = self.order_problem(s, lang)
+        if ok and not problem:
             await q.answer(ok=True)
         else:
-            await q.answer(ok=False, error_message="Your order changed since this invoice was created. "
-                                                   "Please review it and tap Pay again.")
+            await q.answer(ok=False, error_message=_plain(problem or tr(lang, "invoice_changed"))[:200])
 
     async def on_successful_payment(self, update: Update, ctx: Ctx) -> None:
         s = self.session(update)
         if s.stage != "payment" or not s.cart:
-            log.error("payment received for user %s with no pending order: %s", s.user_id,
-                      update.effective_message.successful_payment)
-            await self.send(ctx, s.chat_id, "✅ Payment received. Our team will confirm your order shortly.")
-            await self.notify_support(ctx, f"⚠️ Payment received from {escape(s.name)} but no pending order was "
-                                           "found. Please check manually.")
+            pay = update.effective_message.successful_payment
+            log.error("card payment from user %s with no pending order (charge %s, %s %s)", s.user_id,
+                      pay.telegram_payment_charge_id, pay.total_amount, pay.currency)
+            await self.send(ctx, s.chat_id, tr(s.lang, "payment_no_order"))
+            alert = (f"⚠️ Card payment of {self.menu.money(pay.total_amount)} received from "
+                     f'<a href="tg://user?id={s.user_id}">{escape(s.name or "a customer")}</a> but no pending order '
+                     f"was found. Please check manually (charge {escape(pay.telegram_payment_charge_id)}).")
+            if not await self.notify_support(ctx, alert):  # no team chat (or it failed): tell the managers
+                await self._safely("payment alert", self.dm(ctx, self.ids_with_role(*MANAGERS), alert))
             return
         await self.finalize(update, ctx, s, payment="card", paid=True)
 
@@ -513,20 +692,62 @@ class RestaurantBot(StaffMixin, OpsMixin):
         msg = update.effective_message
         if not self.menu.cart_lines(s.cart):
             return await self.advance(update, ctx, s)
+        pending = self._json_setting(f"pending:{s.user_id}", {})
+        at = pending.get("at")
+        if not isinstance(at, (int, float)) or time.time() - at > RECEIPT_HOURS * 3600:
+            self._set_pending(s.user_id, None)
+            return await self._refuse_receipt(update, ctx, s, tr(s.lang, "receipt_expired"), msg)
         await self.finalize(update, ctx, s, payment=f"transfer:{s.pay_method}", paid=False, receipt=msg)
+
+    async def _refuse_receipt(self, update: Update, ctx: Ctx, s: Session, reason: str, receipt: Message) -> None:
+        """A receipt we can't turn into an order: the customer may already have paid, so the team gets it."""
+        lang = s.lang or "en"
+        r = self.menu.restaurant
+        s.stage = "idle"
+        self.store.save_session(s)
+        await self.send(ctx, s.chat_id, tr(lang, "receipt_refused", reason=reason, phone=escape(r.phone)))
+        await self.render(_without_query(update), ctx, screens.cart(self.menu, s.cart, s.notes))
+        note = (f'⚠️ <a href="tg://user?id={s.user_id}">{escape(s.name or "A customer")}</a> sent a payment receipt, '
+                f"but the order could not be placed:\n{reason}\nPlease check it and refund if they paid."
+                + (f" 📞 {escape(s.phone)}" if s.phone else ""))
+        targets = [self.cfg.support_chat_id] if self.cfg.support_chat_id else self.ids_with_role(*MANAGERS)
+        for chat in targets:
+            if await self.send(ctx, chat, note):
+                try:
+                    await tg_retry(ctx.bot.copy_message, chat, receipt.chat_id, receipt.message_id)
+                except TelegramError as e:
+                    log.warning("could not copy the receipt to %s: %s", chat, e)
 
     async def finalize(self, update: Update, ctx: Ctx, s: Session, payment: str, paid: bool,
                        receipt: Message | None = None) -> None:
-        q, scheduled_for = self.session_quote(s), None
-        if payment.startswith("transfer"):  # a promo code or a later time chosen in the app
+        lang = s.lang or "en"
+        m = self.menu
+        q, scheduled_for, warning = self.session_quote(s), None, ""
+        if payment.startswith("transfer"):  # a promo code or a later time chosen in the app, and the total shown
             extra = self._json_setting(f"pending:{s.user_id}", {})
-            if extra and time.time() - extra.get("at", 0) < 3 * 3600:
-                code = extra.get("promo") if extra.get("promo") != "LOYALTY" else ""
-                q = self.quote(s.cart, s.fulfillment, pin_from_address(s.address), s.user_id, code or "")
-                scheduled_for = extra.get("scheduled_for")
-            if extra:
-                self.store.set_setting(f"pending:{s.user_id}", "")
-        order = await self.place_order_from(s, payment, paid, q, scheduled_for)
+            code = extra.get("promo") if extra.get("promo") != "LOYALTY" else ""
+            q = self.quote(s.cart, s.fulfillment, pin_from_address(s.address), s.user_id, code or "")
+            scheduled_for = extra.get("scheduled_for") if isinstance(extra.get("scheduled_for"), (int, float)) else None
+            shown = extra.get("total")
+            if isinstance(shown, int) and shown != q["total"]:
+                warning = (f"⚠️ The customer was asked to pay <b>{m.money(shown)}</b>, but the order total is now "
+                           f"<b>{m.money(q['total'])}</b>. Check the amount on the receipt.")
+        problem = self.order_problem(s, lang, q, scheduled_for)
+        if problem is None and payment.startswith("transfer"):
+            try:  # e.g. the open-order limit, reached while they were paying
+                _with_lang(self.order_guard, s, "transfer", lang=lang)
+            except ValueError as e:
+                problem = escape(str(e))
+        if problem:
+            if payment == "card" and paid:  # the money is already taken: place it, the team decides
+                warning = (warning + "\n" if warning else "") + f"⚠️ Paid by card, but: {problem}"
+            elif receipt is not None:
+                return await self._refuse_receipt(update, ctx, s, problem, receipt)
+            else:
+                return await self.advance(update, ctx, s)
+        if payment.startswith("transfer"):
+            self._set_pending(s.user_id, None)
+        order = await self.create_order_from(s, payment, paid, q, scheduled_for)
         if receipt is not None:
             file_id = (receipt.photo[-1].file_id if receipt.photo else
                        receipt.document.file_id if receipt.document else "")
@@ -534,99 +755,166 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 order = self.store.update_order(order.id, receipt_file=file_id)
         s.reset_order()
         self.store.save_session(s)
-        await self.render(update, ctx, screens.confirmed(self.menu, order))
-        await self.post_to_kitchen(ctx, order, receipt)
+        # the order is saved: from here on, one failing message must not stop the next
+        await self._safely("order confirmation", self.render(update, ctx, screens.confirmed(m, order, lang)))
+        await self._safely("kitchen ticket", self.post_to_kitchen(ctx, order, receipt, warning))
 
-    async def place_app_order(self, user: dict, data: dict) -> dict:
-        """An order from the Mini App. Raises ValueError with a message for the customer."""
+    async def create_order_from(self, s: Session, payment: str, paid: bool, q: dict,
+                                scheduled_for: float | None = None, order_key: str | None = None) -> Order:
+        """Save the order with a snapshot of its lines (names, sizes, prices as the customer saw them)."""
+        o = self.store.create_order(s, self.menu.restaurant.order_prefix, q["subtotal"], q["fee"], payment, paid,
+                                    discount=q["discount"], promo=q["promo"], scheduled_for=scheduled_for,
+                                    order_key=order_key, items=self.menu.snapshot(s.cart))
+        return self.pin_order(o)
+
+    @staticmethod
+    def _placed(o: Order) -> dict:
+        return {"ok": True, "next": "done", "code": o.code, "total": o.total, "drop_code": o.drop_code}
+
+    def _app_cart(self, raw, lang: str) -> dict[str, int]:
         m = self.menu
+        too_many = tr(lang, "too_many", n=MAX_PER_DISH, phone=escape(m.restaurant.phone))
+        if not isinstance(raw, dict):
+            raise ValueError(tr(lang, "cart_empty"))
+        if len(raw) > MAX_LINES:
+            raise ValueError(too_many)
         cart: dict[str, int] = {}
-        for key, qty in (data.get("cart") or {}).items() if isinstance(data.get("cart"), dict) else []:
-            if isinstance(qty, int) and 0 < qty <= 99 and m.is_valid_key(str(key)):
+        for key, qty in raw.items():
+            if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+                continue
+            if qty > MAX_PER_DISH:
+                raise ValueError(too_many)
+            if m.is_valid_key(str(key)):
                 cart[str(key)] = qty
         if not m.cart_lines(cart):
-            raise ValueError("Your cart is empty, or those dishes are no longer on the menu.")
-        scheduled_for = self.check_schedule(data.get("scheduled_for"))
+            raise ValueError(tr(lang, "cart_empty"))
+        return cart
+
+    async def place_app_order(self, user: dict, data: dict) -> dict:
+        """An order from the Mini App. Raises ValueError with a message for the customer, in their language.
+        One at a time per customer, so a double tap can't slip two orders past the checks."""
+        lock = self._user_lock(user["id"])
+        overlapped = lock.locked()  # sent while their previous order was still being placed: a double tap
+        async with lock:
+            return await self._place_app_order(user, data if isinstance(data, dict) else {}, overlapped)
+
+    async def _place_app_order(self, user: dict, data: dict, overlapped: bool = False) -> dict:
+        m = self.menu
+        s = self.store.get_session(user["id"], user["id"], " ".join(
+            x for x in (user.get("first_name", ""), user.get("last_name", "")) if x))
+        lang = s.lang or lang_of(user.get("language_code"))
+        raw_key = data.get("order_key")
+        order_key = str(raw_key).strip()[:64] if isinstance(raw_key, (str, int)) and str(raw_key).strip() else None
+        if order_key:  # the app sent this order before (a retry after a timeout): same answer, no second order
+            old = self.store.order_by_key(s.user_id, order_key)
+            if old:
+                return self._placed(old)
+        cart = self._app_cart(data.get("cart"), lang)
+        scheduled_for = _with_lang(self.check_schedule, data.get("scheduled_for"), lang=lang)
         if not self.shop_open or (scheduled_for is None and not self.accepting()):
-            raise ValueError(self.closed_text() + (" You can order for later instead." if self.shop_open and
-                                                   self.rules["schedule"]["enabled"] else ""))
+            raise ValueError(self.closed_msg(lang) + (tr(lang, "order_later") if self.shop_open and
+                                                      self.rules["schedule"]["enabled"] else ""))
         gone = self.unavailable_lines(cart)
         if gone:
-            raise ValueError("Sorry, sold out today: " + ", ".join(gone) + ". Please remove it from your cart.")
+            raise ValueError(tr(lang, "sold_out_app", items=", ".join(gone)))
         fulfillment = data.get("fulfillment")
         if fulfillment not in ("delivery", "pickup"):
-            raise ValueError("Please choose delivery or pickup.")
+            raise ValueError(tr(lang, "choose_fulfillment"))
         address = str(data.get("address") or "").strip()[:300]
         phone = str(data.get("phone") or "").strip()[:30]
         pin = valid_point(data.get("lat"), data.get("lon")) if fulfillment == "delivery" else None
         if fulfillment == "delivery" and not address and not pin:
-            raise ValueError("Please tell us where to deliver, or pin it on the map.")
+            raise ValueError(tr(lang, "need_address"))
+        if fulfillment == "delivery" and not pin and self.pin_required:
+            raise ValueError(tr(lang, "need_pin"))
         if pin:  # kept in the address like a location shared in the chat, so every payment path keeps it
             address = (address or "Pinned on the map") + f" · 📍 https://maps.google.com/?q={pin[0]:.6f},{pin[1]:.6f}"
         if fulfillment == "delivery" and len(re.sub(r"\D", "", phone)) < 9:
-            raise ValueError("Please add a phone number the rider can call.")
+            raise ValueError(tr(lang, "need_rider_phone"))
         method = str(data.get("payment") or "")
 
-        s = self.store.get_session(user["id"], user["id"], " ".join(
-            x for x in (user.get("first_name", ""), user.get("last_name", "")) if x))
         if s.human_mode:
-            await self.end_human(self.ctx, s, by_staff=False)
+            await self._safely("ending the team chat", self.end_human(self.ctx, s, by_staff=False))
             s = self.store.get_session(user["id"], user["id"])
-        q = self.quote(cart, fulfillment, pin, s.user_id, str(data.get("promo") or ""))
-        self.check_quote(q)
-        if data.get("expect_total") not in (None, "") and int(data["expect_total"]) != q["total"]:
-            raise ValueError(f"The price changed to {m.money(q['total'])}. Please check your order and try again.")
-        self.order_guard(s, method if method == "cash" else "online")
+        q = _with_lang(self.quote, cart, fulfillment, pin, s.user_id, str(data.get("promo") or ""), lang=lang)
+        _with_lang(self.check_quote, q, lang=lang)
+        expect = data.get("expect_total")
+        if expect not in (None, ""):
+            expected = _to_int(expect)
+            if expected is None:
+                raise ValueError(tr(lang, "check_order"))
+            if expected != q["total"]:
+                raise ValueError(tr(lang, "price_changed", total=m.money(q["total"])))
+        notes = str(data.get("notes") or "").strip()[:300]
+        if method == "cash" and not order_key and overlapped:  # a double tap from an app without order keys
+            last = self.store.latest_order(s.user_id)
+            if (last and last.status == db.NEW and time.time() - last.created_at < 30 and last.cart == cart
+                    and last.fulfillment == fulfillment and last.payment == "cash" and last.total == q["total"]
+                    and last.notes == notes):
+                return self._placed(last)
+        _with_lang(self.order_guard, s, method if method == "cash" else "online", lang=lang)
         s.cart, s.fulfillment, s.upsell_done = cart, fulfillment, True
-        s.notes = str(data.get("notes") or "").strip()[:300]
+        s.notes = notes
         s.address = address if fulfillment == "delivery" else ""
         if phone:
-            s.phone = phone
+            self._set_phone(s, phone)
         total = q["total"]
         ctx = self.ctx
 
         if method == "cash" and m.restaurant.cash:
-            order = await self.place_order_from(s, "cash", False, q, scheduled_for)
+            self._set_pending(s.user_id, None)
+            order = await self.create_order_from(s, "cash", False, q, scheduled_for, order_key)
             s.reset_order()
             self.store.save_session(s)
-            await self.send(ctx, s.chat_id, screens.confirmed(m, order))
-            await self.post_to_kitchen(ctx, order)
-            return {"ok": True, "next": "done", "code": order.code, "total": total, "drop_code": order.drop_code}
+            # saved: the app must get its answer even if Telegram is having a bad moment
+            await self._safely("order confirmation", self.send(ctx, s.chat_id, screens.confirmed(m, order, lang)))
+            await self._safely("kitchen ticket", self.post_to_kitchen(ctx, order))
+            return self._placed(order)
         if method == "chapa" and self.chapa:
+            self._set_pending(s.user_id, None)
             self.store.save_session(s)
             from chapa import ChapaError
             try:
                 return await self.start_chapa(s, q, scheduled_for)
             except ChapaError as e:
-                raise ValueError(str(e))
+                log.warning("Chapa checkout failed: %s", e)
+                raise ValueError(tr(lang, "chapa_failed"))
         accounts = m.restaurant.active_transfer_accounts
-        if method.startswith("tr:") and method[3:].isdigit() and int(method[3:]) < len(accounts):
-            if scheduled_for or q["discount"]:
-                # the chat that takes the receipt can't carry these; keep them for when it arrives
-                self.store.set_setting(f"pending:{s.user_id}", json.dumps(
-                    {"scheduled_for": scheduled_for, "promo": q["promo"], "at": time.time()}))
-            account = accounts[int(method[3:])]
+        n = _to_int(method[3:], -1) if method.startswith("tr:") else -1
+        if 0 <= n < len(accounts):
+            # the chat that takes the receipt can't carry these; keep them for when it arrives
+            self._set_pending(s.user_id, {"scheduled_for": scheduled_for, "promo": q["promo"], "at": time.time(),
+                                          "total": total})
+            account = accounts[n]
             s.stage, s.pay_method = "receipt", account["name"]
             self.store.save_session(s)
-            await self.send_screen(ctx, s.chat_id, screens.transfer_instructions(m, account, total))
+            await self._safely("transfer instructions", self.send_screen(
+                ctx, s.chat_id, screens.transfer_instructions(m, account, total, lang)))
             return {"ok": True, "next": "receipt", "total": total, "account": account}
         if method == "card" and self.cfg.payment_provider_token:
-            if scheduled_for or q["discount"]:
-                raise ValueError("Card payment can't be used with a promo code or a later time yet. "
-                                 "Please choose another way to pay.")
+            if scheduled_for or (q["discount"] and q["promo"] != "LOYALTY"):
+                raise ValueError(tr(lang, "card_no_promo"))
+            self._set_pending(s.user_id, None)
             s.stage = "payment"
             self.store.save_session(s)
             prices = [LabeledPrice(f"{n_} × {n}"[:32], t) for _, n, n_, t in m.cart_lines(cart)]
             if q["fee"]:
                 prices.append(LabeledPrice("Delivery", q["fee"]))
-            link = await ctx.bot.create_invoice_link(
-                title=f"{m.restaurant.name} order"[:32],
-                description=", ".join(f"{n_}× {n}" for _, n, n_, _ in m.cart_lines(cart))[:255],
-                payload=f"{s.user_id}:{total}:{int(time.time())}",
-                provider_token=self.cfg.payment_provider_token,
-                currency=self.cfg.currency_code, prices=prices)
+            if q["discount"]:  # the loyalty reward
+                prices.append(LabeledPrice("Discount", -q["discount"]))
+            try:
+                link = await tg_retry(
+                    ctx.bot.create_invoice_link,
+                    title=f"{m.restaurant.name} order"[:32],
+                    description=", ".join(f"{n_}× {n}" for _, n, n_, _ in m.cart_lines(cart))[:255],
+                    payload=f"{s.user_id}:{total}:{int(time.time())}",
+                    provider_token=self.cfg.payment_provider_token,
+                    currency=self.cfg.currency_code, prices=prices)
+            except TelegramError as e:
+                log.warning("could not create the card invoice: %s", e)
+                raise ValueError(tr(lang, "oops"))
             return {"ok": True, "next": "invoice", "invoice_url": link, "total": total}
-        raise ValueError("Please choose how you'd like to pay.")
+        raise ValueError(tr(lang, "choose_payment"))
 
     def pin_order(self, order: Order) -> Order:
         """Save the customer's map spot on a delivery order, if they shared one."""
@@ -642,6 +930,11 @@ class RestaurantBot(StaffMixin, OpsMixin):
     # customer: free text (the AI waiter)
     # =========================================================================
     async def on_text(self, update: Update, ctx: Ctx) -> None:
+        """Runs beside other updates (the AI can take seconds), but one at a time per customer."""
+        async with self._user_lock(update.effective_user.id):
+            await self._on_text(update, ctx)
+
+    async def _on_text(self, update: Update, ctx: Ctx) -> None:
         if await self.on_application_message(update, ctx):
             return
         s = self.session(update)
@@ -652,11 +945,19 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if not text:
             return
         if s.stage == "receipt":
-            return await self.send(ctx, s.chat_id, "Please send a <b>screenshot</b> of the payment receipt 📸, "
-                                                   "or tap “Other payment options”.")
-        await ctx.bot.send_chat_action(s.chat_id, ChatAction.TYPING)
-        it = await self.waiter.interpret(text, s.stage, s.cart, s.notes)
-        log.info("user %s stage=%s text=%r -> %s", s.user_id, s.stage, text, it.model_dump(exclude_defaults=True))
+            return await self.send(ctx, s.chat_id, tr(s.lang, "send_receipt"))
+        try:
+            await ctx.bot.send_chat_action(s.chat_id, ChatAction.TYPING)
+        except TelegramError:
+            pass
+        self._sync_waiter()
+        it = await self.waiter.interpret(text, s.stage, dict(s.cart), s.notes)
+        log.debug("user %s stage=%s text of %d chars -> %s via %s", s.user_id, s.stage, len(text), it.action,
+                  it.source)
+        # the app, a payment or a team member may have changed the session while the AI was thinking
+        s = self.session(update)
+        if s.human_mode:
+            return await self.relay_to_staff(update, ctx, s)
         await self.apply(update, ctx, s, it, text)
 
     async def apply(self, update: Update, ctx: Ctx, s: Session, it: Interpretation, text: str) -> None:
@@ -696,7 +997,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         elif stage == "address" and not changed_items and it.action == "none" and len(text) >= 5:
             s.address = text  # they answered the address question
         if it.phone:
-            s.phone = it.phone
+            self._set_phone(s, it.phone)
         self.store.save_session(s)
 
         reply = it.reply
@@ -706,8 +1007,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             await self.send(ctx, s.chat_id, escape(reply),
                             ReplyKeyboardRemove() if stage == "phone" and s.phone else None)
         elif stage == "phone" and s.phone:
-            await ctx.bot.send_message(s.chat_id, f"Thanks! 📱 {escape(s.phone)} saved.",
-                                       reply_markup=ReplyKeyboardRemove())
+            await self.send(ctx, s.chat_id, tr(s.lang, "phone_saved", phone=escape(s.phone)), ReplyKeyboardRemove())
 
         if it.action == "track_order":
             return await self.cmd_track(update, ctx)
@@ -724,8 +1024,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if it.action == "greeting":
             return await self.cmd_start(update, ctx)
         if not reply:
-            await self.send(ctx, s.chat_id, "Sorry, I didn't quite get that 🙈 Tap a button below, "
-                                            "or tell me what you'd like to eat.")
+            await self.send(ctx, s.chat_id, tr(s.lang, "not_understood"))
             return await self.cmd_start(update, ctx)
         # Otherwise the AI answered a question; the reply above is enough.
 
@@ -739,11 +1038,13 @@ class RestaurantBot(StaffMixin, OpsMixin):
             return await self.relay_to_staff(update, ctx, s)
         loc = update.effective_message.location
         if s.stage in ("address", "fulfillment", "payment", "phone") or s.fulfillment == "delivery":
-            s.address = f"📍 https://maps.google.com/?q={loc.latitude:.6f},{loc.longitude:.6f}"
+            spot = f"📍 https://maps.google.com/?q={loc.latitude:.6f},{loc.longitude:.6f}"
+            typed = s.address if s.stage == "address" and s.address and not pin_from_address(s.address) else ""
+            s.address = f"{typed} · {spot}" if typed else spot  # keep the landmarks they typed for the rider
             s.fulfillment = "delivery"
             self.store.save_session(s)
             return await self.advance(update, ctx, s)
-        await self.send(ctx, s.chat_id, "Thanks! I'll use that when you check out 📍")
+        await self.send(ctx, s.chat_id, tr(s.lang, "location_later"))
 
     async def on_other_message(self, update: Update, ctx: Ctx) -> None:
         if await self.on_application_message(update, ctx):
@@ -756,32 +1057,40 @@ class RestaurantBot(StaffMixin, OpsMixin):
                                                                                                          "application/pdf")))
         if s.stage == "receipt" and is_image:
             return await self.on_receipt(update, ctx, s)
-        await self.send(ctx, s.chat_id, "I can read text messages 🙂 Tap a button or tell me what you'd like.")
+        await self.send(ctx, s.chat_id, tr(s.lang, "only_text"))
 
     # =========================================================================
     # kitchen
     # =========================================================================
-    async def post_to_kitchen(self, ctx: Ctx, o: Order, receipt: Message | None = None) -> None:
-        """A new order: to the admins in private (staff.py) and to the staff group as a log."""
-        await self.notify_new_order(ctx, o)
+    async def post_to_kitchen(self, ctx: Ctx, o: Order, receipt: Message | None = None, warning: str = "") -> None:
+        """A new order: to the admins in private (staff.py) and to the staff group as a log. Each step on its
+        own, so one failing doesn't keep the order from the others. `warning`: a note for the team (HTML)."""
+        await self._safely("new-order DMs", self.notify_new_order(ctx, o))
+        if warning:
+            await self._safely("order warning", self.dm(ctx, self.ids_with_role(*MANAGERS), f"<b>{o.code}</b>: {warning}"))
         if not self.cfg.kitchen_chat_id:
             if not self.ids_with_role("owner", "admin"):
                 log.warning("No staff group and no admins yet; order %s reached nobody", o.code)
             return
         text, kb, _ = screens.kitchen_card(self.menu, o)
+        if warning:
+            text += f"\n\n{warning}"
         sent = await self.send(ctx, self.cfg.kitchen_chat_id, text, kb)
         if sent:
-            self.store.update_order(o.id, kitchen_msg_id=sent.message_id)
+            try:
+                self.store.update_order(o.id, kitchen_msg_id=sent.message_id)
+            except Exception:
+                log.exception("could not save the staff group card id of %s", o.code)
             if receipt is not None:
                 try:
-                    await ctx.bot.copy_message(self.cfg.kitchen_chat_id, receipt.chat_id, receipt.message_id,
-                                               reply_to_message_id=sent.message_id,
-                                               caption=f"🧾 Payment receipt for {o.code}")
+                    await tg_retry(ctx.bot.copy_message, self.cfg.kitchen_chat_id, receipt.chat_id,
+                                   receipt.message_id, reply_to_message_id=sent.message_id,
+                                   caption=f"🧾 Payment receipt for {o.code}")
                 except TelegramError as e:
                     log.warning("could not copy receipt: %s", e)
         elif not self.ids_with_role("owner", "admin"):
-            await self.send(ctx, o.chat_id, "⚠️ We couldn't reach the kitchen automatically. "
-                                            f"Please call us at {escape(self.menu.restaurant.phone)}.")
+            await self.send(ctx, o.chat_id, tr(self.lang_for(o.user_id), "kitchen_unreachable",
+                                               phone=escape(self.menu.restaurant.phone)))
 
     async def refresh_kitchen_card(self, message: Message, o: Order) -> None:
         text, kb, _ = screens.kitchen_card(self.menu, o)
@@ -839,7 +1148,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         o = self.store.get_order(ctx.job.data["order_id"])
         if o and o.rating is None:
             self.store.update_order(o.id, rating_asked=1)
-            text, kb, _ = screens.rating_request(self.menu, o)
+            text, kb, _ = screens.rating_request(self.menu, o, self.lang_for(o.user_id))
             await self.send(ctx, o.chat_id, text, kb)
 
     async def resume_ratings(self, ctx: Ctx) -> None:
@@ -850,15 +1159,18 @@ class RestaurantBot(StaffMixin, OpsMixin):
                                    data={"order_id": o.id}, name=f"rating-{o.id}")
 
     async def on_rating(self, update: Update, ctx: Ctx, s: Session, data: str) -> None:
-        _, order_id, stars = data.split(":")
-        o = self.store.get_order(int(order_id))
-        stars = max(1, min(5, int(stars)))
+        parts = data.split(":")
+        order_id, stars = (_to_int(parts[1]), _to_int(parts[2])) if len(parts) == 3 else (None, None)
+        if order_id is None or stars is None:
+            return
+        o = self.store.get_order(order_id)
+        stars = max(1, min(5, stars))
         if o is None or o.user_id != s.user_id:
             return
         if o.rating:
-            return await self.render(update, ctx, screens.rating_thanks(self.menu, o.rating))
+            return await self.render(update, ctx, screens.rating_thanks(self.menu, o.rating, s.lang))
         o = self.store.update_order(o.id, rating=stars)
-        await self.render(update, ctx, screens.rating_thanks(self.menu, stars))
+        await self.render(update, ctx, screens.rating_thanks(self.menu, stars, s.lang))
         await self.ask_rider_rating(ctx, o)
         flag = " ⚠️ please follow up" if stars <= 3 else ""
         await self.notify_support(ctx, f"{'⭐' * stars} {escape(o.customer_name)} rated order {o.code}{flag}",
@@ -882,8 +1194,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if update.effective_chat.id not in (self.cfg.kitchen_chat_id, self.cfg.support_chat_id):
             return
         changed = await self.source.refresh()
-        if changed:
-            self.waiter.set_menu(self.menu)
+        self._sync_waiter()
         await update.effective_message.reply_text(
             f"{'✅ Menu updated' if changed else 'Menu is up to date'}: {len(self.menu.categories)} categories, "
             f"{len(self.menu.items)} dishes.")
@@ -932,7 +1243,11 @@ class RestaurantBot(StaffMixin, OpsMixin):
             await self.notify_support(ctx, f"💬 <b>{escape(s.name)}</b>: {escape(msg.text)}", user_chat_id=s.chat_id)
         else:
             await self.notify_support(ctx, f"💬 <b>{escape(s.name)}</b> sent:", user_chat_id=s.chat_id)
-            copied = await ctx.bot.copy_message(self.cfg.support_chat_id, msg.chat_id, msg.message_id)
+            try:
+                copied = await tg_retry(ctx.bot.copy_message, self.cfg.support_chat_id, msg.chat_id, msg.message_id)
+            except TelegramError as e:
+                log.warning("could not pass a customer's message to the team: %s", e)
+                return
             self.store.link_support_message(copied.message_id, s.chat_id)
 
     async def on_staff_reply(self, update: Update, ctx: Ctx) -> None:
@@ -957,14 +1272,19 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 await ctx.bot.send_message(user_chat, f"👩‍🍳 <b>{staff}</b> · {team}")
                 await ctx.bot.copy_message(user_chat, msg.chat_id, msg.message_id, reply_markup=back)
             self.store.link_support_message(msg.message_id, user_chat)
-        except (Forbidden, BadRequest) as e:
-            await msg.reply_text(f"⚠️ Couldn't deliver: {escape(str(e))}")
+        except TelegramError as e:
+            try:
+                await msg.reply_text(f"⚠️ Couldn't deliver: {escape(str(e))}")
+            except TelegramError:
+                log.warning("could not deliver a team reply: %s", e)
 
     async def on_support_button(self, update: Update, ctx: Ctx) -> None:
         q = update.callback_query
         if not isinstance(q.message, Message) or q.message.chat.id != self.cfg.support_chat_id:
             return await q.answer("Only the team chat can do that.", show_alert=True)
-        user_chat = int(q.data.split(":")[2])
+        user_chat = _to_int(q.data.split(":")[2] if q.data.count(":") >= 2 else "")
+        if user_chat is None:
+            return await q.answer()
         s = self.store.session_by_chat(user_chat)
         await q.answer("Chat ended")
         if s and s.human_mode:
@@ -995,9 +1315,12 @@ class RestaurantBot(StaffMixin, OpsMixin):
         await update.effective_message.reply_text(f"This chat's id is <code>{update.effective_chat.id}</code>")
 
     async def on_error(self, update: object, ctx: Ctx) -> None:
-        log.exception("Unhandled error while handling %s", update, exc_info=ctx.error)
+        # the update id only: the update itself holds customers' messages, phones and addresses
+        uid = update.update_id if isinstance(update, Update) else None
+        log.error("Unhandled error while handling update %s", uid, exc_info=ctx.error)
         if isinstance(update, Update) and update.effective_chat and update.effective_chat.type == "private":
-            await self.send(ctx, update.effective_chat.id, "Oops, something went wrong on our side. Please try again.")
+            lang = lang_of(update.effective_user.language_code if update.effective_user else None)
+            await self.send(ctx, update.effective_chat.id, tr(lang, "oops"))
 
     # =========================================================================
     # wiring
@@ -1034,7 +1357,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if staff_chats:
             app.add_handler(MessageHandler(filters.Chat(staff_chats) & filters.REPLY & ~filters.COMMAND,
                                            self.on_staff_reply))
-        app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, self.on_text))
+        # free text may wait seconds for the AI: it runs beside other updates (on_text keeps each customer's in
+        # order). Tests check replies right after each update, so build_app leaves it blocking there.
+        app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, self.on_text,
+                                       block=self.text_block))
         app.add_handler(MessageHandler(private & filters.LOCATION, self.on_location))
         app.add_handler(MessageHandler(private & filters.CONTACT, self.on_contact))
         app.add_handler(MessageHandler(private & ~filters.COMMAND & ~filters.TEXT & ~filters.SUCCESSFUL_PAYMENT,
@@ -1073,6 +1399,7 @@ def build_app(cfg: Config | None = None, request=None, sync_menu: bool = True) -
         builder = builder.request(request).get_updates_request(request)
     app = builder.build()
     app.bot_data["restaurant_bot"] = bot
+    bot.text_block = request is not None  # a fake transport means tests
     bot.register(app)
     return app
 
@@ -1092,14 +1419,31 @@ def web_app(app: Application):
 
     secret = webhook_secret(app.bot.token)
 
+    store = app.bot_data["restaurant_bot"].store
+    checked = {"at": 0.0, "ok": True}
+
     async def telegram(request: Request) -> Response:
-        if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
+        got = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(got.encode(), secret.encode()):
             return Response(status_code=403)
-        await app.update_queue.put(Update.de_json(await request.json(), app.bot))
+        try:
+            update = Update.de_json(await request.json(), app.bot)
+        except Exception:  # not JSON, or not an update
+            return Response(status_code=400)
+        await app.update_queue.put(update)
         return Response()
 
     async def health(_: Request) -> PlainTextResponse:
-        return PlainTextResponse("ok")
+        """ok while the database answers (checked at most every 30 s)."""
+        now = time.time()
+        if now - checked["at"] > 30:
+            ping = getattr(store, "ping", None)
+            try:
+                checked["ok"] = bool(await asyncio.to_thread(ping)) if ping else True
+            except Exception:
+                checked["ok"] = False
+            checked["at"] = now
+        return PlainTextResponse("ok") if checked["ok"] else PlainTextResponse("database unreachable", 503)
 
     import webapp
     return Starlette(routes=[Route("/telegram", telegram, methods=["POST"]),
@@ -1108,21 +1452,48 @@ def web_app(app: Application):
                              *webapp.routes(app)])
 
 
+async def _with_retries(what: str, call, tries: int = 3):
+    """A start-up call to Telegram, tried up to 3 times (1 s, 2 s apart). None if it never worked."""
+    for n in range(tries):
+        try:
+            return await call()
+        except Exception as e:  # Telegram errors, network trouble, odd answers: never stop the start-up
+            if n == tries - 1:
+                log.error("%s failed: %s", what, e)
+                return None
+            log.warning("%s failed (%s); trying again", what, e)
+            await asyncio.sleep(2 ** n)
+
+
 async def run_webhook(app: Application, cfg: Config) -> None:
     import uvicorn
 
     server = uvicorn.Server(uvicorn.Config(web_app(app), host="0.0.0.0", port=cfg.port, log_level="warning"))
     async with app:
         await app.start()
-        url = cfg.webhook_url.rstrip("/") + "/telegram"
-        await app.bot.set_webhook(url, allowed_updates=Update.ALL_TYPES, secret_token=webhook_secret(cfg.bot_token))
+        try:
+            await _serve(app, cfg, server)
+        finally:
+            await app.stop()
+
+
+async def _serve(app: Application, cfg: Config, server) -> None:
+    """Point Telegram at us (best effort), then serve HTTP until stopped."""
+    url = cfg.webhook_url.rstrip("/") + "/telegram"
+    info = await _with_retries("getWebhookInfo", app.bot.get_webhook_info)
+    if info is not None and info.url == url and sorted(info.allowed_updates or ()) == sorted(Update.ALL_TYPES):
+        log.info("Webhook already set: Telegram sends updates to %s (port %s)", url, cfg.port)
+    elif await _with_retries("setWebhook", lambda: app.bot.set_webhook(
+            url, allowed_updates=Update.ALL_TYPES, secret_token=webhook_secret(cfg.bot_token))):
         log.info("Webhook mode: Telegram sends updates to %s (port %s)", url, cfg.port)
-        if cfg.webapp_url.startswith("https://"):
-            # the "Order" button next to the message box opens the Mini App
-            await app.bot.set_chat_menu_button(menu_button=MenuButtonWebApp("Order", WebAppInfo(cfg.webapp_url)))
-            log.info("Mini App: %s", cfg.webapp_url)
-        await server.serve()  # until Render (or Ctrl+C) stops it
-        await app.stop()
+    else:
+        log.error("Could not set the webhook; Telegram may still use the old one. Restart to try again.")
+    if cfg.webapp_url.startswith("https://"):
+        # the "Order" button next to the message box opens the Mini App
+        await _with_retries("setChatMenuButton", lambda: app.bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp("Order", WebAppInfo(cfg.webapp_url))))
+        log.info("Mini App: %s", cfg.webapp_url)
+    await server.serve()  # until Render (or Ctrl+C) stops it
 
 
 def main() -> None:

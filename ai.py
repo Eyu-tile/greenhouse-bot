@@ -126,17 +126,21 @@ class Waiter:
         self.client: anthropic.AsyncAnthropic | None = None
         if use_claude:
             try:
-                self.client = anthropic.AsyncAnthropic(timeout=30.0, max_retries=1)
+                # short and no retries: updates queue up behind a slow answer, and the rules fallback is instant
+                self.client = anthropic.AsyncAnthropic(timeout=10.0, max_retries=0)
             except Exception as e:  # missing credentials etc.
                 log.warning("Claude disabled (%s); using rule-based parsing", e)
-        r = menu.restaurant
         self.set_menu(menu)
 
-    def set_menu(self, menu: Menu) -> None:
-        """Called when the menu is refreshed from the website."""
+    def set_menu(self, menu: Menu, delivery_fee: int | None = None) -> None:
+        """Called when the menu (or the shop's delivery fee rule) changes. `delivery_fee`: the base fee in cents
+        from the shop rules; None = the restaurant.json fee."""
         self.menu = menu
         r = menu.restaurant
-        delivery = r.delivery_note or (f"{menu.money(r.delivery_fee)} fee" if r.delivery_fee else "free")
+        fee = r.delivery_fee if delivery_fee is None else delivery_fee
+        # the note in restaurant.json describes its own fee; when the shop rules set another, trust the rules
+        note = r.delivery_note if fee == r.delivery_fee else ""
+        delivery = note or (f"{menu.money(fee)} base fee (more for far addresses)" if fee else "free")
         self.system = SYSTEM_TEMPLATE.format(
             name=r.name, tagline=r.tagline or "", address=r.address or "n/a",
             hours=r.hours or "not listed (ask the team)", phones=", ".join(r.phones) or "n/a",
@@ -200,7 +204,7 @@ class Waiter:
             data = json.loads(raw)
             return Interpretation(**data, source="claude")
         except (json.JSONDecodeError, ValidationError, TypeError) as e:
-            log.warning("Unparseable Claude output (%s): %r", e, raw[:200])
+            log.warning("Unparseable AI output (%s, %d chars); using rule-based parsing", e.__class__.__name__, len(raw))
             return None
 
     def _clean(self, it: Interpretation) -> Interpretation:

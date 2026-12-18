@@ -19,20 +19,36 @@ knows which Telegram user is ordering and nobody can order in someone else's nam
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
+import logging
+import math
 import re
 import time
 from pathlib import Path
 from urllib.parse import parse_qsl
 
 from cards import photo_key
+from i18n_extra import t
 from menu import slug
+
+log = logging.getLogger("greenhouse-bot")
 
 HERE = Path(__file__).resolve().parent
 WEBAPP_DIR = HERE / "webapp"
+ASSETS_DIR = HERE / "assets"   # the only other folder served (never the project root)
 MAX_AGE = 24 * 3600  # how long a Mini App session stays valid
+STAFF_MAX_AGE = 12 * 3600  # staff sessions last one shift; reopen the app after that
+MAX_JSON = 1 << 20    # 1 MB is plenty for any request the apps send
+SLOW_REQUEST = 1.0    # seconds; slower requests are logged
+MAX_PRICE = 10_000_000_00  # cents
+# requests per user: (bucket size, refills per second)
+LIMITS = {"order": (10, 10 / 60), "quote": (30, 30 / 60), "default": (60, 6.0)}
+CSP = ("default-src 'self'; script-src 'self' https://telegram.org; img-src 'self' data: blob: https:; "
+       "style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; "
+       "frame-ancestors https://web.telegram.org https://*.telegram.org")
 
 
 def verify_init_data(init_data: str, bot_token: str, max_age: int = MAX_AGE) -> dict | None:
@@ -100,7 +116,7 @@ def _image(assets: Path, photo: str) -> str:
 def menu_payload(bot) -> dict:
     m = bot.menu
     r = m.restaurant
-    assets = bot.cfg.banner_path.parent
+    assets = ASSETS_DIR
     cats, items = [], []
     sold_out = bot.sold_out
     for c in m.categories:
@@ -167,7 +183,131 @@ def _version() -> str:
     return h.hexdigest()[:10]
 
 
+# ---- guards shared by every route -------------------------------------------------
+class HttpError(Exception):
+    """Ends a request with {"error": message} and this status."""
+
+    def __init__(self, status: int, message: str, **extra) -> None:
+        super().__init__(message)
+        self.status, self.message, self.extra = status, message, extra
+
+
+def guarded(handler):
+    """Turn HttpError into a JSON answer instead of a crash."""
+    @functools.wraps(handler)
+    async def run(request):
+        from starlette.responses import JSONResponse
+        try:
+            return await handler(request)
+        except HttpError as e:
+            return JSONResponse({"error": e.message, **e.extra}, e.status)
+    return run
+
+
+async def read_body(request, limit: int = MAX_JSON) -> bytes:
+    """The request body, refusing anything over `limit` bytes before reading it all."""
+    size = request.headers.get("content-length", "")
+    if size.isdigit() and int(size) > limit:
+        raise HttpError(413, t("en", "too_big"))
+    chunks, total = [], 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HttpError(413, t("en", "too_big"))
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def as_int(value, lang: str = "en", lo: int = -(2 ** 62), hi: int = 2 ** 62) -> int:
+    """A whole number from a JSON body (or digits in a string), else a 400."""
+    if isinstance(value, bool):
+        raise HttpError(400, t(lang, "bad_request"))
+    if isinstance(value, float) and math.isfinite(value) and value == int(value):
+        value = int(value)
+    if isinstance(value, str) and re.fullmatch(r"-?\d{1,18}", value.strip()):
+        value = int(value.strip())
+    if not isinstance(value, int) or not lo <= value <= hi:
+        raise HttpError(400, t(lang, "bad_request"))
+    return value
+
+
+def as_price(value, lang: str = "en") -> int:
+    """A price typed in birr (e.g. 180 or "179.5") -> cents, more than 0, else a 400."""
+    from menu import to_cents
+    try:
+        cents = to_cents(float(value))
+    except (TypeError, ValueError, OverflowError):
+        raise HttpError(400, "That price isn't a number.")
+    if not 0 < cents <= MAX_PRICE:
+        raise HttpError(400, "The price must be more than 0.")
+    return cents
+
+
+class RateLimiter:
+    """A small token bucket per user and kind of request, kept in memory."""
+
+    def __init__(self, limits: dict | None = None) -> None:
+        self.limits = limits or LIMITS
+        self.buckets: dict = {}
+
+    def allow(self, user_id: int, kind: str, now: float | None = None) -> bool:
+        size, rate = self.limits.get(kind) or self.limits["default"]
+        now = now or time.monotonic()
+        tokens, at = self.buckets.get((user_id, kind), (size, now))
+        tokens = min(size, tokens + (now - at) * rate)
+        ok = tokens >= 1
+        self.buckets[(user_id, kind)] = (tokens - 1 if ok else tokens, now)
+        if len(self.buckets) > 20000:  # forget people who stopped tapping
+            self.buckets = {k: v for k, v in self.buckets.items() if now - v[1] < 600}
+        return ok
+
+
+def _kind(path: str) -> str:
+    return {"/api/order": "order", "/api/quote": "quote"}.get(path, "default")
+
+
+class Guard:
+    """Security headers, cache rules for static files, and a log line for slow requests."""
+
+    def __init__(self, app, page: bool = False, cache: str = "") -> None:
+        self.app, self.page, self.cache = app, page, cache
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        start = time.monotonic()
+        status = [0]
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                status[0] = message["status"]
+                headers = [(k, v) for k, v in message.get("headers", [])
+                           if not (self.cache and k.lower() == b"cache-control")]
+                headers += [(b"x-content-type-options", b"nosniff"),
+                            (b"referrer-policy", b"strict-origin-when-cross-origin")]
+                if self.page:
+                    headers.append((b"content-security-policy", CSP.encode()))
+                if self.cache == "static":  # app files carry ?v=<version>: a new version is a new URL
+                    versioned = b"v=" in scope.get("query_string", b"")
+                    headers.append((b"cache-control",
+                                    b"public, max-age=31536000, immutable" if versioned else b"no-cache"))
+                elif self.cache:
+                    headers.append((b"cache-control", self.cache.encode()))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_headers)
+        finally:
+            took = time.monotonic() - start
+            if took > SLOW_REQUEST:
+                log.warning("slow request: %s %s -> %s in %d ms", scope.get("method"), scope.get("path"),
+                            status[0], took * 1000)
+
+
 def routes(app) -> list:
+    from starlette.middleware import Middleware
+    from starlette.middleware.gzip import GZipMiddleware
     from starlette.requests import Request
     from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
     from telegram.error import TelegramError
@@ -181,30 +321,51 @@ def routes(app) -> list:
     token = app.bot.token
     version = _version()
     index = (WEBAPP_DIR / "index.html").read_text(encoding="utf-8").replace("{{V}}", version)
+    limiter = RateLimiter()
+
+    def lang_of_user(user: dict | None) -> str:
+        if not user:
+            return "en"
+        try:
+            return bot.lang_for(user["id"])
+        except Exception:
+            return "en"
 
     async def page(_: Request):
         return HTMLResponse(index, headers={"Cache-Control": "no-cache"})
 
-    async def menu(_: Request):
-        return JSONResponse(menu_payload(bot), headers={"Cache-Control": "no-cache"})
+    async def menu(request: Request):
+        body = json.dumps(menu_payload(bot), separators=(",", ":"), ensure_ascii=False).encode()
+        etag = '"' + hashlib.sha1(body).hexdigest()[:20] + '"'
+        headers = {"Cache-Control": "no-cache", "ETag": etag}
+        if etag in request.headers.get("if-none-match", ""):
+            return Response(status_code=304, headers=headers)
+        return Response(body, media_type="application/json", headers=headers)
 
-    async def _user(request: Request) -> tuple[dict | None, dict]:
+    async def _user(request: Request, max_age: int = MAX_AGE) -> tuple[dict | None, dict]:
         try:
-            body = await request.json()
+            body = json.loads(await read_body(request) or b"null")
         except ValueError:
             return None, {}
         if not isinstance(body, dict):
             return None, {}
-        return verify_init_data(str(body.get("initData", "")), token), body
+        user = verify_init_data(str(body.get("initData", "")), token, max_age)
+        if user and not limiter.allow(user["id"], _kind(request.url.path)):
+            raise HttpError(429, t(lang_of_user(user), "slow_down"))
+        return user, body
+
+    def _no_user() -> JSONResponse:
+        return JSONResponse({"error": t("en", "open_in_telegram")}, 401)
 
     async def me(request: Request):
         user, _ = await _user(request)
         if not user:
-            return JSONResponse({"error": "Please open this from the GREEN HOUSE bot in Telegram."}, 401)
+            return _no_user()
         s = bot.store.get_session(user["id"], user["id"], _full_name(user))
         role = bot.role_of(user["id"])
         if role == OWNER and bot.store.staff_member(user["id"]) is None:  # so the team list shows their name
             bot.store.add_staff(user["id"], OWNER, _full_name(user), user.get("username", ""))
+            bot.forget_roles()
         address = s.address or s.last_address
         pin = pin_from_address(address)
         address = re.sub(r"\s*(·\s*)?📍\s*https://maps\.google\.com/\?q=[-\d.,]+", "", address).strip()
@@ -223,7 +384,7 @@ def routes(app) -> list:
     async def order(request: Request):
         user, body = await _user(request)
         if not user:
-            return JSONResponse({"error": "Please open this from the GREEN HOUSE bot in Telegram."}, 401)
+            return _no_user()
         try:
             result = await bot.place_app_order(user, body)
         except NeedPhone as e:
@@ -235,12 +396,12 @@ def routes(app) -> list:
     async def my_orders(request: Request):
         user, _ = await _user(request)
         if not user:
-            return JSONResponse({"error": "Please open this from the GREEN HOUSE bot in Telegram."}, 401)
+            return _no_user()
         return JSONResponse({"orders": bot.customer_orders(user["id"])})
 
     async def _staff(request: Request, *roles: str):
         """(user, role, body) for a team member, or a JSON error response."""
-        user, body = await _user(request)
+        user, body = await _user(request, STAFF_MAX_AGE)
         if not user:
             return None, None, body, JSONResponse({"error": "Please open this from the bot in Telegram."}, 401)
         role = bot.role_of(user["id"])
@@ -256,25 +417,25 @@ def routes(app) -> list:
         user, role, body, err = await _staff(request)
         if err:
             return err
-        try:
-            order_id = int(body.get("id"))
-            eta = int(body["eta"]) if body.get("eta") not in (None, "") else None
-            rider = int(body["rider"]) if body.get("rider") not in (None, "") else None
-        except (TypeError, ValueError):
-            return JSONResponse({"error": "Bad request."}, 400)
+        order_id = as_int(body.get("id"))
+        eta = as_int(body["eta"], lo=0, hi=10_000) if body.get("eta") not in (None, "") else None
+        rider = as_int(body["rider"]) if body.get("rider") not in (None, "") else None
         actor = {"id": user["id"], "role": role, "name": bot.staff_name(user["id"], user.get("first_name", ""))}
+        code = body.get("code")
+        code = str(code)[:12] if isinstance(code, (str, int)) and not isinstance(code, bool) else None
         try:
             o = await bot.change_order(order_id, str(body.get("action", "")), actor, eta=eta, rider_id=rider,
-                                       code=str(body.get("code") or "") or None)
+                                       code=code or None)
         except ActionError as e:
             return JSONResponse({"error": str(e), "board": bot.board(user["id"], role)}, 409)
-        return JSONResponse({"ok": True, "order": bot.order_json(o, role), "board": bot.board(user["id"], role)})
+        return JSONResponse({"ok": True, "order": bot.order_json(o, role, user["id"]),
+                             "board": bot.board(user["id"], role)})
 
     async def receipt(request: Request):
         _, _, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        o = bot.store.get_order(int(body.get("id") or 0))
+        o = bot.store.get_order(as_int(body.get("id") or 0))
         if not o or not o.receipt_file:
             return JSONResponse({"error": "No receipt for this order."}, 404)
         try:
@@ -303,16 +464,20 @@ def routes(app) -> list:
         user, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        try:
-            target = int(body.get("id"))
-        except (TypeError, ValueError):
-            return JSONResponse({"error": "Bad request."}, 400)
+        target = as_int(body.get("id"))
         their_role = bot.role_of(target)
         if target in bot.cfg.owner_ids:
             return JSONResponse({"error": "Owners are set in the hosting settings (OWNER_IDS)."}, 403)
         if target == user["id"] or (their_role in (OWNER, ADMIN) and role != OWNER):
             return JSONResponse({"error": "Only the owner can remove an admin."}, 403)
+        if their_role == RIDER:
+            problem = bot.rider_leave_problem(target)
+            if problem:
+                return JSONResponse({"error": problem}, 409)
         bot.store.remove_staff(target)
+        bot.forget_roles()
+        if their_role == RIDER:
+            await bot.release_rider_jobs(target)
         return JSONResponse(bot.team_json(role))
 
     async def shop(request: Request):
@@ -320,7 +485,8 @@ def routes(app) -> list:
         if err:
             return err
         if body.get("shop_location"):
-            point = valid_point(*(list(body["shop_location"]) + [None, None])[:2])
+            where = body["shop_location"]
+            point = valid_point(*(list(where) + [None, None])[:2]) if isinstance(where, (list, tuple)) else None
             if not point:
                 return JSONResponse({"error": "That location doesn't look right."}, 400)
             bot.store.set_setting("shop_location", f"{point[0]},{point[1]}")
@@ -342,11 +508,13 @@ def routes(app) -> list:
         point = valid_point(body.get("lat"), body.get("lon"))
         if not point:
             return JSONResponse({"error": "Bad location."}, 400)
+
         def num(k):
             try:
-                return float(body[k]) if body.get(k) is not None else None
-            except (TypeError, ValueError):
+                v = float(body[k]) if body.get(k) is not None else None
+            except (TypeError, ValueError, OverflowError):
                 return None
+            return v if v is None or math.isfinite(v) else None
         bot.store.set_rider_location(user["id"], *point, accuracy=num("accuracy"), heading=num("heading"), source="app")
         await bot.check_near(user["id"])
         return JSONResponse({"ok": True})
@@ -360,6 +528,7 @@ def routes(app) -> list:
             return JSONResponse({"error": "That phone number looks too short."}, 400)
         if bot.store.staff_member(user["id"]) is None:  # an owner from OWNER_IDS
             bot.store.add_staff(user["id"], role, _full_name(user), user.get("username", ""))
+            bot.forget_roles()
         bot.store.set_staff_phone(user["id"], phone)
         return JSONResponse({"phone": phone})
 
@@ -367,7 +536,7 @@ def routes(app) -> list:
     async def _customer(request: Request):
         user, body = await _user(request)
         if not user:
-            return None, body, JSONResponse({"error": "Please open this from the GREEN HOUSE bot in Telegram."}, 401)
+            return None, body, _no_user()
         return user, body, None
 
     async def quote(request: Request):
@@ -376,10 +545,12 @@ def routes(app) -> list:
             return err
         m = bot.menu
         cart = {str(k): v for k, v in (body.get("cart") or {}).items()
-                if isinstance(v, int) and 0 < v <= 99 and m.is_valid_key(str(k))} \
+                if isinstance(v, int) and not isinstance(v, bool) and 0 < v <= 99 and m.is_valid_key(str(k))} \
             if isinstance(body.get("cart"), dict) else {}
         pin = valid_point(body.get("lat"), body.get("lon"))
-        q = bot.quote(cart, str(body.get("fulfillment") or "pickup"), pin, user["id"], str(body.get("promo") or ""))
+        promo = body.get("promo")
+        q = bot.quote(cart, str(body.get("fulfillment") or "pickup"), pin, user["id"],
+                      promo if isinstance(promo, str) else "")
         return JSONResponse(q)
 
     async def history(request: Request):
@@ -402,7 +573,7 @@ def routes(app) -> list:
         if err:
             return err
         from i18n import LANGS
-        if body.get("lang") not in LANGS:
+        if not isinstance(body.get("lang"), str) or body["lang"] not in LANGS:
             return JSONResponse({"error": "Unknown language."}, 400)
         s = bot.store.get_session(user["id"], user["id"])
         s.lang = body["lang"]
@@ -414,7 +585,7 @@ def routes(app) -> list:
         if err:
             return err
         try:
-            await bot.customer_cancel(user["id"], int(body.get("id") or 0))
+            await bot.customer_cancel(user["id"], as_int(body.get("id") or 0, lang_of_user(user)))
         except (ActionError, ValueError) as e:
             return JSONResponse({"error": str(e)}, 409)
         return JSONResponse({"orders": bot.customer_orders(user["id"])})
@@ -424,7 +595,8 @@ def routes(app) -> list:
         if err:
             return err
         try:
-            o = await bot.rate(user["id"], int(body.get("id") or 0), body.get("food"), body.get("rider"))
+            o = await bot.rate(user["id"], as_int(body.get("id") or 0, lang_of_user(user)), body.get("food"),
+                               body.get("rider"))
         except (TypeError, ValueError) as e:
             return JSONResponse({"error": str(e)}, 400)
         return JSONResponse({"rating": o.rating, "rider_rating": o.rider_rating})
@@ -450,23 +622,34 @@ def routes(app) -> list:
             return err
         p = bot.store.payment(str(body.get("tx_ref", "")))
         if not p or p["user_id"] != user["id"]:
-            return JSONResponse({"error": "Payment not found."}, 404)
+            return JSONResponse({"error": t(lang_of_user(user), "payment_not_found")}, 404)
         return JSONResponse(await bot.complete_chapa(p["tx_ref"]))
+
+    async def pay_cancel(request: Request):
+        """"Pay another way": the customer's open Chapa checkout is cancelled."""
+        user, body, err = await _customer(request)
+        if err:
+            return err
+        try:
+            res = await bot.cancel_chapa(user["id"], str(body.get("tx_ref", "")))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 404)
+        return JSONResponse(res)
 
     async def chapa_callback(request: Request):
         ref = request.query_params.get("trx_ref") or request.query_params.get("tx_ref") or ""
         if not ref:
             try:
-                data = await request.json()
-                ref = data.get("trx_ref") or data.get("tx_ref") or ""
+                data = json.loads(await read_body(request) or b"{}")
+                ref = (data.get("trx_ref") or data.get("tx_ref") or "") if isinstance(data, dict) else ""
             except ValueError:
                 pass
         if ref:
-            await bot.complete_chapa(str(ref))  # never trusted as is: complete_chapa asks Chapa itself
+            await bot.complete_chapa(str(ref)[:100])  # never trusted as is: complete_chapa asks Chapa itself
         return JSONResponse({"ok": True})
 
     async def chapa_webhook(request: Request):
-        raw = await request.body()
+        raw = await read_body(request)
         chapa = bot.chapa
         if not chapa or not chapa.signature_ok(raw, request.headers):
             return JSONResponse({"error": "bad signature"}, 401)
@@ -474,9 +657,9 @@ def routes(app) -> list:
             data = json.loads(raw)
         except ValueError:
             return JSONResponse({"ok": True})
-        ref = data.get("tx_ref") or data.get("trx_ref")
+        ref = (data.get("tx_ref") or data.get("trx_ref")) if isinstance(data, dict) else None
         if ref:
-            await bot.complete_chapa(str(ref))
+            await bot.complete_chapa(str(ref)[:100])
         return JSONResponse({"ok": True})
 
     # ---- running the shop ------------------------------------------------------
@@ -496,7 +679,7 @@ def routes(app) -> list:
         if err:
             return err
         try:
-            await bot.decide_application(int(body.get("id") or 0), bool(body.get("approve")), user["id"])
+            await bot.decide_application(as_int(body.get("id") or 0), bool(body.get("approve")), user["id"])
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 409)
         return JSONResponse({"applications": bot.applications_json()})
@@ -505,7 +688,7 @@ def routes(app) -> list:
         _, _, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        a = bot.store.application(int(body.get("id") or 0))
+        a = bot.store.application(as_int(body.get("id") or 0))
         if not a or not a["photo_file"]:
             return JSONResponse({"error": "No photo."}, 404)
         try:
@@ -519,13 +702,13 @@ def routes(app) -> list:
         _, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        if isinstance(body.get("rules"), dict):
+        if body.get("rules") is not None:
             if role != OWNER:
                 return JSONResponse({"error": "Only the owner can change the shop rules."}, 403)
             try:
                 bot.save_rules(body["rules"])
-            except ValueError as e:
-                return JSONResponse({"error": str(e)}, 400)
+            except (TypeError, ValueError) as e:
+                return JSONResponse({"error": str(e) or "Check the rules."}, 400)
         return JSONResponse({"rules": bot.rules, "open_info": bot.open_info(),
                              "restaurant_fee": bot.menu.restaurant.delivery_fee})
 
@@ -538,7 +721,7 @@ def routes(app) -> list:
         if body.get("code"):
             if role != OWNER:
                 return JSONResponse({"error": "Only the owner can change promo codes."}, 403)
-            code = clean_code(body["code"])
+            code = clean_code(body["code"] if isinstance(body["code"], str) else "")
             if len(code) < 3:
                 return JSONResponse({"error": "A code needs at least 3 letters or numbers."}, 400)
             if code == "LOYALTY":
@@ -558,33 +741,38 @@ def routes(app) -> list:
         user, _, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        try:
-            target = int(body.get("id"))
-        except (TypeError, ValueError):
-            return JSONResponse({"error": "Bad request."}, 400)
+        target = as_int(body.get("id"))
         if bot.role_of(target):
             return JSONResponse({"error": "That's someone on the team."}, 400)
         bot.set_blocked(target, bool(body.get("block")), user["id"], str(body.get("name") or "")[:60])
         return JSONResponse(bot.team_extra())
 
     async def cash(request: Request):
-        user, _, body, err = await _staff(request, OWNER, ADMIN)
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        done = await bot.settle_cash(int(body.get("rider") or 0), user["id"])
+        ids = body.get("order_ids")
+        if ids is not None:
+            if not isinstance(ids, list) or len(ids) > 500:
+                raise HttpError(400, "Bad request.")
+            ids = [as_int(i) for i in ids]
+        done = await bot.settle_cash(as_int(body.get("rider") or 0), user["id"], order_ids=ids)
         if not done:
             return JSONResponse({"error": "That rider holds no cash."}, 409)
-        return JSONResponse({"settled": done, "board": bot.board(user["id"], _role(user))})
+        return JSONResponse({"settled": done, "board": bot.board(user["id"], role)})
 
-    def _role(user):
-        return bot.role_of(user["id"])
+    def _days(body) -> int:
+        d = body.get("days")
+        try:
+            return max(1, min(90, as_int(d))) if d not in (None, "") else 1
+        except HttpError:
+            return 1
 
     async def report(request: Request):
         _, _, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        days = int(body.get("days") or 1) if str(body.get("days") or "1").isdigit() else 1
-        rep = bot.report(days)
+        rep = bot.report(_days(body))
         rep["handovers"] = bot.store.handovers_since(rep["from"])
         return JSONResponse(rep)
 
@@ -592,25 +780,24 @@ def routes(app) -> list:
         user, _, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        days = int(body.get("days") or 1) if str(body.get("days") or "1").isdigit() else 1
         try:
-            await bot.send_csv(user["id"], days)
+            await bot.send_csv(user["id"], _days(body))
         except TelegramError as e:
             return JSONResponse({"error": f"Couldn't send the file: {e}"}, 502)
         return JSONResponse({"ok": True})
 
     async def menu_edit(request: Request):
         """Change a price, hide a dish, or add / remove an extra dish (on top of the website menu)."""
-        _, role, body, err = await _staff(request, OWNER, ADMIN)
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
-        from menu import to_cents
         from rules import new_custom_id
         edits = bot.menu_edits
         edits.setdefault("items", {})
         edits.setdefault("custom", [])
         base = bot.source.menu
         changed = False
+        price_changes = []  # (dish, size, old, new) for the audit log
         if body.get("item"):
             item_id = str(body["item"])
             custom = next((d for d in edits["custom"] if d["id"] == item_id), None)
@@ -624,91 +811,107 @@ def routes(app) -> list:
                     if "hidden" in body:
                         custom["hidden"] = bool(body["hidden"])
                     if body.get("price") not in (None, ""):
-                        custom["price"] = to_cents(float(body["price"]))
+                        price = as_price(body["price"])
+                        price_changes.append((custom["name"], "", custom.get("price"), price))
+                        custom["price"] = price
             else:
                 e = edits["items"].setdefault(item_id, {})
                 if "hidden" in body:
                     e["hidden"] = bool(body["hidden"])
                 if "price" in body:
-                    try:
-                        price = to_cents(float(body["price"])) if body["price"] not in (None, "") else None
-                    except (TypeError, ValueError):
-                        return JSONResponse({"error": "That price isn't a number."}, 400)
-                    if price is not None and price <= 0:
-                        return JSONResponse({"error": "The price must be more than 0."}, 400)
+                    price = as_price(body["price"]) if body["price"] not in (None, "") else None
                     if item.variants:
+                        variant = str(body.get("variant") or item.variants[0].id)
+                        if not item.variant(variant):
+                            return JSONResponse({"error": "No such size."}, 400)
+                        old = (e.get("prices") or {}).get(variant) or item.variant(variant).price
                         if price is None:
                             e.pop("prices", None)
                         else:
-                            e.setdefault("prices", {})[str(body.get("variant") or item.variants[0].id)] = price
-                    elif price is None:
-                        e.pop("price", None)
+                            e.setdefault("prices", {})[variant] = price
+                        price_changes.append((item.name, item.variant(variant).name, old, price))
                     else:
-                        e["price"] = price
+                        old = e.get("price") or item.price
+                        if price is None:
+                            e.pop("price", None)
+                        else:
+                            e["price"] = price
+                        price_changes.append((item.name, "", old, price))
                 if not any(e.values()):
                     edits["items"].pop(item_id, None)
             changed = True
         elif body.get("add"):
             d = body["add"]
-            try:
-                price = to_cents(float(d.get("price")))
-            except (TypeError, ValueError):
-                return JSONResponse({"error": "That price isn't a number."}, 400)
-            name = str(d.get("name") or "").strip()
-            if not name or price <= 0:
+            if not isinstance(d, dict):
                 return JSONResponse({"error": "A new dish needs a name and a price."}, 400)
+            name = str(d.get("name") or "").strip()
+            if not name:
+                return JSONResponse({"error": "A new dish needs a name and a price."}, 400)
+            price = as_price(d.get("price"))
             photo = str(d.get("photo") or "").strip()
             if photo and not photo.startswith("https://"):
                 return JSONResponse({"error": "The photo must be an https:// link."}, 400)
-            edits["custom"].append({"id": new_custom_id(name), "name": name[:60], "desc": str(d.get("desc") or "")[:200],
-                                    "price": price, "category": str(d.get("category") or ""), "photo": photo})
+            taken = {x["id"] for x in edits["custom"]}
+            edits["custom"].append({"id": new_custom_id(name, taken), "name": name[:60],
+                                    "desc": str(d.get("desc") or "")[:200], "price": price,
+                                    "category": str(d.get("category") or ""), "photo": photo[:500]})
+            price_changes.append((name[:60], "new dish", None, price))
             changed = True
         if changed:
             bot._save_json("menu_edits", edits)
             bot.waiter.set_menu(bot.menu)
+            if price_changes:
+                await bot.audit_prices(user["id"], role, price_changes)
         return JSONResponse(_menu_edits_json(bot, edits))
 
-    return [
-        Route("/app", page, methods=["GET", "HEAD"]),
-        Route("/app/", lambda r: RedirectResponse("/app"), methods=["GET"]),
-        Mount("/app/static", StaticFiles(directory=WEBAPP_DIR), name="webapp"),
-        Mount("/assets", StaticFiles(directory=bot.cfg.banner_path.parent), name="assets"),
-        Route("/api/menu", menu, methods=["GET"]),
-        Route("/api/me", me, methods=["POST"]),
-        Route("/api/order", order, methods=["POST"]),
-        Route("/api/my-orders", my_orders, methods=["POST"]),
-        Route("/api/staff/board", board, methods=["POST"]),
-        Route("/api/staff/action", action, methods=["POST"]),
-        Route("/api/staff/receipt", receipt, methods=["POST"]),
-        Route("/api/staff/team", team, methods=["POST"]),
-        Route("/api/staff/invite", invite, methods=["POST"]),
-        Route("/api/staff/remove", remove, methods=["POST"]),
-        Route("/api/staff/menu", shop, methods=["POST"]),
-        Route("/api/staff/profile", profile, methods=["POST"]),
-        Route("/api/staff/location", location, methods=["POST"]),
-        Route("/api/quote", quote, methods=["POST"]),
-        Route("/api/history", history, methods=["POST"]),
-        Route("/api/places", places, methods=["POST"]),
-        Route("/api/lang", lang, methods=["POST"]),
-        Route("/api/cancel", cancel, methods=["POST"]),
-        Route("/api/rate", rate, methods=["POST"]),
-        Route("/api/verify-phone", verify_phone, methods=["POST"]),
-        Route("/api/pay-status", pay_status, methods=["POST"]),
-        Route("/chapa/callback", chapa_callback, methods=["GET", "POST"]),
-        Route("/chapa/webhook", chapa_webhook, methods=["POST"]),
-        Route("/api/staff/duty", duty, methods=["POST"]),
-        Route("/api/staff/applications", applications, methods=["POST"]),
-        Route("/api/staff/application", application, methods=["POST"]),
-        Route("/api/staff/photo", photo, methods=["POST"]),
-        Route("/api/staff/rules", rules_, methods=["POST"]),
-        Route("/api/staff/promos", promos, methods=["POST"]),
-        Route("/api/staff/block", block, methods=["POST"]),
-        Route("/api/staff/cash", cash, methods=["POST"]),
-        Route("/api/staff/report", report, methods=["POST"]),
-        Route("/api/staff/csv", csv_, methods=["POST"]),
-        Route("/api/staff/menu-edit", menu_edit, methods=["POST"]),
-    ]
+    def r(path, endpoint, methods, **guard):
+        return Route(path, guarded(endpoint), methods=methods,
+                     middleware=[Middleware(Guard, **guard), Middleware(GZipMiddleware, minimum_size=1000)])
 
+    post = ["POST"]
+    return [
+        r("/app", page, ["GET", "HEAD"], page=True),
+        Route("/app/", lambda _: RedirectResponse("/app"), methods=["GET"]),
+        Mount("/app/static", StaticFiles(directory=WEBAPP_DIR), name="webapp",
+              middleware=[Middleware(Guard, cache="static"), Middleware(GZipMiddleware, minimum_size=1000)]),
+        Mount("/assets", StaticFiles(directory=ASSETS_DIR), name="assets",
+              middleware=[Middleware(Guard, cache="public, max-age=86400")]),
+        r("/api/menu", menu, ["GET"]),
+        r("/api/me", me, post),
+        r("/api/order", order, post),
+        r("/api/my-orders", my_orders, post),
+        r("/api/staff/board", board, post),
+        r("/api/staff/action", action, post),
+        r("/api/staff/receipt", receipt, post),
+        r("/api/staff/team", team, post),
+        r("/api/staff/invite", invite, post),
+        r("/api/staff/remove", remove, post),
+        r("/api/staff/menu", shop, post),
+        r("/api/staff/profile", profile, post),
+        r("/api/staff/location", location, post),
+        r("/api/quote", quote, post),
+        r("/api/history", history, post),
+        r("/api/places", places, post),
+        r("/api/lang", lang, post),
+        r("/api/cancel", cancel, post),
+        r("/api/rate", rate, post),
+        r("/api/verify-phone", verify_phone, post),
+        r("/api/pay-status", pay_status, post),
+        r("/api/pay-cancel", pay_cancel, post),
+        r("/chapa/callback", chapa_callback, ["GET", "POST"]),
+        r("/chapa/webhook", chapa_webhook, post),
+        r("/api/staff/duty", duty, post),
+        r("/api/staff/applications", applications, post),
+        r("/api/staff/application", application, post),
+        r("/api/staff/photo", photo, post),
+        r("/api/staff/rules", rules_, post),
+        r("/api/staff/promos", promos, post),
+        r("/api/staff/block", block, post),
+        r("/api/staff/cash", cash, post),
+        r("/api/staff/report", report, post),
+        r("/api/staff/csv", csv_, post),
+        r("/api/staff/menu-edit", menu_edit, post),
+    ]
 
 def _menu_edits_json(bot, edits: dict) -> dict:
     base = bot.source.menu

@@ -10,9 +10,12 @@ line key is "item_id" or "item_id:m" / "item_id:l" for items with two sizes.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 SIZE_NAMES = {"m": "Medium", "l": "Large"}
 
@@ -159,6 +162,14 @@ class Menu:
                 out.append((key, r[0], qty, r[1] * qty))
         return out
 
+    def snapshot(self, cart: dict[str, int]) -> list[dict]:
+        """The order's lines as they are now (name with size, prices in cents), saved with the order so a
+        later menu change doesn't change what was ordered."""
+        out = []
+        for key, name, qty, total in self.cart_lines(cart):
+            out.append({"key": key, "name": name, "qty": qty, "unit": total // qty, "total": total})
+        return out
+
     def subtotal(self, cart: dict[str, int]) -> int:
         return sum(line[3] for line in self.cart_lines(cart))
 
@@ -283,4 +294,12 @@ def build_menu(restaurant: Restaurant, data: dict) -> Menu:
 
 
 def load_menu_file(restaurant: Restaurant, path: str | Path) -> Menu:
-    return build_menu(restaurant, json.loads(Path(path).read_text(encoding="utf-8")))
+    """The saved menu; an empty menu (with a warning) if the file is missing or broken."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        return build_menu(restaurant, data)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        log.warning("Menu file %s can't be used (%s); starting with an empty menu", path, e)
+        return Menu(restaurant, [])

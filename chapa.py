@@ -88,14 +88,14 @@ class Chapa:
         return data["data"]
 
     def signature_ok(self, body: bytes, headers) -> bool:
-        """A webhook really comes from Chapa (HMAC-SHA256 of the body, or of the secret, with the secret)."""
+        """A webhook really comes from Chapa: HMAC-SHA256 of the body with the secret. (An HMAC of the secret
+        itself is the same for every request, so anyone who saw one could replay it: not accepted.)"""
         if not self.webhook_secret:
             return False
         key = self.webhook_secret.encode()
         of_body = hmac.new(key, body, hashlib.sha256).hexdigest()
-        of_secret = hmac.new(key, key, hashlib.sha256).hexdigest()
         got = [headers.get("x-chapa-signature") or "", headers.get("chapa-signature") or ""]
-        return any(g and (hmac.compare_digest(g, of_body) or hmac.compare_digest(g, of_secret)) for g in got)
+        return any(g and hmac.compare_digest(g.strip().lower(), of_body) for g in got)
 
 
 def paid_enough(record: dict | None, amount_cents: int, currency: str) -> bool:

@@ -20,6 +20,7 @@ from telegram import KeyboardButton, ReplyKeyboardMarkup, WebAppInfo
 
 import db
 from db import Order
+from i18n import tr
 from menu import Item, Menu
 
 MAX_QTY = 20
@@ -197,17 +198,19 @@ def upsell(menu: Menu, cart_: dict[str, int]) -> Screen:
     return Screen(text, Kb(rows), photo)
 
 
-def fulfillment(menu: Menu) -> Screen:
-    fee = menu.restaurant.delivery_fee
+def fulfillment(menu: Menu, fee: int | None = None) -> Screen:
+    """`fee`: the base delivery fee from the shop rules (None = the restaurant.json fee)."""
+    fee = menu.restaurant.delivery_fee if fee is None else fee
     label = f"🛵 Delivery · +{menu.money(fee)}" if fee else "🛵 Delivery · Free"
     return Screen("How would you like it?", Kb([[Btn(label, callback_data="ful:delivery"),
                                                  Btn("🏃 Pickup", callback_data="ful:pickup")]]))
 
 
-def ask_address(last_address: str = "") -> Screen:
+def ask_address(last_address: str = "", need_pin: bool = False) -> Screen:
     text = ("Where should we deliver? 🏠\n"
             "Type your address with a landmark (e.g. “Ferenj Arada, near …”), "
-            "or share a location with 📎 → Location.")
+            + ("and share your location with 📎 → Location." if need_pin else
+               "or share a location with 📎 → Location."))
     kb = None
     if last_address:
         short = last_address if len(last_address) <= 40 else last_address[:39] + "…"
@@ -260,13 +263,11 @@ def summary(menu: Menu, cart_: dict[str, int], notes: str, fulfillment_: str, ad
     return Screen(text, Kb(rows))
 
 
-def transfer_instructions(menu: Menu, account: dict, total: int) -> Screen:
+def transfer_instructions(menu: Menu, account: dict, total: int, lang: str = "en") -> Screen:
     holder = f"\n👤 {escape(account['holder'])}" if account.get("holder") else ""
-    text = (f"📱 <b>Pay with {escape(account['name'])}</b>\n\n"
-            f"Send <b>{menu.money(total)}</b> to:\n<code>{escape(account['account'])}</code>{holder}\n\n"
-            "Then send a <b>screenshot of the receipt</b> here 📸\n"
-            "We'll check it and start cooking right away.")
-    return Screen(text, Kb([[Btn("← Other payment options", callback_data="checkout")]]))
+    text = tr(lang, "transfer", name=escape(account["name"]), total=menu.money(total),
+              account=escape(account["account"]), holder=holder)
+    return Screen(text, Kb([[Btn(tr(lang, "btn_other_pay"), callback_data="checkout")]]))
 
 
 def demo_pay(menu: Menu, total: int) -> Screen:
@@ -276,18 +277,17 @@ def demo_pay(menu: Menu, total: int) -> Screen:
                             [Btn("← Back", callback_data="checkout")]]))
 
 
-def confirmed(menu: Menu, o: Order) -> str:
+def confirmed(menu: Menu, o: Order, lang: str = "en") -> str:
     if o.payment.startswith("transfer"):
-        head = (f"🧾 Receipt received! Order <b>{o.code}</b> is with our team.\n"
-                "We'll confirm as soon as the payment is checked.")
+        head = tr(lang, "conf_transfer", code=o.code)
     elif o.paid:
-        head = f"✅ {menu.money(o.total)} received. Order <b>{o.code}</b> confirmed!"
+        head = tr(lang, "conf_paid", code=o.code, total=menu.money(o.total))
     else:
-        at = "on delivery" if o.is_delivery else "at pickup"
-        head = f"✅ Order <b>{o.code}</b> placed! Please pay {menu.money(o.total)} {at}."
+        head = tr(lang, "conf_cash_delivery" if o.is_delivery else "conf_cash_pickup", code=o.code,
+                  total=menu.money(o.total))
     if o.scheduled_for:
-        head += f"\n🗓 For <b>{when(o.scheduled_for)}</b>"
-    return head + "\n⏳ Sending it to the team…"
+        head += tr(lang, "conf_for", when=when(o.scheduled_for))
+    return head + tr(lang, "conf_sending")
 
 
 def human_started(menu: Menu) -> Screen:
@@ -311,7 +311,7 @@ def tracking(menu: Menu, o: Order | None) -> Screen:
     if o is None:
         return Screen("You don't have any orders yet. Hungry? 😋",
                       Kb([[Btn("🍔 Order now", callback_data="menu")]]))
-    items = ", ".join(f"{q} × {escape(n)}" for _, n, q, _ in menu.cart_lines(o.cart))
+    items = ", ".join(f"{q} × {escape(n)}" for _, n, q, _ in lines_of(menu, o))
     text = f"📦 <b>Order {o.code}</b>\n{items}\n\n"
     if o.status == db.REJECTED:
         phone = menu.restaurant.phone
@@ -344,24 +344,21 @@ def tracking(menu: Menu, o: Order | None) -> Screen:
     return Screen(text, kb)
 
 
-def rating_request(menu: Menu, o: Order) -> Screen:
-    text = f"How was your meal from <b>{escape(menu.restaurant.name)}</b>? 😋\nTap to rate order {o.code}:"
+def rating_request(menu: Menu, o: Order, lang: str = "en") -> Screen:
+    text = tr(lang, "rate_meal", name=escape(menu.restaurant.name), code=o.code)
     return Screen(text, Kb([[Btn(f"{n}⭐", callback_data=f"rate:{o.id}:{n}") for n in range(1, 6)]]))
 
 
-def rating_thanks(menu: Menu, stars: int) -> Screen:
+def rating_thanks(menu: Menu, stars: int, lang: str = "en") -> Screen:
     if stars >= 4:
         rows = []
         if menu.restaurant.review_url:
-            rows.append([Btn("⭐ Leave a Google review", url=menu.restaurant.review_url)])
+            rows.append([Btn(tr(lang, "btn_review"), url=menu.restaurant.review_url)])
         links = _link_buttons(menu)
         if links:
             rows.append(links)
-        return Screen(f"{'⭐' * stars} Thank you! 💚\nIf you enjoyed it, share the love and follow us:",
-                      Kb(rows) if rows else None)
-    return Screen(f"{'⭐' * stars} Thank you for telling us 🙏 We're sorry it wasn't great.\n"
-                  "Tell our team what went wrong and we'll make it right.",
-                  Kb([[Btn("💬 Talk to our team", callback_data="human")]]))
+        return Screen(tr(lang, "rate_good", stars="⭐" * stars), Kb(rows) if rows else None)
+    return Screen(tr(lang, "rate_bad", stars="⭐" * stars), Kb([[Btn(tr(lang, "btn_talk"), callback_data="human")]]))
 
 
 TZ_HOURS = 3  # set from the config by bot.py
@@ -370,6 +367,24 @@ TZ_HOURS = 3  # set from the config by bot.py
 def when(ts: float) -> str:
     from rules import day_and_clock
     return day_and_clock(ts, TZ_HOURS)
+
+
+def lines_of(menu: Menu, o: Order) -> list[tuple[str, str, int, int]]:
+    """[(key, name, qty, line_total)] of an order: the snapshot taken when it was placed (so a dish hidden or
+    repriced later still shows as ordered), or the live menu for orders from before snapshots."""
+    items = getattr(o, "items", None)
+    if isinstance(items, list) and items:
+        out = []
+        for ln in items:
+            if isinstance(ln, dict) and ln.get("name"):
+                try:
+                    out.append((str(ln.get("key", "")), str(ln["name"]), int(ln.get("qty") or 0),
+                                int(ln.get("total") or 0)))
+                except (TypeError, ValueError):
+                    continue
+        if out:
+            return out
+    return menu.cart_lines(o.cart)
 
 
 # ---- kitchen -------------------------------------------------------------------
@@ -393,7 +408,7 @@ def kitchen_card(menu: Menu, o: Order) -> Screen:
         pay = f"💳 PAID {menu.money(o.total)}"
     else:
         pay = f"💵 CASH — collect {menu.money(o.total)}"
-    items = "\n".join(f"<b>{q} × {escape(n)}</b>" for _, n, q, _ in menu.cart_lines(o.cart))
+    items = "\n".join(f"<b>{q} × {escape(n)}</b>" for _, n, q, _ in lines_of(menu, o))
     if o.discount:
         pay += f" (after {menu.money(o.discount)} off{' · ' + escape(o.promo) if o.promo else ''})"
     text = f"🔔 <b>Order {o.code}</b> · {STATUS_LABEL[o.status]}\n{pay}\n\n{items}\n"

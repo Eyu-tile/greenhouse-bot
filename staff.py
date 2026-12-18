@@ -29,6 +29,7 @@ from telegram.error import BadRequest, TelegramError
 import db
 import screens
 from db import Order
+from i18n_extra import t
 
 log = logging.getLogger("greenhouse-bot")
 
@@ -50,6 +51,39 @@ ACTIONS = {
 }
 # the old staff-group button names
 GROUP_ACTIONS = {"acc": "accept", "rej": "reject", "ready": "ready", "out": "out", "done": "done"}
+MAX_CODE_FAILS = 5        # wrong handover codes before the delivery is locked for the rider
+ROLE_CACHE_SECONDS = 30
+BOARD_CACHE_SECONDS = 2
+PREPAID = ("transfer", "card", "chapa")
+
+
+def order_lines(menu, o: Order, base=None) -> list[tuple[str, str, int, int]]:
+    """[(key, name, qty, line_total)] as the customer ordered it: the snapshot stored on the order, or for
+    older orders the menu (the website menu `base` too, for dishes hidden since)."""
+    items = getattr(o, "items", None)
+    if items:
+        out = []
+        for line in items:
+            try:
+                out.append((str(line.get("key", "")), str(line.get("name", "")), int(line.get("qty", 0)),
+                            int(line.get("total", 0))))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        if out:
+            return out
+    out = []
+    for key, qty in o.cart.items():
+        r = menu.resolve(key) or (base.resolve(key) if base is not None else None)
+        if qty > 0:
+            out.append((key, r[0], qty, r[1] * qty) if r else (key, key, qty, 0))
+    return out
+
+
+def area_of(address: str) -> str:
+    """Just the neighbourhood of an address (the first part), for riders who haven't taken the job."""
+    first = re.split(r"[,·\n]", address or "")[0]
+    first = re.sub(r"📍?\s*https?://\S+", "", first).strip()
+    return first[:40] or "Pinned on the map"
 
 
 # ---- maps ------------------------------------------------------------------
@@ -100,8 +134,48 @@ class StaffMixin:
     def role_of(self, user_id: int) -> str | None:
         if user_id in self.cfg.owner_ids:
             return OWNER
+        cache = self.__dict__.setdefault("_roles", {})
+        hit = cache.get(user_id)
+        if hit and time.time() - hit[1] < ROLE_CACHE_SECONDS:
+            return hit[0]
         member = self.store.staff_member(user_id)
-        return member["role"] if member and member["role"] in ROLES else None
+        role = member["role"] if member and member["role"] in ROLES else None
+        cache[user_id] = (role, time.time())
+        return role
+
+    def forget_roles(self) -> None:
+        """Call after anyone joins, leaves or changes role."""
+        self.__dict__.pop("_roles", None)
+
+    def forget_board(self) -> None:
+        """Call after an order changes, so the next board shows it."""
+        self.__dict__.pop("_board_cache", None)
+
+    def _board_orders(self, since: float) -> list[Order]:
+        c = self.__dict__.get("_board_cache")
+        if c and c[1] == since and time.time() - c[0] < BOARD_CACHE_SECONDS:
+            return c[2]
+        orders = self.store.board_orders(since=since)
+        self.__dict__["_board_cache"] = (time.time(), since, orders)
+        return orders
+
+    async def _quietly(self, coro, what: str) -> None:
+        """A message after the change is saved: if it fails, log it and carry on with the next one."""
+        try:
+            await coro
+        except Exception:
+            log.exception("could not send the %s", what)
+
+    def cook_at(self, o: Order) -> float | None:
+        """When the kitchen should start on an order for later."""
+        if not o.scheduled_for:
+            return None
+        prep = o.eta_min or (self.menu.restaurant.prep_times[-1] if self.menu.restaurant.prep_times else 30)
+        return o.scheduled_for - (prep + 20) * 60
+
+    def waiting_to_cook(self, o: Order, now: float | None = None) -> bool:
+        at = self.cook_at(o)
+        return bool(at) and (now or time.time()) < at
 
     def team(self) -> list[dict]:
         """Everyone on the team, owners from OWNER_IDS included."""
@@ -155,30 +229,24 @@ class StaffMixin:
     async def change_order(self, order_id: int, action: str, actor: dict, *, eta: int | None = None,
                            rider_id: int | None = None, from_group: bool = False, code: str | None = None) -> Order:
         """Apply a staff action and tell everyone who needs to know. Raises ActionError."""
+        role = actor.get("role")
+        lang = self.lang_for(actor["id"]) if role == "customer" else "en"
         if action not in ACTIONS:
             raise ActionError("Unknown action.")
         o = self.store.get_order(order_id)
-        if o is None:
-            raise ActionError("Order not found.")
+        if o is None or (role == "customer" and o.user_id != actor["id"]):
+            raise ActionError(t(lang, "order_not_found") if role == "customer" else "Order not found.")
         allowed_from, new_status, roles = ACTIONS[action]
-        role = actor.get("role")
-        if not from_group and role not in roles:
+        if role not in roles:
             raise ActionError("Your role can't do that.")
-        if role == "customer" and o.user_id != actor["id"]:
-            raise ActionError("Order not found.")
         if o.status not in allowed_from:
             if action == "cancel":
-                raise ActionError("The kitchen has already started on it, so it can't be cancelled here. "
-                                  f"Please call us at {self.menu.restaurant.phone}.")
+                raise ActionError(t(lang, "cant_cancel", phone=self.menu.restaurant.phone))
             raise ActionError(f"Order {o.code} is already {screens.STATUS_LABEL[o.status].lower()}.")
         if action in ("assign", "take", "out") and not o.is_delivery:
             raise ActionError("That's a pickup order.")
-        if role == RIDER and not from_group and action in ("out", "done") and o.rider_id != actor["id"]:
-            raise ActionError("This delivery belongs to another rider.")
-        if action == "done" and role == RIDER and not from_group and o.is_delivery and o.drop_code \
-                and (code or "").strip() != o.drop_code:
-            raise ActionError("Ask the customer for the 4-digit code from their app or chat." if not code else
-                              "That code doesn't match. Ask the customer to check it, or call the admin.")
+        if role == RIDER:
+            await self._rider_may(o, action, actor, from_group, code)
 
         now = time.time()
         fields: dict = {}
@@ -196,8 +264,6 @@ class StaffMixin:
         elif action == "done":
             fields["done_at"] = now
         elif action == "take":
-            if o.rider_id and o.rider_id != actor["id"]:
-                raise ActionError(f"Too late, {o.rider_name or 'another rider'} took {o.code}.")
             fields.update(rider_id=actor["id"], rider_name=actor.get("name") or "Rider")
         elif action == "assign":
             if rider_id is None:
@@ -211,19 +277,75 @@ class StaffMixin:
             fields.update(rider_id=actor["id"], rider_name=actor.get("name") or "Rider")
 
         previous_rider = o.rider_id
-        o = self.store.update_order(o.id, **fields)
+        # only if nobody changed it meanwhile (two taps, two riders, two admins): first one wins.
+        # With rider_id the store also checks the order is free or already this rider's.
+        statuses = (o.status,)
+        if "rider_id" in fields:
+            new_rider = fields.pop("rider_id")
+            if action == "assign" and previous_rider and new_rider != previous_rider:
+                if self.store.update_order_if(o.id, statuses, rider_id=None) is None:  # off the old rider first
+                    raise ActionError("Someone else already did that. The board is up to date now.")
+            fields["rider_id"] = new_rider
+        changed = self.store.update_order_if(o.id, statuses, **fields)
+        if changed is None:
+            now_o = self.store.get_order(o.id)
+            if action == "take" and now_o and now_o.rider_id and now_o.rider_id != actor["id"]:
+                raise ActionError(f"Too late, {now_o.rider_name or 'another rider'} took {o.code}.")
+            raise ActionError("Someone else already did that. The board is up to date now.")
+        o = changed
+        self.forget_board()
         ctx = self.ctx
-        await self.refresh_group_card(ctx, o)
+        # the change is saved: from here on, one message failing must not stop the others
+        await self._quietly(self.refresh_group_card(ctx, o), "staff group card")
         if new_status:
-            await self.notify_customer(ctx, o)
-        await self.notify_team(ctx, o, action, actor, previous_rider)
+            await self._quietly(self.notify_customer(ctx, o), "customer update")
+        await self._quietly(self.notify_team(ctx, o, action, actor, previous_rider), "team messages")
         return o
+
+    async def _rider_may(self, o: Order, action: str, actor: dict, from_group: bool, code: str | None) -> None:
+        """A rider only works their own deliveries, on duty, and finishes them with the customer's code."""
+        me = actor["id"]
+        if action == "take":
+            member = self.store.staff_member(me) or {}
+            if not member.get("on_duty", 1):
+                raise ActionError("Switch On duty first, then take the job.")
+            if o.rider_id and o.rider_id != me:
+                raise ActionError(f"Too late, {o.rider_name or 'another rider'} took {o.code}.")
+        if action == "out" and o.rider_id != me and not (from_group and o.rider_id is None):
+            raise ActionError("This delivery belongs to another rider.")
+        if action == "done":
+            if from_group:
+                raise ActionError("Enter the customer's code in the staff app to finish the delivery.")
+            if o.rider_id != me:
+                raise ActionError("This delivery belongs to another rider.")
+            if o.is_delivery and o.drop_code:
+                await self._check_code(o, actor, code)
+
+    async def _check_code(self, o: Order, actor: dict, code: str | None) -> None:
+        if (getattr(o, "code_fails", 0) or 0) >= MAX_CODE_FAILS:
+            raise ActionError("Too many wrong codes. Call the manager: they can finish this delivery.")
+        if not code:
+            raise ActionError("Ask the customer for the 4-digit code from their app or chat.")
+        if code.strip() == o.drop_code:
+            return
+        fails = self.store.bump_code_fail(o.id)
+        if fails >= MAX_CODE_FAILS:
+            if fails == MAX_CODE_FAILS:  # tell the managers once
+                await self._quietly(self.dm(
+                    self.ctx, self.ids_with_role(*MANAGERS),
+                    f"🔐⚠️ {escape(actor.get('name') or 'A rider')} typed a wrong handover code {fails} times for "
+                    f"<b>{o.code}</b>. The code is locked: call them and the customer, then mark it delivered "
+                    "in the app.", self.staff_app_button()), "code lock alert")
+            raise ActionError("That code doesn't match, and that was the last try. Call the manager to finish "
+                              "this delivery.")
+        raise ActionError("That code doesn't match. Ask the customer to check it, or call the admin.")
 
     async def offer_job(self, ctx, o: Order, head: str, skip: int | None = None) -> None:
         """A delivery that needs a rider: to everyone on duty, or a warning to the admins if nobody is."""
         riders = self.riders_on_duty()
-        if riders:
-            await self.dm(ctx, riders, f"{head}\n{self._brief(o)}", self.rider_job_buttons(o), skip=skip)
+        if riders:  # just the area until someone takes it
+            await self.dm(ctx, riders, f"{head}\n{self._brief(o, area_only=True)}", self.rider_job_buttons(o),
+                          skip=skip)
         else:
             await self.dm(ctx, self.ids_with_role(*MANAGERS),
                           f"⚠️ No rider is on duty for <b>{o.code}</b>. Assign one in the app, or deliver it yourself.",
@@ -242,18 +364,25 @@ class StaffMixin:
         except TelegramError as e:
             log.warning("could not update the staff group card: %s", e)
 
-    async def dm(self, ctx, user_ids, text: str, kb: Kb | None = None, skip: int | None = None) -> None:
+    async def dm(self, ctx, user_ids, text: str, kb: Kb | None = None, skip: int | None = None) -> int:
+        """Message team members privately; returns how many got it."""
+        sent = 0
         for uid in dict.fromkeys(user_ids):
             if uid == skip:
                 continue
             try:
                 await ctx.bot.send_message(uid, text, reply_markup=kb)
+                sent += 1
             except TelegramError as e:  # they never opened the bot, or blocked it
                 log.info("could not message team member %s: %s", uid, e)
+        return sent
 
-    def _brief(self, o: Order) -> str:
-        items = ", ".join(f"{q}× {escape(n)}" for _, n, q, _ in self.menu.cart_lines(o.cart))
-        where = f"🛵 {escape(o.address)}" if o.is_delivery else "🏃 Pickup"
+    def _brief(self, o: Order, area_only: bool = False) -> str:
+        items = ", ".join(f"{q}× {escape(n)}" for _, n, q, _ in order_lines(self.menu, o, self.source.menu))
+        if len(items) > 1500:
+            items = items[:1500] + "…"
+        address = area_of(o.address) if area_only else o.address
+        where = f"🛵 {escape(address)}" if o.is_delivery else "🏃 Pickup"
         notes = f"\n🔴 <b>{escape(o.notes.upper())}</b>" if o.notes else ""
         return f"<b>{o.code}</b> · {self.menu.money(o.total)}\n{items}{notes}\n{where}"
 
@@ -264,6 +393,7 @@ class StaffMixin:
 
     async def notify_new_order(self, ctx, o: Order) -> None:
         """A new order: the admins get it in private, with quick accept buttons."""
+        self.forget_board()
         managers = self.ids_with_role(*MANAGERS)
         if not managers:
             return
@@ -278,16 +408,20 @@ class StaffMixin:
 
     async def notify_team(self, ctx, o: Order, action: str, actor: dict, previous_rider: int | None) -> None:
         me = actor.get("id")
+        jobs = self.staff_app_button("📋 Open my jobs")
         if action == "accept":
-            await self.dm(ctx, self.ids_with_role(KITCHEN),
-                          f"👨‍🍳 <b>New ticket</b> · ready in {o.eta_min} min\n{self._brief(o)}",
-                          self.staff_app_button("🍳 Open kitchen tickets"), skip=me)
-            if o.is_delivery and not o.rider_id:
-                await self.offer_job(ctx, o, f"🛵 <b>Delivery coming up</b> in about {o.eta_min} min", skip=me)
+            later = self.waiting_to_cook(o)
+            when = f"for <b>{self.when_text(o.scheduled_for)}</b>" if later else f"ready in {o.eta_min} min"
+            await self._quietly(self.dm(ctx, self.ids_with_role(KITCHEN), f"👨‍🍳 <b>New ticket</b> · {when}\n"
+                                        f"{self._brief(o)}", self.staff_app_button("🍳 Open kitchen tickets"),
+                                        skip=me), "kitchen ticket")
+            if o.is_delivery and not o.rider_id and not later:  # orders for later are offered at cooking time
+                await self._quietly(self.offer_job(ctx, o, f"🛵 <b>Delivery coming up</b> in about {o.eta_min} min",
+                                                   skip=me), "job offer")
         elif action == "ready" and o.is_delivery:
             if o.rider_id:
                 await self.dm(ctx, [o.rider_id], f"✅ <b>{o.code} is ready</b> — come pick it up!\n{self._brief(o)}",
-                              self.staff_app_button("📋 Open my jobs"), skip=me)
+                              jobs, skip=me)
             else:
                 await self.offer_job(ctx, o, "🍔 <b>Ready, no rider yet!</b>", skip=me)
         elif action == "ready":
@@ -298,22 +432,43 @@ class StaffMixin:
                 await self.dm(ctx, [o.rider_id],
                               f"🛵 <b>{o.code}</b>: on your way!\n\n📍 So the customer can follow you on the map, share "
                               "your <b>live location</b> with me: tap 📎 → <b>Location</b> → <b>Share My Live Location</b> "
-                              "→ 1 hour. It keeps working while your phone is in your pocket.",
-                              self.staff_app_button("📋 Open my jobs"))
+                              "→ 1 hour. It keeps working while your phone is in your pocket.", jobs)
         elif action == "take":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🛵 {escape(o.rider_name)} took <b>{o.code}</b>.",
                           skip=me)
-        elif action == "cancel":
-            paid = o.paid or o.payment.startswith("transfer")
+        elif action in ("reject", "cancel"):
+            await self._tell_stop(ctx, o, action, me)
+        elif action == "assign":
+            if o.rider_id and o.rider_id != previous_rider:
+                await self.dm(ctx, [o.rider_id], f"🛵 <b>You have a delivery</b>\n{self._brief(o)}", jobs, skip=me)
+            if previous_rider and previous_rider != o.rider_id:
+                if o.rider_id:
+                    await self.dm(ctx, [previous_rider], f"↩️ {o.code} was given to another rider.", skip=me)
+                else:
+                    await self.dm(ctx, [previous_rider], f"↩️ You were taken off <b>{o.code}</b>. "
+                                                         "Please don't pick it up.", skip=me)
+                    if o.status in (db.ACCEPTED, db.READY) and not self.waiting_to_cook(o):
+                        await self.offer_job(ctx, o, "🛵 <b>Delivery needs a rider</b>", skip=previous_rider)
+
+    async def _tell_stop(self, ctx, o: Order, action: str, me: int | None) -> None:
+        """A rejected or cancelled order: stop the kitchen and the rider; a paid one needs a refund."""
+        word = "rejected" if action == "reject" else "cancelled by the customer"
+        if o.accepted_at:
+            await self._quietly(self.dm(ctx, self.ids_with_role(KITCHEN), f"❌ <b>{o.code}</b> was {word}. "
+                                        "Stop cooking it.", skip=me), "kitchen stop")
+        if o.rider_id:
+            await self._quietly(self.dm(ctx, [o.rider_id], f"❌ <b>{o.code}</b> was {word}. Don't pick it up.",
+                                        skip=me), "rider stop")
+        paid = o.paid or o.payment.startswith(PREPAID)
+        if action == "cancel":
             await self.dm(ctx, self.ids_with_role(*MANAGERS),
                           f"🚫 The customer cancelled <b>{o.code}</b> ({self.menu.money(o.total)})."
                           + (" ⚠️ They already paid: please refund." if paid else ""))
-        elif action == "assign":
-            if o.rider_id and o.rider_id != previous_rider:
-                await self.dm(ctx, [o.rider_id], f"🛵 <b>You have a delivery</b>\n{self._brief(o)}",
-                              self.staff_app_button("📋 Open my jobs"), skip=me)
-            if previous_rider and previous_rider != o.rider_id:
-                await self.dm(ctx, [previous_rider], f"↩️ {o.code} was given to another rider.", skip=me)
+        elif paid:
+            await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                          f"💸 <b>{o.code}</b> was rejected, but the customer already paid "
+                          f"({self.menu.money(o.total)}, {escape(o.payment.partition(':')[2] or o.payment)}). "
+                          "Please refund them.")
 
     # =========================================================================
     # buttons in private messages and in the staff group
@@ -322,21 +477,19 @@ class StaffMixin:
         """k:<action>:<order>[:<minutes>] (staff group or admin DM) and r:take:<order> (rider DM)."""
         q = update.callback_query
         parts = (q.data or "").split(":")
-        if len(parts) < 3 or not parts[2].isdigit():
+        if len(parts) < 3 or not parts[2].isdigit() or len(parts[2]) > 12:
             return await q.answer()
         user = q.from_user
         in_group = isinstance(q.message, Message) and q.message.chat.id == self.cfg.kitchen_chat_id \
             and q.message.chat.type != "private"
         role = self.role_of(user.id)
-        if not in_group and role is None:
-            return await q.answer("Only the GREEN HOUSE team can do that.", show_alert=True)
+        if role is None:  # in the staff group too: being in the group isn't being on the team
+            return await q.answer("Only the GREEN HOUSE team can do this.", show_alert=True)
         action = "take" if parts[0] == "r" else GROUP_ACTIONS.get(parts[1])
         if action is None:
             return await q.answer()
-        actor = {"id": user.id, "role": role or ADMIN, "name": self.staff_name(user.id, user.first_name)}
-        if in_group and role == RIDER and action not in ("out", "done"):
-            actor["role"] = ADMIN  # the group's buttons work for anyone in the group, as before
-        eta = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+        actor = {"id": user.id, "role": role, "name": self.staff_name(user.id, user.first_name)}
+        eta = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and len(parts[3]) < 4 else None
         try:
             o = await self.change_order(int(parts[2]), action, actor, eta=eta, from_group=in_group)
         except ActionError as e:
@@ -407,6 +560,32 @@ class StaffMixin:
         km = distance_km(start, (o.lat, o.lon))
         return {"km": round(km, 2), "min": ride_minutes(km)}
 
+    def rider_leave_problem(self, rider_id: int) -> str | None:
+        """Why a rider can't be taken off the team right now, or None."""
+        name = self.staff_name(rider_id, "This rider")
+        out = [o.code for o in self.active_jobs(rider_id) if o.status == db.OUT_FOR_DELIVERY]
+        if out:
+            return f"{name} is out delivering {', '.join(out)}. Remove them once it's delivered."
+        cash = self.cash_in_hand(rider_id)
+        if cash["amount"]:
+            return (f"{name} still holds {self.menu.money(cash['amount'])} in cash ({cash['orders']} orders). "
+                    "Confirm the handover first.")
+        return None
+
+    async def release_rider_jobs(self, rider_id: int) -> None:
+        """A rider left the team: their jobs that haven't left the shop go back to the other riders."""
+        ctx = self.ctx
+        for o in self.active_jobs(rider_id):
+            if o.status not in (db.NEW, db.ACCEPTED, db.READY):
+                continue
+            o = self.store.update_order_if(o.id, (o.status,), rider_id=None, rider_name="")
+            if o is None:
+                continue
+            self.forget_board()
+            await self._quietly(self.refresh_group_card(ctx, o), "staff group card")
+            if o.status in (db.ACCEPTED, db.READY) and not self.waiting_to_cook(o):
+                await self._quietly(self.offer_job(ctx, o, "🛵 <b>Delivery needs a rider</b>"), "job offer")
+
     def staff_name(self, user_id: int, fallback: str = "") -> str:
         member = self.store.staff_member(user_id)
         return (member and member["name"]) or fallback or "Team"
@@ -429,6 +608,7 @@ class StaffMixin:
             role = OWNER
         s = self.session(update)
         self.store.add_staff(user.id, role, name, user.username or "")
+        self.forget_roles()
         if s.phone:
             self.store.set_staff_phone(user.id, s.phone)
         jobs = {ADMIN: "You'll get every new order here, and you can run the whole board from the app.",
@@ -462,21 +642,30 @@ class StaffMixin:
     # =========================================================================
     # data for the staff app
     # =========================================================================
-    def order_json(self, o: Order, role: str) -> dict:
+    def order_json(self, o: Order, role: str, viewer: int | None = None) -> dict:
         m = self.menu
         lines = []
-        for key, name, qty, line_total in m.cart_lines(o.cart):
+        for key, name, qty, line_total in order_lines(m, o, self.source.menu):
             item = m.item(key.partition(":")[0])
             lines.append({"name": name, "qty": qty, "total": line_total,
                           "category": item.category_id if item else ""})
+        cook_at = self.cook_at(o)
         out = {
             "id": o.id, "code": o.code, "status": o.status, "lines": lines, "notes": o.notes,
             "fulfillment": o.fulfillment, "eta": o.eta_min, "created": o.created_at,
             "accepted": o.accepted_at, "ready": o.ready_at, "out": o.out_at, "done": o.done_at,
             "rider_id": o.rider_id, "rider_name": o.rider_name, "rating": o.rating,
-            "scheduled_for": o.scheduled_for,
+            "scheduled_for": o.scheduled_for, "later": self.waiting_to_cook(o), "cook_at": cook_at,
         }
         if role == KITCHEN:
+            return out
+        shop = self.shop_location
+        if o.lat is not None and shop:
+            out["km_from_shop"] = round(distance_km(shop, (o.lat, o.lon)), 1)
+        if role == RIDER and o.rider_id != viewer:
+            # a job nobody has taken yet: the area and the money, not who or exactly where
+            out.update(address=area_of(o.address) if o.is_delivery else "", total=o.total,
+                       delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid)
             return out
         out.update(customer=o.customer_name, user_id=o.user_id, address=o.address, phone=o.phone,
                    total=o.total, delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid,
@@ -484,8 +673,6 @@ class StaffMixin:
                    rider_rating=o.rider_rating, blocked=str(o.user_id) in self.blocked)
         if role in MANAGERS:
             out["drop_code"] = o.drop_code
-        if o.lat is not None and self.shop_location:
-            out["km_from_shop"] = round(distance_km(self.shop_location, (o.lat, o.lon)), 1)
         return out
 
     def day_start(self) -> float:
@@ -493,33 +680,33 @@ class StaffMixin:
         return (time.time() + offset) // 86400 * 86400 - offset
 
     def board(self, user_id: int, role: str) -> dict:
-        orders = self.store.board_orders(since=self.day_start())
-        today = [o for o in orders if o.created_at >= self.day_start()]
+        since = self.day_start()
+        orders = self._board_orders(since)
+        today = [o for o in orders if o.created_at >= since]
+        now = time.time()
         if role == RIDER:
+            member = self.store.staff_member(user_id) or {}
+            on_duty = bool(member.get("on_duty", 1))
+            # their own jobs, plus open ones while on duty (orders for later once it's time to cook)
             orders = [o for o in orders if o.is_delivery and (
-                o.rider_id == user_id or (o.rider_id is None and o.status in (db.ACCEPTED, db.READY)))]
+                o.rider_id == user_id or (on_duty and o.rider_id is None and o.status in (db.ACCEPTED, db.READY)
+                                          and not self.waiting_to_cook(o, now)))]
         elif role == KITCHEN:
-            orders = [o for o in orders if o.status in (db.ACCEPTED, db.READY) or
-                      (o.status in (db.OUT_FOR_DELIVERY, db.DELIVERED) and o.ready_at
-                       and time.time() - o.ready_at < 3600)]
+            orders = [o for o in orders if (o.status in (db.ACCEPTED, db.READY) and not self.waiting_to_cook(o, now))
+                      or (o.status in (db.OUT_FOR_DELIVERY, db.DELIVERED) and o.ready_at
+                          and now - o.ready_at < 3600)]
         shop = self.shop_location
-        data = {"role": role, "orders": [self.order_json(o, role) for o in orders],
-                "shop_open": self.shop_open, "now": time.time(),
+        data = {"role": role, "orders": [self.order_json(o, role, user_id) for o in orders],
+                "shop_open": self.shop_open, "now": now,
                 "shop": {"lat": shop[0], "lon": shop[1]} if shop else None}
-        good = [o for o in today if o.status != db.REJECTED]
+        good = [o for o in today if o.status not in (db.REJECTED, db.CANCELLED)]
         if role in MANAGERS:
             data["stats"] = {
                 "orders": len(good), "sales": sum(o.total for o in good),
                 "cash_open": sum(o.total for o in good if o.payment == "cash" and o.status != db.DELIVERED),
                 "new": sum(1 for o in orders if o.status == db.NEW),
             }
-            data["riders"] = [{"id": m["user_id"], "name": m["name"] or "Rider", "phone": m.get("phone") or "",
-                               "busy": sum(1 for o in orders if o.rider_id == m["user_id"]
-                                           and o.status in db.ACTIVE_STATUSES),
-                               "pos": self.rider_position(m["user_id"], max_age=6 * 3600),
-                               "on_duty": bool(m.get("on_duty", 1)), "cash": self.cash_in_hand(m["user_id"]),
-                               "vehicle": m.get("vehicle") or "", "plate": m.get("plate") or ""}
-                              for m in self.team() if m["role"] == RIDER]
+            data["riders"] = self._riders_json(orders)
             data["sold_out"] = sorted(self.sold_out)
             data["applications"] = len(self.store.applications("pending"))
             data["open_info"] = self.open_info()
@@ -527,18 +714,45 @@ class StaffMixin:
             mine = [o for o in today if o.rider_id == user_id and o.status == db.DELIVERED]
             data["stats"] = {"delivered": len(mine),
                              "cash": sum(o.total for o in mine if o.payment == "cash")}
-            member = self.store.staff_member(user_id)
-            data["phone"] = (member or {}).get("phone", "")
-            data["on_duty"] = bool((member or {}).get("on_duty", 1))
+            data["phone"] = member.get("phone", "")
+            data["on_duty"] = on_duty
             data["cash"] = self.cash_in_hand(user_id)
             me = self.rider_position(user_id, max_age=6 * 3600)
             data["me"] = me
-            if me:
-                for j in data["orders"]:
-                    if j.get("lat") is not None:
-                        km = distance_km((me["lat"], me["lon"]), (j["lat"], j["lon"]))
-                        j["km_from_me"] = round(km, 1)
+            for j, o in zip(data["orders"], orders):
+                if me and o.lat is not None:
+                    j["km_from_me"] = round(distance_km((me["lat"], me["lon"]), (o.lat, o.lon)), 1)
         return data
+
+    def _riders_json(self, orders: list[Order]) -> list[dict]:
+        """Every rider for the managers (one query for the cash, one for the positions), plus anyone
+        no longer on the team who still holds cash."""
+        cash = self.store.rider_cash_totals()
+        now = time.time()
+        spots = {p["user_id"]: p for p in self.store.rider_locations()}
+
+        def pos(uid):
+            p = spots.get(uid)
+            if not p or now - p["at"] > 6 * 3600:
+                return None
+            return {"lat": p["lat"], "lon": p["lon"], "at": p["at"], "heading": p.get("heading"),
+                    "accuracy": p.get("accuracy")}
+
+        none = {"amount": 0, "orders": 0}
+        out = [{"id": m["user_id"], "name": m["name"] or "Rider", "phone": m.get("phone") or "",
+                "busy": sum(1 for o in orders if o.rider_id == m["user_id"] and o.status in db.ACTIVE_STATUSES),
+                "pos": pos(m["user_id"]), "on_duty": bool(m.get("on_duty", 1)),
+                "cash": cash.get(m["user_id"], none),
+                "vehicle": m.get("vehicle") or "", "plate": m.get("plate") or ""}
+               for m in self.team() if m["role"] == RIDER]
+        listed = {r["id"] for r in out}
+        for uid, c in cash.items():
+            if uid not in listed:
+                name = next((o.rider_name for o in orders if o.rider_id == uid and o.rider_name), "") or \
+                    next((o.rider_name for o in self.store.unsettled_cash(uid) if o.rider_name), "")
+                out.append({"id": uid, "name": (name or "Rider") + " (left the team)", "phone": "", "busy": 0,
+                            "pos": None, "on_duty": False, "cash": c, "vehicle": "", "plate": "", "former": True})
+        return out
 
     def team_json(self, viewer_role: str) -> dict:
         return {"members": [{"id": m["user_id"], "role": m["role"], "name": m.get("name") or "",

@@ -72,6 +72,7 @@ class Harness:
             database_url=fresh_test_database(),
             database_token=os.getenv("TEST_DATABASE_TOKEN", ""),
             webhook_url="",
+            owner_ids=(STAFF["id"],),  # the staff group's buttons only work for the team
         )
         self.cfg = replace(cfg, **overrides)
         self.app = build_app(self.cfg, request=self.fake, sync_menu=False)

@@ -21,6 +21,8 @@ import csv
 import io
 import json
 import logging
+import math
+import re
 import time
 from collections import Counter, defaultdict
 from html import escape
@@ -36,16 +38,42 @@ import rules as R
 from chapa import Chapa, ChapaError, paid_enough
 from db import Order, Session
 from i18n import lang_of, tr
-from staff import ADMIN, KITCHEN, MANAGERS, OWNER, RIDER, distance_km, ride_minutes, valid_point
+from i18n_extra import t
+from staff import ADMIN, KITCHEN, MANAGERS, OWNER, RIDER, distance_km, order_lines, ride_minutes, valid_point
 
 log = logging.getLogger("greenhouse-bot")
 
 VEHICLES = {"moto": "🏍 Motorbike", "bike": "🚲 Bicycle", "foot": "🚶 On foot", "car": "🚗 Car"}
 NEAR_MINUTES = 2.5
+LATER_SECONDS = 3600          # an order for more than an hour ahead is a "later" order
+OVERDUE_GRACE = 15 * 60       # how late past the promised time before we apologise
+CHAPA_RECHECK = 5 * 60        # how often the watchdog asks Chapa about unfinished payments
+_CSV_RISKY = ("=", "+", "-", "@", "\t", "\r")
+
+
+def snapshot_items(menu, cart: dict) -> list[dict]:
+    """The order lines as they are now (name with size, prices in cents), stored on the order."""
+    return menu.snapshot(cart)
+
+
+def csv_safe(value):
+    """A spreadsheet cell that can't start a formula."""
+    if isinstance(value, str) and value.startswith(_CSV_RISKY):
+        return "'" + value
+    return value
 
 
 class NeedPhone(ValueError):
     """The first cash order needs the customer's own phone number, shared from Telegram."""
+
+
+def _stars(value) -> int | None:
+    """1-5 stars from the app or a button, None for nothing or nonsense."""
+    try:
+        n = int(value) if value not in (None, "") and not isinstance(value, bool) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(1, min(5, n)) if n else None
 
 
 class OpsMixin:
@@ -109,38 +137,40 @@ class OpsMixin:
                 else None,
                 "hours": hours if hours["enabled"] else None}
 
-    def closed_text(self) -> str:
+    def closed_text(self, lang: str = "en") -> str:
         info = self.open_info()
         if info["opens_at"]:
-            return f"😴 We're closed right now. We open again {info['opens_at']}."
-        return "😴 We're not taking orders right now. Please try again a bit later!"
+            return t(lang, "closed_until", when=info["opens_at"])
+        return t(lang, "closed_now")
 
     # =========================================================================
     # price of an order: delivery by distance, promo code, loyalty reward
     # =========================================================================
     def quote(self, cart: dict, fulfillment: str, pin=None, user_id: int | None = None,
-              promo_code: str = "") -> dict:
+              promo_code: str = "", lang: str | None = None) -> dict:
         m = self.menu
         r = self.rules
+        if lang is None:
+            lang = self.lang_for(user_id) if user_id else "en"
         subtotal = m.subtotal(cart)
         fee, km, error = 0, None, ""
         if fulfillment == "delivery":
             shop = self.shop_location
             if pin and shop:
                 km = distance_km(shop, pin)
-            fee, error = R.delivery_fee(r["delivery"], m.restaurant.delivery_fee, km)
+            fee, error = R.delivery_fee(r["delivery"], m.restaurant.delivery_fee, km, lang)
         discount, promo, promo_error = 0, "", ""
-        code = R.clean_code(promo_code)
+        code = R.clean_code(promo_code if isinstance(promo_code, str) else "")
         if code:
             p = self.promos.get(code)
-            if not p or not p.get("active") or (p.get("until") and time.time() > p["until"]):
-                promo_error = "That promo code isn't valid."
+            # unknown, switched off, expired or used up all look the same to the customer
+            if not p or not p.get("active") or (p.get("until") and time.time() > p["until"]) \
+                    or (p.get("max_uses") and self.store.count_promo_uses(code) >= p["max_uses"]):
+                promo_error = t(lang, "promo_invalid")
             elif subtotal < p.get("min_total", 0):
-                promo_error = f"That code needs an order of at least {m.money(p['min_total'])}."
-            elif p.get("max_uses") and self.store.count_promo_uses(code) >= p["max_uses"]:
-                promo_error = "That promo code has been used up."
+                promo_error = t(lang, "promo_min", amount=m.money(p["min_total"]))
             elif user_id and p.get("once_per_customer") and self.store.count_promo_uses(code, user_id):
-                promo_error = "You've already used that code."
+                promo_error = t(lang, "promo_mine")
             else:
                 discount, promo = R.promo_discount(p, subtotal, fee), code
         loyalty = self.loyalty(user_id) if user_id else None
@@ -164,38 +194,43 @@ class OpsMixin:
     # =========================================================================
     # who may order
     # =========================================================================
-    def order_guard(self, s: Session, payment: str) -> None:
-        """Raises ValueError (NeedPhone for an unverified first cash order)."""
+    def order_guard(self, s: Session, payment: str, lang: str | None = None) -> None:
+        """Raises ValueError (NeedPhone for an unverified first cash order), in the customer's language."""
+        lang = lang or s.lang or "en"
         if str(s.user_id) in self.blocked:
-            raise ValueError(f"Sorry, we can't take orders from this account. Please call us at "
-                             f"{self.menu.restaurant.phone}.")
+            raise ValueError(t(lang, "blocked", phone=self.menu.restaurant.phone))
         limits = self.rules["limits"]
-        open_now = self.store.count_orders(s.user_id, db.ACTIVE_STATUSES)
+        now = time.time()
+        # orders for much later don't count: someone may order tonight's dinner at lunch
+        open_now = sum(1 for o in self.store.orders_for_user(s.user_id, limit=50)
+                       if o.status in db.ACTIVE_STATUSES
+                       and not (o.scheduled_for and o.scheduled_for - now > LATER_SECONDS))
         if open_now >= limits["max_open"]:
-            raise ValueError(f"You already have {open_now} orders in progress. Please wait until one arrives, "
-                             "or call us.")
+            raise ValueError(t(lang, "too_many_open", n=open_now))
         if payment == "cash" and limits["verify_cash"] and not s.phone_verified \
                 and not self.store.count_orders(s.user_id, (db.DELIVERED,)):
-            raise NeedPhone("For your first cash order, please share your phone number from Telegram (one tap).")
+            raise NeedPhone(t(lang, "need_phone"))
 
-    def check_schedule(self, when) -> float | None:
+    def check_schedule(self, when, lang: str = "en") -> float | None:
         """A scheduled time from the app, checked. None = as soon as possible."""
         if when in (None, "", 0):
             return None
         sched = self.rules["schedule"]
         if not sched["enabled"]:
-            raise ValueError("Ordering for later is switched off.")
+            raise ValueError(t(lang, "sched_off"))
         try:
             when = float(when)
-        except (TypeError, ValueError):
-            raise ValueError("Please choose a time.")
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(t(lang, "sched_pick"))
+        if not math.isfinite(when):
+            raise ValueError(t(lang, "sched_pick"))
         now = time.time()
         if when < now + sched["min_ahead"] * 60 - 60:
-            raise ValueError(f"Please choose a time at least {sched['min_ahead']} minutes from now.")
+            raise ValueError(t(lang, "sched_min", n=sched["min_ahead"]))
         if when > now + sched["max_days"] * 86400:
-            raise ValueError(f"You can order up to {sched['max_days']} days ahead.")
+            raise ValueError(t(lang, "sched_max", n=sched["max_days"]))
         if not R.within_hours(self.rules["hours"], when, self.cfg.tz_offset_hours):
-            raise ValueError("We're closed at that time. Please choose another time.")
+            raise ValueError(t(lang, "sched_closed"))
         return when
 
     def when_text(self, ts: float) -> str:
@@ -367,14 +402,16 @@ class OpsMixin:
         if approve:
             if not self.role_of(user_id):
                 self.store.add_staff(user_id, RIDER, a["name"], a["username"])
-                self.store.update_staff(user_id, phone=a["phone"], vehicle=a["vehicle"], plate=a["plate"], on_duty=1)
+                # off duty until they switch on, as the welcome message says
+                self.store.update_staff(user_id, phone=a["phone"], vehicle=a["vehicle"], plate=a["plate"], on_duty=0)
+                self.forget_roles()
             await self.dm(ctx, [user_id], "🎉 <b>You're in!</b> Welcome to the GREEN HOUSE riders.\n\n"
                                           "Open the staff app and switch <b>On duty</b> when you're ready for jobs. "
                                           "New deliveries will come to you here.", self.staff_app_button())
-            return f"✅ Approved by {self.staff_name(by)}"
+            return f"✅ Approved by {escape(self.staff_name(by))}"
         await self.dm(ctx, [user_id], "Thank you for applying to ride with GREEN HOUSE 🙏 We can't take you on "
                                       "right now.")
-        return f"❌ Rejected by {self.staff_name(by)}"
+        return f"❌ Rejected by {escape(self.staff_name(by))}"
 
     def applications_json(self) -> list[dict]:
         return [{"id": a["user_id"], "name": a["name"], "username": a["username"], "phone": a["phone"],
@@ -411,53 +448,94 @@ class OpsMixin:
     # watchdog: runs every minute
     # =========================================================================
     async def watchdog(self, ctx) -> None:
+        # each job on its own, so one failing doesn't stop the others
+        for job in (self._watch_orders, self._daily_summary, self._recheck_chapa):
+            try:
+                await job(ctx)
+            except Exception:
+                log.exception("watchdog: %s failed", job.__name__)
         try:
-            await self._watch_orders(ctx)
-            await self._daily_summary(ctx)
             await self._keep_awake()
-        except Exception:  # never let one bad order stop the loop
-            log.exception("watchdog failed")
+        except Exception:
+            log.exception("watchdog: keep-awake failed")
 
     def _mark(self, o: Order, flag: str) -> Order:
         flags = [f for f in o.alarms.split(",") if f]
+        self.forget_board()
         return self.store.update_order(o.id, alarms=",".join(flags + [flag]))
 
     async def _watch_orders(self, ctx) -> None:
+        for o in self.store.active_orders():
+            try:  # one bad order must not stop the alarms for the rest
+                await self._watch_order(ctx, o)
+            except Exception:
+                log.exception("watchdog: order %s failed", o.id)
+
+    def promised_at(self, o: Order) -> float | None:
+        """When the customer was told the food would be with them."""
+        if o.scheduled_for:
+            return o.scheduled_for
+        if not o.accepted_at:
+            return None
+        at = o.accepted_at + (o.eta_min or 0) * 60
+        if o.is_delivery:  # the ride comes on top of the kitchen time
+            ride = self.trip(o, None).get("min")
+            at += (ride or 15) * 60
+        return at
+
+    async def _watch_order(self, ctx, o: Order) -> None:
         now = time.time()
         a = self.rules["alarms"]
         r = self.menu.restaurant
-        for o in self.store.active_orders():
-            flags = set(o.alarms.split(","))
-            start = o.created_at
-            if o.scheduled_for:  # nobody needs to answer a scheduled order until an hour before
-                start = max(start, o.scheduled_for - 3600)
-            waited = (now - start) / 60
-            if o.status == db.NEW:
-                if waited >= a["new_min"] and "new" not in flags:
-                    o = self._mark(o, "new")
-                    rows = list(self.kitchen_buttons_for(o).inline_keyboard)
-                    await self.dm(ctx, self.ids_with_role(*MANAGERS),
-                                  f"⏰ <b>Still waiting</b> for an answer: {int(waited)} min\n{self._brief(o)}", Kb(rows))
-                if waited >= a["customer_min"] and "late" not in flags:
-                    o = self._mark(o, "late")
-                    await self.send(ctx, o.chat_id, tr(self.lang_for(o.user_id), "waiting", code=o.code,
-                                                       phone=escape(r.phone)))
-                    await self.dm(ctx, self.ids_with_role(*MANAGERS),
-                                  f"‼️ <b>{o.code}</b> has waited {int(waited)} min. The customer was told to call "
-                                  f"if they're in a hurry. Please answer it.")
-            if o.status == db.READY and o.is_delivery and not o.rider_id and o.ready_at \
-                    and (now - o.ready_at) / 60 >= a["norider_min"] and "norider" not in flags:
-                o = self._mark(o, "norider")
+        flags = set(o.alarms.split(","))
+        start = o.created_at
+        if o.scheduled_for:  # nobody needs to answer a scheduled order until an hour before
+            start = max(start, o.scheduled_for - 3600)
+        waited = (now - start) / 60
+        if o.status == db.NEW:
+            if waited >= a["new_min"] and "new" not in flags:
+                o = self._mark(o, "new")
+                rows = list(self.kitchen_buttons_for(o).inline_keyboard)
                 await self.dm(ctx, self.ids_with_role(*MANAGERS),
-                              f"🛵❗ <b>{o.code}</b> has been ready for {int((now - o.ready_at) / 60)} min and no rider "
-                              f"has taken it. {len(self.riders_on_duty())} rider(s) on duty. Assign one in the app.",
-                              self.staff_app_button("📋 Assign a rider"))
-            if o.scheduled_for and o.status in (db.NEW, db.ACCEPTED) and "cook" not in flags \
-                    and now >= o.scheduled_for - ((o.eta_min or r.prep_times[-1]) + 20) * 60:
-                o = self._mark(o, "cook")
+                              f"⏰ <b>Still waiting</b> for an answer: {int(waited)} min\n{self._brief(o)}", Kb(rows))
+            if waited >= a["customer_min"] and "late" not in flags:
+                o = self._mark(o, "late")
+                await self.send(ctx, o.chat_id, tr(self.lang_for(o.user_id), "waiting", code=o.code,
+                                                   phone=escape(r.phone)))
+                await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                              f"‼️ <b>{o.code}</b> has waited {int(waited)} min. The customer was told to call "
+                              f"if they're in a hurry. Please answer it.")
+        if o.status == db.READY and o.is_delivery and not o.rider_id and o.ready_at \
+                and (now - o.ready_at) / 60 >= a["norider_min"] and "norider" not in flags:
+            o = self._mark(o, "norider")
+            await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                          f"🛵❗ <b>{o.code}</b> has been ready for {int((now - o.ready_at) / 60)} min and no rider "
+                          f"has taken it. {len(self.riders_on_duty())} rider(s) on duty. Assign one in the app.",
+                          self.staff_app_button("📋 Assign a rider"))
+        cook_at = self.cook_at(o)
+        if cook_at and o.status in (db.NEW, db.ACCEPTED) and "cook" not in flags and now >= cook_at:
+            o = self._mark(o, "cook")
+            if o.status == db.NEW:  # not accepted yet: the kitchen can't start, the managers must answer first
+                await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                              f"🗓 <b>{o.code}</b> is for {self.when_text(o.scheduled_for)} and still needs an "
+                              f"answer.\n{self._brief(o)}", self.kitchen_buttons_for(o))
+            else:
                 await self.dm(ctx, self.ids_with_role(*MANAGERS, KITCHEN),
                               f"🗓 <b>Start on {o.code}</b>, it's for {self.when_text(o.scheduled_for)}.\n"
                               f"{self._brief(o)}", self.staff_app_button())
+                if o.is_delivery and not o.rider_id:  # the job offer waited until now
+                    await self.offer_job(ctx, o, f"🛵 <b>Delivery coming up</b> for {self.when_text(o.scheduled_for)}")
+        promised = self.promised_at(o)
+        if promised and o.status in (db.ACCEPTED, db.READY, db.OUT_FOR_DELIVERY) and "overdue" not in flags \
+                and now > promised + OVERDUE_GRACE:
+            o = self._mark(o, "overdue")
+            late = int((now - promised) / 60)
+            await self.send(ctx, o.chat_id, t(self.lang_for(o.user_id), "overdue", code=o.code,
+                                              phone=escape(r.phone)))
+            await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                          f"⏰ <b>{o.code}</b> is {late} min past the time we promised "
+                          f"({escape(o.status.replace('_', ' '))}). The customer got an apology.",
+                          self.staff_app_button())
 
     def kitchen_buttons_for(self, o: Order) -> Kb:
         import screens
@@ -496,17 +574,22 @@ class OpsMixin:
     # =========================================================================
     # reports
     # =========================================================================
-    def report(self, days: int) -> dict:
+    def report(self, days: int, start: float | None = None, end: float | None = None) -> dict:
+        """Sales by business day: an order counts once the shop accepted it, on the day it was for."""
         days = max(1, min(int(days), 90))
-        start = self.day_start() - (days - 1) * 86400
-        orders = self.store.orders_between(start)
-        good = [o for o in orders if o.status not in (db.REJECTED, db.CANCELLED)]
+        if start is None:
+            start = self.day_start() - (days - 1) * 86400
+        end = end or time.time() + 60
+        ahead = (self.rules["schedule"]["max_days"] + 1) * 86400  # orders placed earlier for this period
+        orders = [o for o in self.store.orders_between(start - ahead, end)
+                  if start <= (o.scheduled_for or o.created_at) < end]
+        good = [o for o in orders if o.accepted_at and o.status not in (db.REJECTED, db.CANCELLED)]
         done = [o for o in good if o.status == db.DELIVERED]
         m = self.menu
         dishes: Counter = Counter()
         sales_by_dish: Counter = Counter()
         for o in good:
-            for _, name, qty, total in m.cart_lines(o.cart):
+            for _, name, qty, total in order_lines(m, o, self.source.menu):
                 dishes[name] += qty
                 sales_by_dish[name] += total
         times = [(o.done_at - o.created_at) / 60 for o in done if o.is_delivery and o.done_at and not o.scheduled_for]
@@ -524,7 +607,7 @@ class OpsMixin:
                     d["ratings"].append(o.rider_rating)
         per_day: dict = defaultdict(lambda: {"orders": 0, "sales": 0})
         for o in good:
-            day = time.strftime("%Y-%m-%d", R.local(o.created_at, self.cfg.tz_offset_hours))
+            day = time.strftime("%Y-%m-%d", R.local(o.scheduled_for or o.created_at, self.cfg.tz_offset_hours))
             per_day[day]["orders"] += 1
             per_day[day]["sales"] += o.total
         ratings = [o.rating for o in orders if o.rating]
@@ -539,6 +622,7 @@ class OpsMixin:
             "avg_delivery_min": round(sum(times) / len(times)) if times else None,
             "rejected": sum(1 for o in orders if o.status == db.REJECTED),
             "cancelled": sum(1 for o in orders if o.status == db.CANCELLED),
+            "waiting": sum(1 for o in orders if o.status == db.NEW),
             "discounts": sum(o.discount for o in good),
             "rating": round(sum(ratings) / len(ratings), 1) if ratings else None,
             "top": [{"name": n, "qty": q, "sales": sales_by_dish[n]} for n, q in dishes.most_common(8)],
@@ -573,16 +657,16 @@ class OpsMixin:
                     "minutes_to_deliver", "rating", "rider_rating"])
         m = self.menu
         for o in self.store.orders_between(start):
-            t = R.local(o.created_at, self.cfg.tz_offset_hours)
-            sub = sum(x[3] for x in m.cart_lines(o.cart))
-            w.writerow([o.code, time.strftime("%Y-%m-%d", t), time.strftime("%H:%M", t), o.status, o.customer_name,
-                        o.phone, o.fulfillment, o.address,
-                        "; ".join(f"{q}x {n}" for _, n, q, _ in m.cart_lines(o.cart)),
-                        sub / 100, o.delivery_fee / 100, o.discount / 100, o.promo, o.total / 100,
-                        o.payment, "yes" if o.paid else "no", o.rider_name,
-                        self.when_text(o.scheduled_for) if o.scheduled_for else "",
-                        round((o.done_at - o.created_at) / 60) if o.done_at else "", o.rating or "",
-                        o.rider_rating or ""])
+            t_ = R.local(o.created_at, self.cfg.tz_offset_hours)
+            lines = order_lines(m, o, self.source.menu)
+            row = [o.code, time.strftime("%Y-%m-%d", t_), time.strftime("%H:%M", t_), o.status, o.customer_name,
+                   o.phone, o.fulfillment, o.address, "; ".join(f"{q}x {n}" for _, n, q, _ in lines),
+                   o.subtotal / 100, o.delivery_fee / 100, o.discount / 100, o.promo, o.total / 100,
+                   o.payment, "yes" if o.paid else "no", o.rider_name,
+                   self.when_text(o.scheduled_for) if o.scheduled_for else "",
+                   round((o.done_at - o.created_at) / 60) if o.done_at else "", o.rating or "",
+                   o.rider_rating or ""]
+            w.writerow([csv_safe(x) for x in row])
         return ("\ufeff" + out.getvalue()).encode("utf-8")  # the BOM makes Excel read Amharic names right
 
     async def send_csv(self, user_id: int, days: int) -> None:
@@ -591,27 +675,50 @@ class OpsMixin:
         await self.app.bot.send_document(user_id, InputFile(io.BytesIO(data), filename=f"greenhouse-orders-{day}.csv"),
                                          caption=f"🧾 Orders, last {days} day(s)")
 
-    async def _daily_summary(self, ctx) -> None:
+    def summary_window(self, now: float) -> tuple[bool, str, float, float]:
+        """(due, business day, from, to) for the nightly summary: 15 minutes to 4 hours after closing time,
+        covering the day since that opening (closing after midnight counts for the evening before)."""
         hours = self.rules["hours"]
         tz = self.cfg.tz_offset_hours
-        now = time.time()
-        t = R.local(now, tz)
-        if hours["enabled"]:
-            close = R._minutes(hours["close"])
-            due = t.tm_hour * 60 + t.tm_min >= close + 15 if close > R._minutes(hours["open"]) else \
-                close + 15 <= t.tm_hour * 60 + t.tm_min < R._minutes(hours["open"])
-        else:
-            due = t.tm_hour * 60 + t.tm_min >= 23 * 60 + 30
-        if not due:
+        t_ = R.local(now, tz)
+        now_min = t_.tm_hour * 60 + t_.tm_min
+        if not hours["enabled"]:
+            return now_min >= 23 * 60 + 30, time.strftime("%Y-%m-%d", t_), self.day_start(), now + 60
+        open_min, close_min = R._minutes(hours["open"]), R._minutes(hours["close"])
+        if open_min == close_min:  # open around the clock: the last 24 hours, at 23:30
+            return now_min >= 23 * 60 + 30, time.strftime("%Y-%m-%d", t_), now - 86400, now + 60
+        since_close = (now_min - close_min) % 1440
+        close_ts = now - since_close * 60 - t_.tm_sec
+        open_ts = close_ts - ((close_min - open_min) % 1440) * 60
+        # one closing per calendar date, so the closing date is the key that marks "sent" (no repeats)
+        day = time.strftime("%Y-%m-%d", R.local(close_ts, tz))
+        return 15 <= since_close <= 240, day, open_ts, close_ts + 60
+
+    async def _daily_summary(self, ctx) -> None:
+        due, day, start, end = self.summary_window(time.time())
+        if not due or self.store.get_setting("summary_sent", "") == day:
             return
-        day = time.strftime("%Y-%m-%d", R.local(now - 6 * 3600, tz))  # after midnight still counts as yesterday
-        if self.store.get_setting("summary_sent", "") == day:
-            return
-        self.store.set_setting("summary_sent", day)
-        rep = self.report(1)
+        rep = self.report(1, start=start, end=end)
         if rep["orders"] or rep["rejected"] or rep["cancelled"]:
-            await self.dm(ctx, self.ids_with_role(OWNER) or self.ids_with_role(ADMIN), self.summary_text(rep),
-                          self.staff_app_button("📊 Open reports"))
+            who = self.ids_with_role(OWNER) or self.ids_with_role(ADMIN)
+            sent = await self.dm(ctx, who, self.summary_text(rep), self.staff_app_button("📊 Open reports"))
+            if who and not sent:
+                return  # nobody got it (Telegram down?): try again next minute
+        self.store.set_setting("summary_sent", day)
+
+    async def audit_prices(self, by: int, role: str, changes: list) -> None:
+        """Keep the last 100 price changes, and tell the owners when someone else changed a price."""
+        log_ = self._json_setting("menu_audit", [])
+        now = time.time()
+        for dish, size, old, new in changes:
+            log_.append({"at": now, "by": by, "role": role, "dish": dish, "size": size, "old": old, "new": new})
+        self._save_json("menu_audit", log_[-100:])
+        m = self.menu
+        lines = "\n".join(f"• {escape(dish)}{' (' + escape(size) + ')' if size else ''}: "
+                          f"{m.money(old) if old else '-'} → {m.money(new) if new else 'website price'}"
+                          for dish, size, old, new in changes)
+        await self._quietly(self.dm(self.ctx, self.ids_with_role(OWNER), f"🏷 {escape(self.staff_name(by))} changed "
+                                    f"the menu prices:\n{lines}", skip=by), "price change note")
 
     # =========================================================================
     # cash the riders carry
@@ -620,10 +727,10 @@ class OpsMixin:
         orders = self.store.unsettled_cash(rider_id)
         return {"amount": sum(o.total for o in orders), "orders": len(orders)}
 
-    async def settle_cash(self, rider_id: int, by: int) -> dict | None:
-        done = self.store.settle_cash(rider_id, by)
+    async def settle_cash(self, rider_id: int, by: int, order_ids: list[int] | None = None) -> dict | None:
+        done = self.store.settle_cash(rider_id, by, order_ids=order_ids)
         if done:
-            await self.dm(self.ctx, [rider_id], f"💵 {self.staff_name(by)} confirmed you handed over "
+            await self.dm(self.ctx, [rider_id], f"💵 {escape(self.staff_name(by))} confirmed you handed over "
                                                 f"<b>{self.menu.money(done['amount'])}</b> ({done['orders']} orders). "
                                                 "Thank you!")
         return done
@@ -637,9 +744,10 @@ class OpsMixin:
     def history(self, user_id: int) -> list[dict]:
         m = self.menu
         out = []
+        sold_out = self.sold_out
         for o in self.store.orders_for_user(user_id, limit=20):
             lines = [{"key": k, "name": n, "qty": q, "available": m.is_valid_key(k)
-                      and k.partition(":")[0] not in self.sold_out} for k, n, q, _ in m.cart_lines(o.cart)]
+                      and k.partition(":")[0] not in sold_out} for k, n, q, _ in order_lines(m, o, self.source.menu)]
             gone = [k for k in o.cart if not m.is_valid_key(k)]
             out.append({"id": o.id, "code": o.code, "status": o.status, "created": o.created_at, "total": o.total,
                         "fulfillment": o.fulfillment, "lines": lines, "missing": len(gone),
@@ -647,16 +755,18 @@ class OpsMixin:
         return out
 
     def save_place(self, user_id: int, key: str, place: dict | None) -> dict:
-        if key not in ("home", "work", "other"):
-            raise ValueError("Unknown place.")
         s = self.store.get_session(user_id, user_id)
+        if key not in ("home", "work", "other"):
+            raise ValueError(t(s.lang, "place_unknown"))
+        if place is not None and not isinstance(place, dict):
+            raise ValueError(t(s.lang, "place_empty"))
         if place is None:
             s.places.pop(key, None)
         else:
             point = valid_point(place.get("lat"), place.get("lon"))
             address = str(place.get("address") or "").strip()[:200]
             if not point and not address:
-                raise ValueError("Add an address or pin the spot.")
+                raise ValueError(t(s.lang, "place_empty"))
             s.places[key] = {"address": address, "lat": point[0] if point else None,
                              "lon": point[1] if point else None}
         self.store.save_session(s)
@@ -666,13 +776,14 @@ class OpsMixin:
         from staff import ActionError
         o = self.store.get_order(order_id)
         if not o or o.user_id != user_id:
-            raise ActionError("Order not found.")
+            raise ActionError(t(self.lang_for(user_id), "order_not_found"))
         return await self.change_order(order_id, "cancel", {"id": user_id, "role": "customer", "name": o.customer_name})
 
     async def rate(self, user_id: int, order_id: int, food: int | None, rider: int | None) -> Order:
         o = self.store.get_order(order_id)
         if not o or o.user_id != user_id or o.status != db.DELIVERED:
-            raise ValueError("You can rate an order once it has arrived.")
+            raise ValueError(t(self.lang_for(user_id), "rate_later"))
+        food, rider = _stars(food), _stars(rider)
         fields = {}
         if food and not o.rating:
             fields["rating"] = max(1, min(5, int(food)))
@@ -680,6 +791,7 @@ class OpsMixin:
             fields["rider_rating"] = max(1, min(5, int(rider)))
         if fields:
             o = self.store.update_order(o.id, **fields)
+            self.forget_board()
             if fields.get("rating", 5) <= 3 or fields.get("rider_rating", 5) <= 2:
                 await self.notify_support(self.ctx, f"⚠️ {escape(o.customer_name)} rated {o.code}: food "
                                                     f"{o.rating or '-'}⭐, rider {o.rider_rating or '-'}⭐. Please follow up.",
@@ -717,11 +829,17 @@ class OpsMixin:
     async def start_chapa(self, s: Session, q: dict, scheduled_for: float | None) -> dict:
         chapa = self.chapa
         m = self.menu
+        # one open online payment per customer: an older checkout is finished (if it was paid) or cancelled
+        for old in self.store.pending_payments(s.user_id, time.time() - 24 * 3600):
+            res = await self.complete_chapa(old["tx_ref"])
+            if res.get("status") != "paid":
+                self.store.set_payment(old["tx_ref"], status="cancelled")
         tx_ref = Chapa.new_tx_ref(m.restaurant.order_prefix)
         base = self.cfg.webhook_url.rstrip("/")
         snapshot = {"cart": s.cart, "notes": s.notes, "fulfillment": s.fulfillment, "address": s.address,
                     "phone": s.phone, "name": s.name, "chat_id": s.chat_id, "fee": q["fee"], "discount": q["discount"],
-                    "promo": q["promo"], "subtotal": q["subtotal"], "scheduled_for": scheduled_for}
+                    "promo": q["promo"], "subtotal": q["subtotal"], "total": q["total"],
+                    "scheduled_for": scheduled_for, "items": m.snapshot(s.cart)}
         self.store.create_payment(tx_ref, s.user_id, q["total"], snapshot)
         username = self.app.bot.username
         url = await chapa.initialize(
@@ -731,52 +849,115 @@ class OpsMixin:
         return {"ok": True, "next": "chapa", "checkout_url": url, "tx_ref": tx_ref, "total": q["total"],
                 "test": chapa.test_mode}
 
+    def _paid_result(self, p: dict | None) -> dict:
+        if not p:
+            return {"status": "unknown"}
+        o = self.store.get_order(p["order_id"]) if p.get("order_id") else None
+        if p["status"] == "paid":
+            return {"status": "paid", "code": o.code if o else "", "order_id": p.get("order_id")}
+        return {"status": p["status"]}
+
     async def complete_chapa(self, tx_ref: str) -> dict:
         """Check a payment with Chapa and, the first time it succeeds, turn it into an order."""
         p = self.store.payment(tx_ref)
-        if not p:
-            return {"status": "unknown"}
-        if p["status"] == "paid":
-            o = self.store.get_order(p["order_id"]) if p["order_id"] else None
-            return {"status": "paid", "code": o.code if o else "", "order_id": p["order_id"]}
+        if not p or p["status"] in ("paid", "orphan"):
+            return self._paid_result(p)
         chapa = self.chapa
         if not chapa:
             return {"status": p["status"]}
         record = await chapa.verify(tx_ref)
         if not paid_enough(record, p["amount"], self.cfg.currency_code):
             failed = record and str(record.get("status", "")).lower() in ("failed", "cancelled")
-            if failed:
+            if failed and p["status"] == "pending":
                 self.store.set_payment(tx_ref, status="failed")
+            if p["status"] == "cancelled":
+                return {"status": "cancelled"}
             return {"status": "failed" if failed else "pending"}
+        if p["status"] == "cancelled":
+            # money came in for a checkout the customer had given up on: no order, a person must sort it out
+            self.store.set_payment(tx_ref, status="orphan")
+            await self._chapa_alert(f"💳⚠️ Chapa payment <code>{escape(tx_ref)}</code> "
+                                    f"({self.menu.money(p['amount'])}) was paid after the customer cancelled it. "
+                                    "No order was made: please call them, then refund or take the order by hand.")
+            return {"status": "cancelled"}
         if not self.store.claim_payment(tx_ref):
-            return await self.complete_chapa(tx_ref)
+            return self._paid_result(self.store.payment(tx_ref))  # someone else is turning it into an order
         d = p["data"]
+        try:
+            o = self._order_from_payment(tx_ref, p)
+        except Exception:
+            log.exception("Chapa payment %s: could not create the order", tx_ref)
+            self.store.release_payment(tx_ref)
+            await self._chapa_alert(f"💳⚠️ Chapa payment <code>{escape(tx_ref)}</code> "
+                                    f"({self.menu.money(p['amount'])}) went through but the order could not be "
+                                    "saved. I'll keep trying; please check the board.")
+            return {"status": "pending"}
         s = self.store.get_session(p["user_id"], d.get("chat_id") or p["user_id"])
-        s.cart, s.notes, s.fulfillment = d["cart"], d.get("notes", ""), d["fulfillment"]
-        s.address, s.name = d.get("address", ""), d.get("name") or s.name
-        if d.get("phone"):
-            s.phone = d["phone"]
-        o = self.store.create_order(s, self.menu.restaurant.order_prefix, d["subtotal"], d["fee"], "chapa", True,
-                                    discount=d.get("discount", 0), promo=d.get("promo", ""),
-                                    scheduled_for=d.get("scheduled_for"))
-        o = self.pin_order(o)
-        self.store.set_payment(tx_ref, order_id=o.id)
-        s.reset_order()
-        self.store.save_session(s)
+        if s.cart == d.get("cart"):  # still the same cart: it's been ordered now
+            s.reset_order()
+            self.store.save_session(s)
         ctx = self.ctx
         import screens
-        await self.send(ctx, s.chat_id, screens.confirmed(self.menu, o))
-        await self.post_to_kitchen(ctx, o)
+        await self._quietly(self.send(ctx, o.chat_id, screens.confirmed(self.menu, o)), "Chapa confirmation")
+        await self._quietly(self.post_to_kitchen(ctx, o), "Chapa kitchen ticket")
         return {"status": "paid", "code": o.code, "order_id": o.id}
 
+    def _order_from_payment(self, tx_ref: str, p: dict) -> Order:
+        d = p["data"]
+        s = self.store.get_session(p["user_id"], d.get("chat_id") or p["user_id"])
+        snap = Session(user_id=s.user_id, chat_id=d.get("chat_id") or s.chat_id, name=d.get("name") or s.name,
+                       cart=d["cart"], notes=d.get("notes", ""), fulfillment=d["fulfillment"],
+                       address=d.get("address", ""), phone=d.get("phone") or s.phone, lang=s.lang)
+        o = self.store.create_order(snap, self.menu.restaurant.order_prefix, d["subtotal"], d["fee"], "chapa", True,
+                                    discount=d.get("discount", 0), promo=d.get("promo", ""),
+                                    scheduled_for=d.get("scheduled_for"), order_key="chapa:" + tx_ref,
+                                    items=d.get("items") or self.menu.snapshot(d["cart"]))
+        o = self.pin_order(o)
+        self.store.set_payment(tx_ref, order_id=o.id)
+        return o
+
+    async def _chapa_alert(self, text: str) -> None:
+        try:
+            await self.dm(self.ctx, self.ids_with_role(*MANAGERS), text, self.staff_app_button())
+        except Exception:
+            log.exception("could not alert the managers about a payment")
+
+    async def cancel_chapa(self, user_id: int, tx_ref: str) -> dict:
+        """The customer chose another way to pay: their open checkout is cancelled (unless it was paid)."""
+        p = self.store.payment(tx_ref)
+        if not p or p["user_id"] != user_id:
+            raise ValueError(t(self.lang_for(user_id), "payment_not_found"))
+        if p["status"] in ("pending", "failed"):
+            res = await self.complete_chapa(tx_ref)
+            if res.get("status") == "paid":
+                return res
+            self.store.set_payment(tx_ref, status="cancelled")
+        return self._paid_result(self.store.payment(tx_ref))
+
+    async def _recheck_chapa(self, ctx) -> None:
+        """Payments whose callback never came: ask Chapa ourselves, every few minutes, for a day."""
+        now = time.time()
+        if not self.chapa or now - getattr(self, "_last_chapa_check", 0) < CHAPA_RECHECK:
+            return
+        self._last_chapa_check = now
+        for p in self.store.pending_payments(None, now - 24 * 3600):
+            if now - (p.get("created_at") or now) < 120:
+                continue  # the customer is probably still on the checkout page
+            try:
+                await self.complete_chapa(p["tx_ref"])
+            except Exception:
+                log.exception("Chapa re-check of %s failed", p["tx_ref"])
+
     async def place_order_from(self, s: Session, payment: str, paid: bool, q: dict,
-                               scheduled_for: float | None = None) -> Order:
+                               scheduled_for: float | None = None, order_key: str | None = None) -> Order:
         o = self.store.create_order(s, self.menu.restaurant.order_prefix, q["subtotal"], q["fee"], payment, paid,
-                                    discount=q["discount"], promo=q["promo"], scheduled_for=scheduled_for)
+                                    discount=q["discount"], promo=q["promo"], scheduled_for=scheduled_for,
+                                    order_key=order_key, items=self.menu.snapshot(s.cart))
         return self.pin_order(o)
 
     # convenience for screens / APIs
-    def check_quote(self, q: dict) -> None:
+    def check_quote(self, q: dict, lang: str = "en") -> None:
+        """Raises the quote's problem; quote() already wrote it in the customer's language."""
         if q["error"]:
             raise ValueError(q["error"])
         if q["promo_error"]:

@@ -14,6 +14,7 @@ import copy
 import json
 import math
 import re
+import secrets
 import time
 from dataclasses import replace
 
@@ -47,6 +48,12 @@ def merge_rules(raw: str) -> dict:
 
 def clean_rules(new: dict, current: dict) -> dict:
     """Check rules sent from the staff app. Raises ValueError with a message for the owner."""
+    if not isinstance(new, dict):
+        raise ValueError("The rules must be a set of groups")
+    for group, values in new.items():
+        if values is not None and not isinstance(values, dict):
+            raise ValueError(f"{group}: expected a group of settings")
+    new = {g: v or {} for g, v in new.items()}
     out = copy.deepcopy(current)
 
     def num(group, key, lo, hi, as_int=True):
@@ -148,14 +155,15 @@ def day_and_clock(ts: float, tz_hours: int, now: float | None = None) -> str:
 
 
 # ---- delivery fee by distance ------------------------------------------------------
-def delivery_fee(delivery: dict, restaurant_fee: int, km: float | None) -> tuple[int, str]:
-    """(fee in cents, error) for a delivery `km` away (None = no map pin, so the base fee)."""
+def delivery_fee(delivery: dict, restaurant_fee: int, km: float | None, lang: str = "en") -> tuple[int, str]:
+    """(fee in cents, error in `lang`) for a delivery `km` away (None = no map pin, so the base fee)."""
     base = restaurant_fee if delivery.get("base_fee") is None else int(delivery["base_fee"])
     if km is None:
         return base, ""
     max_km = float(delivery.get("max_km") or 0)
     if max_km and km > max_km:
-        return 0, f"Sorry, we deliver up to {max_km:g} km from the shop, and that spot is {km:.1f} km away."
+        from i18n_extra import t
+        return 0, t(lang, "too_far", max=max_km, km=km)
     extra_km = max(0.0, km - float(delivery.get("free_km") or 0))
     fee = base + int(math.ceil(extra_km)) * int(delivery.get("per_km") or 0)
     return int(round(fee / 100.0)) * 100, ""  # whole birr
@@ -167,6 +175,8 @@ def clean_code(code: str) -> str:
 
 
 def clean_promo(p: dict) -> dict:
+    if not isinstance(p, dict):
+        raise ValueError("Check the promo details.")
     kind = p.get("kind")
     if kind not in ("percent", "amount"):
         raise ValueError("Choose a percent or an amount off.")
@@ -175,7 +185,7 @@ def clean_promo(p: dict) -> dict:
         min_total = int(round(float(p.get("min_total") or 0)))
         max_uses = int(p.get("max_uses") or 0)
         until = float(p.get("until") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("Check the numbers.")
     if kind == "percent" and not 1 <= value <= 100:
         raise ValueError("A percent off is between 1 and 100.")
@@ -235,5 +245,9 @@ def _custom_item(d: dict, category_id: str) -> Item | None:
                 category_id=category_id, price=price, photo=str(d.get("photo") or ""))
 
 
-def new_custom_id(name: str) -> str:
-    return f"x-{slug(name)[:24]}-{int(time.time()) % 100000}"
+def new_custom_id(name: str, taken=()) -> str:
+    """A fresh id for an extra dish; a random part keeps two dishes with the same name apart."""
+    while True:
+        new = f"x-{slug(name)[:24]}-{secrets.token_hex(3)}"
+        if new not in taken:
+            return new

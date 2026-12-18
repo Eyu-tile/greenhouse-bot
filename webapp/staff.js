@@ -22,7 +22,11 @@
   let timer = null;
   let lastSig = "";
   let lastNew = -1;
-  let busy = false;
+  let busy = false;          // an action is on its way: polls wait
+  let reqSeq = 0, inFlight = false, actGen = 0;   // polls: one at a time, answers older than the last action are dropped
+  let offline = false;       // the last poll failed: keep the old board and say so
+  let receiptUrl = "";       // object URL of the receipt on screen (freed when the next one opens)
+  const store = G.store;
   // rider GPS while the app is open
   let watchId = null, pollId = null, lastSent = 0, lastFix = null, gpsError = "";
 
@@ -39,10 +43,12 @@
   // ---------------- helpers ----------------
   const birr = (c) => (c == null ? "" : String(Math.round(c) / 100));
   const cents = (v) => Math.round(parseFloat(String(v).replace(/,/g, "")) * 100);
+  // in the shop's time zone, like the customer app
   function whenText(t) {
-    const d = new Date(t * 1000), today = new Date();
-    const days = Math.round((new Date(d.toDateString()) - new Date(today.toDateString())) / 864e5);
-    return (days === 0 ? "today " : days === 1 ? "tomorrow " : d.toLocaleDateString([], { weekday: "short" }) + " ") + clock(t);
+    const tz = ((G.menu() && G.menu().tz) != null ? G.menu().tz : 3) * 3600;
+    const days = Math.floor((t + tz) / 86400) - Math.floor((Date.now() / 1000 + tz) / 86400);
+    const wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date((t + tz) * 1000).getUTCDay()];
+    return (days === 0 ? "today " : days === 1 ? "tomorrow " : wd + " ") + clock(t);
   }
   function schedTag(o) { return o.scheduled_for ? '<span class="sched">🗓 For ' + esc(whenText(o.scheduled_for)) + "</span>" : ""; }
   function ago(t) {
@@ -95,47 +101,86 @@
 
   // ---------------- server ----------------
   async function refresh(force) {
-    if (busy && !force) return;
+    if ((busy || inFlight) && !force) return;
+    const seq = ++reqSeq, gen = actGen;
+    inFlight = true;
+    let nb;
     try {
-      B = await api("/api/staff/board", {});
+      nb = await api("/api/staff/board", {});
     } catch (e) {
-      $("#staff-body") && ($("#staff-body").innerHTML = '<div class="empty">' + esc(e.message) + "</div>");
+      if (seq === reqSeq) inFlight = false;
+      if (seq !== reqSeq || gen !== actGen) return;
+      // keep the last board on screen, say we're offline, and repaint fully once it works again
+      lastSig = "";
+      if (!B) { const sb = $("#staff-body"); if (sb) sb.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; }
+      offline = true; showOffline();
       return;
     }
+    if (seq === reqSeq) inFlight = false;
+    if (seq !== reqSeq || gen !== actGen) return;   // an action changed things after this left
+    B = nb;
+    if (offline) { offline = false; showOffline(); }
     const newCount = B.orders.filter((o) => o.status === "new").length;
     if (MANAGER() && lastNew >= 0 && newCount > lastNew) { haptic("ok"); toast("🔔 New order!"); }
     lastNew = newCount;
     const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + Math.floor(B.now / 60);
     if (force || sig !== lastSig) { lastSig = sig; paint(!force); }
   }
-  async function act(id, action, extra) {
-    busy = true;
+  function showOffline() {
+    const el = $("#staff-offline");
+    if (!offline) { if (el) el.remove(); return; }
+    if (!el) { const top = $(".staff-top"); if (top) top.insertAdjacentHTML("afterend", '<div class="offline-strip" id="staff-offline" role="status">Offline · retrying</div>'); }
+  }
+  // the poll: a fresh timer after each answer, nothing while the app is hidden
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      if (G._view !== "staff") return;
+      if (!document.hidden) await refresh(false);
+      if (G._view === "staff") schedule();
+    }, offline ? 5000 : 8000);
+  }
+  // lock every button of one order card while its request runs (no double taps)
+  function lockCard(el) {
+    const card = el && el.closest(".oc");
+    const ctl = card ? [...card.querySelectorAll("button, select")] : el ? [el] : [];
+    ctl.forEach((b) => { b.disabled = true; });
+    return () => ctl.forEach((b) => { b.disabled = false; });
+  }
+  async function act(id, action, extra, el) {
+    busy = true; actGen++;
+    const unlock = lockCard(el);
     try {
       const r = await api("/api/staff/action", Object.assign({ id, action }, extra || {}));
-      B = r.board; haptic("ok");
+      actGen++; B = r.board; haptic("ok");
     } catch (e) {
-      haptic("heavy"); toast(e.message);
+      haptic("heavy"); toast(e.message); unlock();
+      busy = false;
       await refresh(true);
     } finally { busy = false; }
     lastSig = ""; paint();
   }
 
   // ---------------- frame ----------------
+  const FORM_TABS = ["menu", "team", "shop", "reports"];   // they repaint when opened or after a save, not on every poll
   function paint(fromPoll) {
     if (G._view !== "staff") return;
+    if (fromPoll && MANAGER() && FORM_TABS.includes(tab)) return;
     const active = document.activeElement;
-    if (fromPoll && active && (active.tagName === "SELECT" || (active.tagName === "INPUT" && active.closest("#staff-body")))) return; // don't yank it while someone types or picks
+    if (fromPoll && active && (active.tagName === "SELECT" || active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && active.closest("#staff-body")))) return; // don't yank it while someone types or picks
     const tabs = MANAGER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] : [];
     $("#app").innerHTML =
       '<div class="top staff-top"><div class="brand"><img src="/assets/logo.png" alt="">STAFF</div><div class="top-r">' +
       '<span class="role-pill">' + esc(ROLE_LABEL[role] || role) + "</span>" +
-      (B && MANAGER() ? '<button class="shop-switch' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '"><i></i>' + (B.shop_open ? "OPEN" : "CLOSED") + "</button>" : "") +
-      '<button class="cart-pill" data-go="menu" title="Customer menu">🍔</button></div></div>' +
+      (B && MANAGER() ? '<button class="shop-switch' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '" aria-pressed="' + !!B.shop_open + '"><i></i>' + (B.shop_open ? "OPEN" : "CLOSED") + "</button>" : "") +
+      '<button class="cart-pill" data-go="menu" title="Customer menu" aria-label="Customer menu">🍔</button></div></div>' +
       (tabs.length ? '<div class="seg staff-tabs">' + tabs.map(([id, t]) => '<button data-tab="' + id + '" class="' + (tab === id ? "on" : "") + '">' + t + "</button>").join("") + "</div>" : "") +
       '<div id="staff-body">' + (B ? body() : '<div class="empty">Loading…</div>') + "</div>";
+    showOffline();
     if (B) afterPaint();
   }
   function afterPaint() {
+    if (MANAGER() && tab === "menu") filterStaffMenu();
     if (MANAGER() && tab === "map") drawFleet().catch(() => {});
     if (role === "rider" && document.getElementById("rider-slot")) drawRider().catch(() => {});
   }
@@ -226,12 +271,12 @@
     const doneToday = B.stats || {};
     const onRoad = mine.some((o) => o.status === "out_for_delivery");
     if (onRoad && !sharing() && !gpsError) startGps();                // heading out: share automatically
-    if (!mine.length && sharing() && !localStorage.getItem("gh_gps_keep")) stopGps();  // nothing left to deliver
+    if (!mine.length && sharing() && !store.get("gh_gps_keep")) stopGps();  // nothing left to deliver
     const pinned = mine.filter((o) => o.lat != null);
     const cash = B.cash || { amount: 0, orders: 0 };
     return '<div class="card duty' + (B.on_duty ? " on" : "") + '"><div class="row-between"><div><b>' + (B.on_duty ? "🟢 On duty" : "⚪️ Off duty") + '</b><div class="hint">' +
         (B.on_duty ? "New delivery jobs come to you." : "You won't get new jobs. Switch on when you're ready.") + "</div></div>" +
-        '<button class="toggle' + (B.on_duty ? " on" : "") + '" data-duty="' + (B.on_duty ? 0 : 1) + '"><i></i></button></div></div>' +
+        '<button class="toggle' + (B.on_duty ? " on" : "") + '" data-duty="' + (B.on_duty ? 0 : 1) + '" aria-pressed="' + !!B.on_duty + '" aria-label="On duty"><i></i></button></div></div>' +
       gpsCard(mine.length > 0) +
       (pinned.length ? '<div class="card map-card"><div id="rider-slot" class="map-slot"></div></div>' : "") +
       '<div class="stats"><div><small>DELIVERED TODAY</small><b>' + (doneToday.delivered || 0) + "</b></div><div><small>CASH IN HAND</small><b>" + money(cash.amount) + "</b></div></div>" +
@@ -300,13 +345,16 @@
   }
 
   // ---------------- rider: GPS ----------------
+  function gpsState(text) { const el = document.getElementById("gps-state"); if (el) el.textContent = text; }
   function sendFix(p) {
     lastFix = p; gpsError = "";
     const now = Date.now();
     if (now - lastSent < 8000) return;
     lastSent = now;
-    api("/api/staff/location", { lat: p.lat, lon: p.lon, accuracy: p.accuracy, heading: p.heading }).catch(() => {});
-    const el = document.getElementById("gps-state"); if (el) el.textContent = "Live · sent just now";
+    // say "sent" only once the server has it
+    api("/api/staff/location", { lat: p.lat, lon: p.lon, accuracy: p.accuracy, heading: p.heading })
+      .then(() => gpsState("Live · sent just now"))
+      .catch((e) => { lastSent = 0; gpsState("Not sent: " + e.message); });
   }
   function startGps() {
     if (watchId != null || pollId != null) return;
@@ -316,17 +364,18 @@
         (p) => sendFix({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy, heading: p.coords.heading }),
         (e) => {
           if (e.code === 1) { stopGps(); gpsError = "Location is blocked. Allow it for Telegram in your phone settings."; lastSig = ""; paint(); }
-        }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+          else { gpsError = e.code === 3 ? "No GPS fix yet. Still trying… (go outside or near a window)" : "Can't get your location right now. Still trying…"; gpsState(gpsError); }
+        }, { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
     } else {
       const tick = () => G.locate().then(sendFix).catch((e) => { gpsError = e.message; });
       tick(); pollId = setInterval(tick, 10000);
     }
-    localStorage.setItem("gh_gps", "1");
+    store.set("gh_gps", "1");
   }
   function stopGps() {
     if (watchId != null && navigator.geolocation) navigator.geolocation.clearWatch(watchId);
     clearInterval(pollId); watchId = null; pollId = null;
-    localStorage.removeItem("gh_gps");
+    store.remove("gh_gps");
   }
   const sharing = () => watchId != null || pollId != null;
   function gpsCard(active) {
@@ -354,25 +403,36 @@
   function menuTab() {
     const M = G.menu();
     const out = new Set(B.sold_out || []);
-    const q = menuQuery.trim().toLowerCase();
     if (!edits) { api("/api/staff/menu-edit", {}).then((r) => { edits = r; lastSig = ""; paint(); }).catch((e) => toast(e.message)); }
     const ed = Object.fromEntries(((edits && edits.items) || []).map((x) => [x.id, x]));
-    const hidden = ((edits && edits.items) || []).filter((x) => x.hidden && (!q || x.name.toLowerCase().includes(q)));
+    const hidden = ((edits && edits.items) || []).filter((x) => x.hidden);
     const tag = (i) => { const e = ed[i.id]; if (!e) return ""; const changed = e.new_price || (e.variants || []).some((v) => v.new_price); return (e.custom ? ' <small class="tag-new">EXTRA</small>' : "") + (changed ? ' <small class="tag-new">PRICE ' + money(i.price || (i.variants[0] || {}).price) + "</small>" : ""); };
-    return '<div class="card"><div class="row-between"><div><b>Taking orders</b><div class="hint">' + (B.shop_open ? "Customers can order now." : "Closed: customers can look but not order.") + '</div></div>' +
-      '<button class="toggle' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '"><i></i></button></div></div>' +
+    const html = '<div class="card"><div class="row-between"><div><b>Taking orders</b><div class="hint">' + (B.shop_open ? "Customers can order now." : "Closed: customers can look but not order.") + '</div></div>' +
+      '<button class="toggle' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '" aria-pressed="' + !!B.shop_open + '" aria-label="Taking orders"><i></i></button></div></div>' +
       '<div class="rj-btns" style="margin:0 16px"><button class="mini" data-adddish>＋ Add a dish</button></div>' +
-      '<label class="search">🔎<input id="menu-q" placeholder="Find a dish…" value="' + esc(menuQuery) + '" autocomplete="off"></label>' +
+      '<label class="search">🔎<input id="menu-q" placeholder="Find a dish…" aria-label="Find a dish" value="' + esc(menuQuery) + '" autocomplete="off"></label>' +
       '<div class="hint" style="margin:10px 18px 0">Switch off what ran out today. ✏️ changes the price or hides a dish (the website menu stays as it is).</div>' +
       M.categories.map((c) => {
-        const its = M.items.filter((i) => i.category === c.id && (!q || i.name.toLowerCase().includes(q)));
+        const its = M.items.filter((i) => i.category === c.id);
         if (!its.length) return "";
-        return '<div class="sub-h">' + esc(c.emoji) + " " + esc(c.name.toUpperCase()) + "</div><div class=\"card list\">" + its.map((i) =>
-          '<div class="li"><span class="' + (out.has(i.id) ? "struck" : "") + '">' + esc(i.name) + tag(i) + '<br><small class="muted">' + money(i.price != null ? i.price : (i.variants[0] || {}).price) + "</small></span>" +
-          '<span class="li-btns"><button class="mini" data-editdish="' + esc(i.id) + '">✏️</button><button class="toggle' + (out.has(i.id) ? "" : " on") + '" data-soldout="' + esc(i.id) + '" data-val="' + (out.has(i.id) ? 0 : 1) + '"><i></i></button></span></div>').join("") + "</div>";
+        return '<div class="mgroup"><div class="sub-h">' + esc(c.emoji) + " " + esc(c.name.toUpperCase()) + "</div><div class=\"card list\">" + its.map((i) =>
+          '<div class="li" data-name="' + esc(i.name.toLowerCase()) + '"><span class="' + (out.has(i.id) ? "struck" : "") + '">' + esc(i.name) + tag(i) + '<br><small class="muted">' + money(i.price != null ? i.price : (i.variants[0] || {}).price) + "</small></span>" +
+          '<span class="li-btns"><button class="mini" data-editdish="' + esc(i.id) + '" aria-label="Edit ' + esc(i.name) + '">✏️</button><button class="toggle' + (out.has(i.id) ? "" : " on") + '" data-soldout="' + esc(i.id) + '" data-val="' + (out.has(i.id) ? 0 : 1) + '" aria-pressed="' + !out.has(i.id) + '" aria-label="' + esc(i.name) + ' available today"><i></i></button></span></div>').join("") + "</div></div>";
       }).join("") +
-      (hidden.length ? '<div class="sub-h">HIDDEN FROM THE MENU</div><div class="card list">' + hidden.map((x) => '<div class="li"><span class="struck">' + esc(x.name) + '</span><button class="mini" data-unhide="' + esc(x.id) + '">Show again</button></div>').join("") + "</div>" : "") +
-      '<div style="height:40px"></div>';
+      (hidden.length ? '<div class="mgroup"><div class="sub-h">HIDDEN FROM THE MENU</div><div class="card list">' + hidden.map((x) => '<div class="li" data-name="' + esc(x.name.toLowerCase()) + '"><span class="struck">' + esc(x.name) + '</span><button class="mini" data-unhide="' + esc(x.id) + '">Show again</button></div>').join("") + "</div></div>" : "") +
+      '<div class="empty" id="menu-none" hidden>No dish matches.</div><div style="height:40px"></div>';
+    return html;
+  }
+  // the dish search shows / hides rows in place: the input is never rebuilt
+  function filterStaffMenu() {
+    const q = menuQuery.trim().toLowerCase();
+    let any = false;
+    document.querySelectorAll("#staff-body .mgroup").forEach((g) => {
+      let n = 0;
+      g.querySelectorAll(".li").forEach((li) => { const ok = !q || (li.dataset.name || "").includes(q); li.hidden = !ok; if (ok) n++; });
+      g.hidden = !n; if (n) any = true;
+    });
+    const none = $("#menu-none"); if (none) none.hidden = any || !q;
   }
 
   // ---------------- managers: team ----------------
@@ -402,10 +462,12 @@
   async function loadPhoto(id) {
     photos[id] = "";
     try {
-      const res = await fetch("/api/staff/photo", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ initData: G.initData, id }) });
-      if (res.ok) { photos[id] = URL.createObjectURL(await res.blob()); lastSig = ""; paint(); }
+      const blob = await G.fetchBlob("/api/staff/photo", { id });
+      photos[id] = URL.createObjectURL(blob); lastSig = ""; paint();
     } catch (e) { /* no photo */ }
   }
+  // free the applicants' photos when the team page closes
+  function dropPhotos() { for (const k of Object.keys(photos)) { if (photos[k]) URL.revokeObjectURL(photos[k]); delete photos[k]; } }
 
   // ---------------- managers: reports ----------------
   function reportsTab() {
@@ -416,7 +478,7 @@
     const max = Math.max(1, ...r.per_day.map((d) => d.sales));
     return seg +
       '<div class="stats"><div><small>ORDERS</small><b>' + r.orders + "</b></div><div><small>SALES</small><b>" + money(r.sales) + "</b></div><div><small>AVG ORDER</small><b>" + money(r.avg_order) + "</b></div></div>" +
-      '<div class="stats"><div><small>DELIVERY TIME</small><b>' + (r.avg_delivery_min != null ? r.avg_delivery_min + " min" : "–") + "</b></div><div><small>RATING</small><b>" + (r.rating != null ? r.rating + " ⭐" : "–") + "</b></div><div><small>REJECT · CANCEL</small><b>" + r.rejected + " · " + r.cancelled + "</b></div></div>" +
+      '<div class="stats"><div><small>TO DOOR</small><b>' + (r.avg_delivery_min != null ? r.avg_delivery_min + " min" : "–") + "</b></div><div><small>RATING</small><b>" + (r.rating != null ? r.rating + " ⭐" : "–") + "</b></div><div><small>REJ · CANC</small><b>" + r.rejected + " · " + r.cancelled + "</b></div></div>" +
       (r.per_day.length > 1 ? '<div class="card"><h3>Sales by day</h3><div class="bars">' + r.per_day.map((d) => '<div class="bar" title="' + esc(d.day) + '"><i style="height:' + Math.max(3, Math.round(d.sales / max * 100)) + '%"></i><small>' + esc(d.day.slice(8)) + "</small></div>").join("") + "</div></div>" : "") +
       '<div class="sub-h">TOP DISHES</div><div class="card list">' + (r.top.length ? r.top.map((t, n) => '<div class="li"><span>' + (n + 1) + ". " + esc(t.name) + '</span><span class="muted">' + t.qty + " · " + money(t.sales) + "</span></div>").join("") : '<div class="li"><span class="muted">No orders yet</span></div>') + "</div>" +
       '<div class="sub-h">RIDERS</div><div class="card list">' + (r.riders.length ? r.riders.map((x) => '<div class="li"><span><b>' + esc(x.name) + '</b><br><small class="muted">' + x.deliveries + " deliveries" + (x.avg_min != null ? " · " + x.avg_min + " min door to door" : "") + (x.rating != null ? " · " + x.rating + "⭐" : "") + '</small></span><span class="muted">💵 ' + money(x.cash) + "</span></div>").join("") : '<div class="li"><span class="muted">No deliveries yet</span></div>') + "</div>" +
@@ -439,7 +501,7 @@
     const R = shopRules.rules, owner = role === "owner";
     const dis = owner ? "" : " disabled";
     const num = (id, v, unit, step) => '<label class="num"><input class="field" id="' + id + '" inputmode="decimal" value="' + esc(v == null ? "" : String(v)) + '"' + dis + (step ? ' step="' + step + '"' : "") + "><small>" + unit + "</small></label>";
-    const tog = (id, on) => '<button class="toggle' + (on ? " on" : "") + '" data-rtoggle="' + id + '"' + dis + "><i></i></button>";
+    const tog = (id, on) => '<button class="toggle' + (on ? " on" : "") + '" data-rtoggle="' + id + '" aria-pressed="' + !!on + '" aria-label="' + esc(id) + '"' + dis + "><i></i></button>";
     const d = R.delivery, h = R.hours;
     return (owner ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Opening hours</h3><div class="hint">' + (h.enabled ? "The shop opens and closes by itself." : "Off: only the OPEN / CLOSED switch decides.") + "</div></div>" + tog("hours.enabled", h.enabled) + "</div>" +
@@ -537,13 +599,13 @@
     if (!t) return;
     const d = t.dataset;
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
-    if (d.tab) { tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
+    if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
     if (d.filter) { filter = d.filter; lastSig = ""; paint(); haptic("light"); return; }
     if (d.act) {
-      const go = () => act(Number(d.id), d.act, d.eta ? { eta: Number(d.eta) } : null);
+      if (busy) return;
+      const go = () => act(Number(d.id), d.act, d.eta ? { eta: Number(d.eta) } : null, t);
       if (d.act === "reject") return confirmThen("Reject this order? The customer will be told.", go);
       if (d.confirm) return confirmThen(d.confirm, go);
-      t.disabled = true;
       return go();
     }
     if (d.shop !== undefined) {
@@ -552,6 +614,7 @@
       return open ? fn() : confirmThen("Close the shop? Customers won't be able to order.", fn);
     }
     if (d.soldout) {
+      t.disabled = true;
       try { const r = await api("/api/staff/menu", { item: d.soldout, sold_out: d.val === "0" ? false : true }); B.sold_out = r.sold_out; haptic("light"); } catch (err) { toast(err.message); }
       G.refreshMenu().catch(() => {});
       lastSig = ""; paint(); return;
@@ -573,7 +636,8 @@
     }
     if (d.receipt) return showReceipt(Number(d.receipt));
     if (d.duty !== undefined) {
-      try { B = await api("/api/staff/duty", { on: d.duty === "1" }); haptic("ok"); toast(B.on_duty ? "🟢 You're on duty" : "⚪️ Off duty"); } catch (err) { toast(err.message); }
+      t.disabled = true; actGen++;
+      try { B = await api("/api/staff/duty", { on: d.duty === "1" }); actGen++; haptic("ok"); toast(B.on_duty ? "🟢 You're on duty" : "⚪️ Off duty"); } catch (err) { toast(err.message); }
       lastSig = ""; paint(); return;
     }
     if (d.deliver) { const o = B.orders.find((x) => String(x.id) === d.deliver); if (o) deliverSheet(o); return; }
@@ -581,21 +645,23 @@
       const code = (($("#drop-code") || {}).value || "").trim();
       if (!/^\d{4}$/.test(code)) { haptic("heavy"); toast("Type the 4 digits"); return; }
       t.disabled = true;
-      busy = true;
-      try { const r = await api("/api/staff/action", { id: Number(d.confirmdrop), action: "done", code }); B = r.board; haptic("ok"); G.closeSheet(); toast("Delivered ✅"); }
+      busy = true; actGen++;
+      try { const r = await api("/api/staff/action", { id: Number(d.confirmdrop), action: "done", code }); actGen++; B = r.board; haptic("ok"); G.closeSheet(); toast("Delivered ✅"); }
       catch (err) { haptic("heavy"); toast(err.message); t.disabled = false; }
       finally { busy = false; }
       lastSig = ""; paint(); return;
     }
     if (d.cash) {
       return confirmThen("Got " + d.amount + " cash from " + d.name + "?", async () => {
-        try { const r = await api("/api/staff/cash", { rider: Number(d.cash) }); B = r.board; toast("Cash received ✅"); } catch (err) { toast(err.message); }
+        t.disabled = true; actGen++;
+        try { const r = await api("/api/staff/cash", { rider: Number(d.cash) }); actGen++; B = r.board; toast("Cash received ✅"); } catch (err) { t.disabled = false; toast(err.message); }
         lastSig = ""; paint();
       });
     }
     if (d.block) {
       return confirmThen("Block " + (d.name || "this customer") + "? They won't be able to order. (Undo in Team.)", async () => {
-        try { team = Object.assign(team || {}, await api("/api/staff/block", { id: Number(d.block), block: true, name: d.name })); toast("Blocked"); } catch (err) { toast(err.message); }
+        const unlock = lockCard(t);
+        try { team = Object.assign(team || {}, await api("/api/staff/block", { id: Number(d.block), block: true, name: d.name })); toast("Blocked"); } catch (err) { unlock(); toast(err.message); }
         refresh(true);
       });
     }
@@ -606,6 +672,7 @@
     if (d.app) {
       const ok = d.ok === "1";
       const go = async () => {
+        lockCard(t);
         try { const r = await api("/api/staff/application", { id: Number(d.app), approve: ok }); team.applications = r.applications; toast(ok ? "Approved: they got a message 🛵" : "Rejected"); team = null; } catch (err) { toast(err.message); }
         refresh(true); lastSig = ""; paint();
       };
@@ -655,7 +722,7 @@
       const v = (id) => ($("#" + id) || {}).value || "";
       return editDish({ add: { name: v("nd-name"), price: v("nd-price"), category: v("nd-cat"), desc: v("nd-desc"), photo: v("nd-photo") } }, "Added ✅");
     }
-    if (d.gps) { if (d.gps === "on") { startGps(); localStorage.setItem("gh_gps_keep", "1"); } else { stopGps(); localStorage.removeItem("gh_gps_keep"); } lastSig = ""; paint(); return; }
+    if (d.gps) { if (d.gps === "on") { startGps(); store.set("gh_gps_keep", "1"); } else { stopGps(); store.remove("gh_gps_keep"); } lastSig = ""; paint(); return; }
     if (d.focus) {
       const r = (B.riders || []).find((x) => String(x.id) === d.focus);
       const m = G.maps().fleet;
@@ -685,23 +752,24 @@
     const sel = e.target.closest("select[data-assign]");
     if (!sel) return;
     sel.blur();
-    act(Number(sel.dataset.assign), "assign", { rider: sel.value });
+    act(Number(sel.dataset.assign), "assign", { rider: sel.value }, sel);
   });
-  document.addEventListener("input", (e) => {
-    if (G._view !== "staff" || e.target.id !== "menu-q") return;
-    menuQuery = e.target.value;
-    const pos = e.target.selectionStart;
-    $("#staff-body").innerHTML = body();
-    const n = $("#menu-q"); n.focus(); n.setSelectionRange(pos, pos);
-  });
+  let menuDeb = null;
+  const onMenuSearch = (e) => {
+    if (G._view !== "staff" || e.target.id !== "menu-q" || e.isComposing) return;
+    clearTimeout(menuDeb);
+    const el = e.target;
+    menuDeb = setTimeout(() => { menuQuery = el.value; filterStaffMenu(); }, 150);
+  };
+  document.addEventListener("input", onMenuSearch);
+  document.addEventListener("compositionend", onMenuSearch);
 
   async function showReceipt(id) {
     G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">Receipt</h3><div class="empty">Loading…</div>');
     try {
-      const res = await fetch("/api/staff/receipt", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ initData: G.initData, id }) });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "Couldn't load it.");
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
+      const blob = await G.fetchBlob("/api/staff/receipt", { id });
+      if (receiptUrl) URL.revokeObjectURL(receiptUrl);
+      const url = receiptUrl = URL.createObjectURL(blob);
       const o = B.orders.find((x) => x.id === id);
       G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">Receipt · ' + esc(o ? o.code : "") + "</h3>" +
         (blob.type === "application/pdf" ? '<a class="btn" href="' + url + '" target="_blank">OPEN PDF</a>' : '<img class="receipt-img" src="' + url + '" alt="">') +
@@ -711,18 +779,22 @@
     }
   }
 
+  // back from the background: one fresh look right away
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || G._view !== "staff") return;
+    refresh(false).finally(schedule);
+  });
+
   // ---------------- open / close ----------------
   window.GHStaff = {
     open(r) {
       role = r; G._view = "staff"; G.setView("staff");
       window.onscroll = null;
       lastSig = ""; lastNew = -1;
-      paint(); refresh(true);
-      clearInterval(timer);
-      timer = setInterval(() => { if (!document.hidden) refresh(false); }, 8000);
+      paint(); refresh(true).finally(schedule);
       window.scrollTo(0, 0);
     },
-    stop() { clearInterval(timer); timer = null; G._view = null; stopGps(); },
+    stop() { clearTimeout(timer); timer = null; G._view = null; stopGps(); dropPhotos(); },
     canGoBack() { return MANAGER() && tab !== "orders"; },
     back() { if (MANAGER() && tab !== "orders") { tab = "orders"; lastSig = ""; paint(); return true; } return false; },
   };

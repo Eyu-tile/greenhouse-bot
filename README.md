@@ -201,9 +201,13 @@ so orders and carts go in a free online database instead: Turso (`TURSO_DATABASE
    - Start command: `python bot.py`
    - Health check path (Advanced): `/health`
    - Environment variables: `TELEGRAM_BOT_TOKEN`, `STAFF_CHAT_ID`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`,
-     `PYTHON_VERSION` = `3.12.8`, and optionally `ANTHROPIC_API_KEY`.
+     and optionally `ANTHROPIC_API_KEY`. (The Python version comes from `.python-version`.)
 4. Stop the bot on your computer first. If both run, the one started last takes the messages:
    starting it on your computer turns the webhook off until Render restarts.
+
+Without `TURSO_DATABASE_URL` (or `DATABASE_URL`) the bot logs a loud warning on Render: everything would be
+lost on the next deploy. `/health` answers `ok` while the database answers and 503 when it doesn't, so Render
+restarts or flags a service that lost its database.
 
 Render's free service sleeps after 15 minutes without messages and takes about a minute to wake
 up. Telegram keeps the messages and delivers them once it's awake. To keep it awake, have a free

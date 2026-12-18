@@ -4,7 +4,9 @@
 (() => {
   "use strict";
   const tg = window.Telegram && window.Telegram.WebApp;
-  const initData = (tg && tg.initData) || "";
+  // if telegram-web-app.js didn't load, Telegram still puts the signed data in the address (#tgWebAppData=…)
+  const hashInit = () => { try { return new URLSearchParams(location.hash.slice(1)).get("tgWebAppData") || ""; } catch (e) { return ""; } };
+  const initData = (tg && tg.initData) || hashInit();
   const $ = (sel, el = document) => el.querySelector(sel);
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const haptic = (kind) => { try { tg && tg.HapticFeedback && (kind === "ok" ? tg.HapticFeedback.notificationOccurred("success") : tg.HapticFeedback.impactOccurred(kind || "light")); } catch (e) {} };
@@ -12,16 +14,26 @@
   const ICON_SEARCH = '<svg viewBox="0 0 24 24" fill="none" stroke="#0F2A1F" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
   const ICON_CLOCK = '<svg viewBox="0 0 24 24" fill="none" stroke="#0F2A1F" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>';
 
+  // localStorage can throw (private mode, storage full, disabled): fall back to memory for this visit
+  const store = (() => {
+    const mem = {};
+    return {
+      get(k) { if (k in mem) return mem[k]; try { return localStorage.getItem(k); } catch (e) { return null; } },
+      set(k, v) { mem[k] = String(v); try { localStorage.setItem(k, String(v)); } catch (e) {} },
+      remove(k) { delete mem[k]; try { localStorage.removeItem(k); } catch (e) {} },
+    };
+  })();
+
   const VER = ((document.currentScript && document.currentScript.src) || "").split("v=")[1] || "";
   const I = window.GHT;
-  let lang = I.pick(localStorage.getItem("gh_lang") || (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.language_code));
+  let lang = I.pick(store.get("gh_lang") || (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.language_code) || navigator.language);
   const t = (k, v) => I.t(lang, k, v);
   const T = (k, v) => esc(t(k, v));
 
   let M = null;                 // menu payload from /api/menu
   let items = {};               // id -> item
   let cart = load("gh_cart", {});
-  let form = Object.assign({ fulfillment: "delivery", address: "", phone: "", notes: "", payment: "cash", lat: null, lon: null, promo: "", when: null }, load("gh_form", {}));
+  let form = Object.assign({ fulfillment: "delivery", address: "", phone: "", notes: "", payment: "cash", lat: null, lon: null, promo: "", when: null, order_key: "" }, load("gh_form", {}));
   let view = "menu";
   let query = "";
   let sheetItem = null;
@@ -30,10 +42,15 @@
   let live = [];                          // the customer's recent orders
   let hist = null;                        // past orders, loaded when that page opens
   let quote = null, quoteKey = "", quoteSeq = 0;
-  let trackTimer = null, payTimer = null;
+  let payTimer = null;
+  let liveTimer = null, liveBusy = false, liveSeq = 0, liveGen = 0, liveAt = 0, liveSig = "", trackSig = "";
+  let histErr = false;
+  let orderErr = null;                    // { msg, sig }: shown until the order details change
+  let offline = false;                    // showing the cached menu
+  let hiddenAt = 0, menuAt = 0;
 
-  function load(k, d) { try { return JSON.parse(localStorage.getItem(k)) || d; } catch (e) { return d; } }
-  function save() { localStorage.setItem("gh_cart", JSON.stringify(cart)); localStorage.setItem("gh_form", JSON.stringify(form)); }
+  function load(k, d) { try { return JSON.parse(store.get(k)) || d; } catch (e) { return d; } }
+  function save() { store.set("gh_cart", JSON.stringify(cart)); store.set("gh_form", JSON.stringify(form)); }
 
   // ---------------- money + cart math ----------------
   function money(c) {
@@ -94,6 +111,7 @@
     const ap = h < 12 ? "AM" : "PM"; h = h % 12 || 12;
     return h + ":" + String(m).padStart(2, "0") + " " + ap;
   }
+  const clock = shopClock;   // every time on screen is the shop's time
   function whenText(ts) {
     const day = Math.floor((ts + TZ() * 3600) / 86400) - Math.floor((Date.now() / 1000 + TZ() * 3600) / 86400);
     return (day === 0 ? t("today") : day === 1 ? t("tomorrow") : t("days")[wday(ts)]) + " " + shopClock(ts);
@@ -130,7 +148,7 @@
     leaflet = new Promise((ok, fail) => {
       const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "/app/static/vendor/leaflet.css?v=" + VER; document.head.appendChild(css);
       const js = document.createElement("script"); js.src = "/app/static/vendor/leaflet.js?v=" + VER;
-      js.onload = () => ok(window.L); js.onerror = () => { leaflet = null; fail(new Error("The map couldn't load.")); };
+      js.onload = () => ok(window.L); js.onerror = () => { leaflet = null; fail(new Error(t("map_fail"))); };
       document.head.appendChild(js);
     });
     return leaflet;
@@ -166,6 +184,12 @@
     x._seen = true;
     return x;
   }
+  // forget the tracker maps of other orders (Leaflet keeps listeners and tiles alive otherwise)
+  function dropMaps(keep) {
+    for (const k of Object.keys(maps)) {
+      if (k.startsWith("track:") && k !== keep) { try { maps[k].map.remove(); } catch (e) {} delete maps[k]; }
+    }
+  }
   function sweep(m) { for (const id of Object.keys(m.marks)) { if (!m.marks[id]._seen) { m.marks[id].remove(); delete m.marks[id]; } else m.marks[id]._seen = false; } }
   function fit(m, points, force) {
     if ((m.moved && !force) || !points.length) return;
@@ -183,9 +207,9 @@
     return new Promise((ok, fail) => {
       const lm = tg && tg.LocationManager;
       const viaBrowser = () => {
-        if (!navigator.geolocation) return fail(new Error("Location isn't available on this phone."));
+        if (!navigator.geolocation) return fail(new Error(t("loc_none")));
         navigator.geolocation.getCurrentPosition((p) => ok({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy, heading: p.coords.heading }),
-          (e) => fail(new Error(e.code === 1 ? "Please allow location access for Telegram." : "Couldn't find your location. Try again outside.")), { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 });
+          (e) => fail(new Error(e.code === 1 ? t("loc_allow") : t("loc_fail"))), { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 });
       };
       if (!lm || !tg.isVersionAtLeast || !tg.isVersionAtLeast("8.0")) return viaBrowser();
       const ask = () => {
@@ -193,7 +217,7 @@
         lm.getLocation((d) => {
           if (d) return ok({ lat: d.latitude, lon: d.longitude, accuracy: d.horizontal_accuracy, heading: d.course });
           if (lm.isAccessRequested && !lm.isAccessGranted) {
-            fail(new Error("Location is off for this app. Turn it on in the settings that just opened, then try again."));
+            fail(new Error(t("loc_off")));
             try { lm.openSettings(); } catch (e) {}
           } else viaBrowser();
         });
@@ -204,11 +228,38 @@
   const shopPoint = () => (M && M.restaurant.location ? [M.restaurant.location.lat, M.restaurant.location.lon] : null);
 
   // ---------------- API ----------------
-  async function api(path, body) {
-    const res = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ initData }, body)) } : {});
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) { const e = new Error(data.error || "Something went wrong. Please try again."); e.data = data; throw e; }
+  // Every call has a time limit. A dropped or slow connection becomes one translated message
+  // (e.net = true: we don't know whether the server got it), never a raw "Failed to fetch".
+  async function api(path, body, ms) {
+    const ctl = window.AbortController ? new AbortController() : null;
+    const timer = ctl && setTimeout(() => ctl.abort(), ms || (path === "/api/order" ? 30000 : 15000));
+    let res, data;
+    try {
+      const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ initData }, body)) } : {};
+      if (ctl) opts.signal = ctl.signal;
+      res = await fetch(path, opts);
+      data = await res.json().catch(() => null);
+      if (data === null) { if (res.ok) throw new Error("cut off"); data = {}; }   // a 200 with a broken body: outcome unknown
+    } catch (err) {
+      const e = new Error(t("net_err")); e.net = true; e.data = {}; throw e;
+    } finally { clearTimeout(timer); }
+    if (!res.ok) { const e = new Error(data.error || t("err_generic")); e.data = data; e.status = res.status; throw e; }
     return data;
+  }
+  // fetch() that keeps the raw response (photos, receipts) but with the same time limit and message
+  async function fetchBlob(path, body, ms) {
+    const ctl = window.AbortController ? new AbortController() : null;
+    const timer = ctl && setTimeout(() => ctl.abort(), ms || 20000);
+    try {
+      const opts = { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ initData }, body)) };
+      if (ctl) opts.signal = ctl.signal;
+      const res = await fetch(path, opts);
+      if (!res.ok) throw Object.assign(new Error((await res.json().catch(() => ({}))).error || t("err_generic")), { status: res.status });
+      return await res.blob();
+    } catch (err) {
+      if (err.status) throw err;
+      throw Object.assign(new Error(t("net_err")), { net: true });
+    } finally { clearTimeout(timer); }
   }
 
   // ---------------- price from the server: delivery by distance, promo, loyalty ----------------
@@ -225,24 +276,69 @@
       const q = await api("/api/quote", body);
       if (seq !== quoteSeq) return;
       quote = q; quoteKey = key;
-    } catch (e) { return; }
+    } catch (e) {
+      if (!e.net && seq === quoteSeq) reloadMenu();   // a dish or size may have left the menu
+      return;
+    }
     if (view === "cart") cartBits();
   }
+
+  // ---------------- the menu: load, cache, refresh when it may be stale ----------------
+  function setMenu(m) {
+    M = m; menuAt = Date.now();
+    items = Object.fromEntries(M.items.map((i) => [i.id, i]));
+    me.open = M.open !== false;
+  }
+  // drop cart lines whose dish or size is gone; returns their names (looked up in the menu they came from)
+  function pruneCart(oldItems) {
+    const gone = [];
+    for (const k of Object.keys(cart)) {
+      if (resolve(k)) continue;
+      const [id, vid] = k.split(":"), it = oldItems[id];
+      const v = it && vid ? it.variants.find((x) => x.id === vid) : null;
+      if (it) gone.push(it.name + (v ? " (" + v.name + ")" : ""));
+      delete cart[k];
+    }
+    save();
+    return gone;
+  }
+  let menuLoading = null, menuTried = 0;
+  // fetch /api/menu again (at most every 20 s), tidy the cart and repaint what's on screen
+  function reloadMenu(force) {
+    if (menuLoading) return menuLoading;
+    if (!force && Date.now() - menuTried < 20000) return Promise.resolve(false);
+    menuTried = Date.now();
+    menuLoading = (async () => {
+      let m;
+      try { m = await api("/api/menu"); } catch (e) { return false; }
+      const old = items;
+      setMenu(m); offline = false; cacheMenu(m);
+      const gone = pruneCart(old);
+      if (gone.length) toast(t("menu_changed", { list: gone.join(", ") }));
+      quoteKey = "";
+      if (view === "menu" && !sheetItem) renderMenu();
+      else if (view === "cart" && !placing && !sheetItem) renderCart();
+      return true;
+    })().finally(() => { menuLoading = null; });
+    return menuLoading;
+  }
+  function cacheMenu(m) { try { store.set("gh_menu_cache", JSON.stringify(m)); } catch (e) {} }
 
   // ---------------- render: menu ----------------
   function topBar() {
     const r = M.restaurant;
     return '<div class="top"><div class="brand"><img src="/assets/logo.png" alt="">' + esc(r.name) + '</div>' +
-      '<div class="top-r"><button class="lang-pill" data-langs="1">' + esc(I.SHORT[lang]) + "</button>" +
+      '<div class="top-r"><button class="lang-pill" data-langs="1" aria-label="' + T("language") + '">' + esc(I.SHORT[lang]) + "</button>" +
       (me.role ? '<button class="staff-pill" data-go="staff">' + (me.role === "rider" ? "🛵" : me.role === "kitchen" ? "🍳" : "📋") + " " + T("staff") + "</button>" : "") +
       (initData ? '<button class="cart-pill hist-pill" data-go="history" aria-label="' + T("history") + '">' + ICON_CLOCK + "</button>" : "") +
-      '<button class="cart-pill" data-go="cart">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button></div></div>";
+      '<button class="cart-pill" data-go="cart" aria-label="' + T("cart_aria") + '">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button></div></div>";
   }
   function closedBanner() {
-    if (me.open) return "";
+    const notes = (offline ? '<div class="closed">' + T("offline_note") + "</div>" : "") + (initData ? "" : '<div class="closed">' + T("open_from_bot") + "</div>");
+    if (me.open) return notes;
     const info = M.open_info || {};
     const msg = info.opens_at ? t("closed_until", { when: info.opens_at }) : t("closed");
-    return '<div class="closed">' + esc(msg) + (laterOnly() ? "<br><small>" + T("order_later_hint") + "</small>" : "") + "</div>";
+    return notes + '<div class="closed">' + esc(msg) + (laterOnly() ? "<br><small>" + T("order_later_hint") + "</small>" : "") + "</div>";
   }
   function loyaltyCard() {
     const l = me.loyalty;
@@ -259,24 +355,22 @@
       const pick = M.items.find((i) => i.category === c.id && i.cutout && !i.sold_out && !best.includes(i));
       if (pick && !best.some((b) => b.category === c.id)) best.push(pick);
     }
-    const q = query.trim().toLowerCase();
-    const match = (i) => !q || (i.name + " " + i.desc).toLowerCase().includes(q);
     const sections = M.categories.map((c, n) => {
-      const its = M.items.filter((i) => i.category === c.id && match(i));
+      const its = M.items.filter((i) => i.category === c.id);
       if (!its.length) return "";
       return '<section class="section" id="sec-' + esc(c.id) + '"><div class="section-head"><h2 class="display">' + esc(c.name) +
         '</h2><span>' + String(n + 1).padStart(2, "0") + " / " + String(M.categories.length).padStart(2, "0") + "</span></div>" +
         '<div class="grid">' + its.map(tile).join("") + "</div></section>";
     }).join("");
     const r = M.restaurant;
-    $("#app").innerHTML = topBar() + closedBanner() + liveStrip() + loyaltyCard() +
-      (q ? "" : hero(best)) +
-      '<label class="search">' + ICON_SEARCH + '<input id="q" placeholder="' + T("search_ph") + '" value="' + esc(query) + '" autocomplete="off"></label>' +
+    $("#app").innerHTML = topBar() + closedBanner() + liveStrip() + loyaltyCard() + hero(best) +
+      '<label class="search">' + ICON_SEARCH + '<input id="q" placeholder="' + T("search_ph") + '" aria-label="' + T("search_ph") + '" value="' + esc(query) + '" autocomplete="off"></label>' +
       '<nav class="chips" id="chips">' + M.categories.map((c) => '<button class="chip" data-cat="' + esc(c.id) + '">' + esc(c.emoji) + " " + esc(c.name) + "</button>").join("") + "</nav>" +
-      (sections || '<div class="empty">' + T("nothing_matches", { q: query }) + "</div>") +
+      sections + '<div class="empty" id="no-match" hidden></div>' +
       '<div class="foot"><b>' + esc(r.name) + "</b>" + esc(r.subtitle || "") + (r.address ? " · " + esc(r.address) : "") +
       (M.bot_username ? '<br><button class="linkbtn rider-join" data-rider="1">' + T("rider_join") + "</button>" : "") + "</div>" +
       cartBar();
+    filterMenu();
     bindMenu();
   }
 
@@ -286,7 +380,7 @@
       '<div class="slide" data-item="' + esc(i.id) + '"><div class="kicker">' + (i.best_seller ? T("best_seller") : i.chef_special ? T("chef_special") : esc(catOf(i).name)) +
       " · " + String(n + 1).padStart(2, "0") + '</div><div class="name display">' + esc(i.name) + '</div><div class="from">' +
       (i.variants.length ? T("from") : T("price")) + '</div><div class="price">' + money(fromPrice(i)) + '</div><div class="glow"></div>' +
-      '<img class="dish" src="' + esc(i.image) + '" alt=""><button class="btn add" data-item="' + esc(i.id) + '">' + T("order_btn") + " <i>→</i></button></div>").join("");
+      '<img class="dish"' + (n ? ' loading="lazy"' : "") + ' src="' + esc(i.image) + '" alt=""><button class="btn add" data-item="' + esc(i.id) + '">' + T("order_btn") + " <i>→</i></button></div>").join("");
     const dots = best.length > 1 ? best.map((_, n) => "<i" + (n ? "" : ' class="on"') + "></i>").join("") : "";
     const f = baseFee();
     return '<div class="hero"><div class="hero-track" id="hero">' + slides + '</div><div class="dots" id="dots">' + dots + "</div>" +
@@ -299,7 +393,7 @@
     return '<div class="tile' + (i.sold_out ? " soldout" : "") + '" data-item="' + esc(i.id) + '">' + badge + (q ? '<span class="qtyb">' + q + "</span>" : "") +
       '<div class="pic"><div class="g"></div>' + img(i) + '</div><div class="nm">' + esc(i.name) + '</div><div class="row"><div>' +
       (i.variants.length ? "<small>" + T("from") + "</small>" : "") + '<div class="price">' + money(fromPrice(i)) + '</div></div><button class="plus" data-quick="' +
-      esc(i.id) + '" aria-label="Add">+</button></div></div>';
+      esc(i.id) + '" aria-label="' + T("add_aria", { name: i.name }) + '">+</button></div></div>';
   }
 
   // ---------------- live order (tracker) ----------------
@@ -317,7 +411,6 @@
     if (o.status === "new" && o.scheduled_for) return t("s_scheduled");
     return t({ new: "s_new", accepted: "s_accepted", out_for_delivery: "s_out" }[o.status] || o.status);
   }
-  function clock(ts) { return new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
   function liveHint(o) {
     if (o.scheduled_for && (o.status === "new" || (o.status === "accepted" && !o.eta))) return t("hint_sched", { when: whenText(o.scheduled_for) });
     if (o.status === "new") return t("hint_new");
@@ -326,22 +419,55 @@
     if (o.status === "out_for_delivery") return t("hint_rider_way", { name: o.rider_name || t("your_rider_n") });
     return "";
   }
+  // The tracker poll: one request at a time, a fresh timer after each answer, nothing while the app is hidden.
+  // An answer that left before the customer's last action (cancel, rating) is thrown away.
   async function loadLive() {
-    if (!initData) return;
-    try { live = (await api("/api/my-orders", {})).orders || []; } catch (e) { return; }
-    if (view === "track") renderTrack();
-    else if (view === "menu") {
+    if (!initData || liveBusy) return;
+    liveBusy = true;
+    const seq = ++liveSeq, gen = liveGen;
+    let r = null;
+    try { r = await api("/api/my-orders", {}); } catch (e) { r = null; }
+    liveBusy = false;
+    if (!r && view === "track" && !trackSig && seq === liveSeq) {   // offline: show what we have rather than "Loading…" forever
+      if (live.length) renderTrack(true);
+      else { const em = $(".page .empty"); if (em) em.textContent = t("net_err"); }
+    }
+    if (!r || seq !== liveSeq || gen !== liveGen) return;
+    setLive(r.orders || []);
+  }
+  function setLive(orders) {
+    live = orders; liveAt = Date.now();
+    const sig = JSON.stringify(live);
+    const changed = sig !== liveSig; liveSig = sig;
+    if (view === "track") { if (changed || trackSig !== sig) renderTrack(); }
+    else if (view === "menu" && changed) {
       const old = $(".live"), fresh_ = liveStrip();
       if (old) old.outerHTML = fresh_ || "";
-      else if (fresh_) { const top = $(".closed") || $(".top"); top && top.insertAdjacentHTML("afterend", fresh_); }
+      else if (fresh_) { const notes = document.querySelectorAll("#app > .closed"); const top = notes[notes.length - 1] || $(".top"); top && top.insertAdjacentHTML("afterend", fresh_); }
     }
   }
-  function stars(kind, id, value) {
-    return '<div class="stars">' + [1, 2, 3, 4, 5].map((n) => '<button data-rate="' + kind + '" data-id="' + id + '" data-n="' + n + '" class="' + (value && n <= value ? "on" : "") + '"' + (value ? " disabled" : "") + ">★</button>").join("") + "</div>";
+  function schedLive() {
+    clearTimeout(liveTimer);
+    if (!initData) return;
+    liveTimer = setTimeout(async () => {
+      if (!document.hidden && (view === "track" || view === "menu")) await loadLive();
+      schedLive();
+    }, view === "track" ? 5000 : 30000);
   }
-  function renderTrack() {
+  function kickLive() { clearTimeout(liveTimer); loadLive().finally(schedLive); }
+  function stars(kind, id, value) {
+    return '<div class="stars" role="group">' + [1, 2, 3, 4, 5].map((n) => '<button data-rate="' + kind + '" data-id="' + id + '" data-n="' + n + '" aria-label="' + T("star_n", { n }) + '" aria-pressed="' + (value && n <= value ? "true" : "false") + '" class="' + (value && n <= value ? "on" : "") + '"' + (value ? " disabled" : "") + ">★</button>").join("") + "</div>";
+  }
+  function renderTrack(stale) {
     view = "track"; syncBack();
     const o = live[0];
+    if (!stale && Date.now() - liveAt > 15000) {   // what we have may be old: wait for the first fresh answer
+      trackSig = "";
+      $("#app").innerHTML = pageHead(t("your_order")) + '<div class="empty" style="padding-top:80px">' + T("loading") + "</div></div>";
+      return;
+    }
+    trackSig = liveSig;
+    dropMaps(o ? "track:" + o.id : "");
     if (!o) { $("#app").innerHTML = pageHead(t("your_order")) + '<div class="empty" style="padding-top:80px">' + T("no_orders") + "</div></div>"; return; }
     const steps = o.fulfillment === "pickup" ? ["new", "accepted", "ready", "delivered"] : ["new", "accepted", "ready", "out_for_delivery", "delivered"];
     const at = steps.indexOf(o.status);
@@ -381,8 +507,8 @@
     const pts = [];
     const shop = o.shop ? [o.shop.lat, o.shop.lon] : null;
     if (shop) { mark(m, "shop", shop, "shop", '<img src="/assets/logo.png" alt="">'); pts.push(shop); }
-    if (o.lat != null) { mark(m, "home", [o.lat, o.lon], "home", "🏠", "You"); pts.push([o.lat, o.lon]); }
-    if (o.rider_pos) { mark(m, "rider", [o.rider_pos.lat, o.rider_pos.lon], "rider", "🛵", (o.rider_name || "Rider").split(" ")[0]); pts.push([o.rider_pos.lat, o.rider_pos.lon]); }
+    if (o.lat != null) { mark(m, "home", [o.lat, o.lon], "home", "🏠", t("you")); pts.push([o.lat, o.lon]); }
+    if (o.rider_pos) { mark(m, "rider", [o.rider_pos.lat, o.rider_pos.lon], "rider", "🛵", (o.rider_name || t("rider_m")).split(" ")[0]); pts.push([o.rider_pos.lat, o.rider_pos.lon]); }
     sweep(m);
     fit(m, o.rider_pos ? pts.filter((p) => p !== shop) : pts);
   }
@@ -391,7 +517,7 @@
   async function renderHistory() {
     view = "history"; syncBack();
     let body;
-    if (hist === null) body = '<div class="empty" style="padding-top:60px">…</div>';
+    if (hist === null) body = '<div class="empty" style="padding-top:60px">' + (histErr ? T("hist_fail") + '<br><br><button class="btn" data-histretry="1">' + T("retry") + " <i>↻</i></button>" : T("loading")) + "</div>";
     else if (!hist.length) body = '<div class="empty" style="padding-top:60px">' + T("no_history") + "</div>";
     else body = hist.map((o) => {
       const can = o.lines.some((l) => l.available);
@@ -402,8 +528,10 @@
         (can ? '<button class="btn sm" data-again="' + o.id + '">' + T("order_again") + "</button>" : "") + "</div></div>";
     }).join("");
     $("#app").innerHTML = pageHead(t("history")) + body + "</div>";
-    if (hist === null) {
-      try { hist = (await api("/api/history", {})).orders || []; } catch (e) { hist = []; }
+    if (hist === null && !histErr && !renderHistory.busy) {
+      renderHistory.busy = true;
+      try { hist = (await api("/api/history", {})).orders || []; } catch (e) { histErr = true; }
+      renderHistory.busy = false;
       if (view === "history") renderHistory();
     }
   }
@@ -439,9 +567,35 @@
     if (bar) bar.outerHTML = cartBar();
   }
 
+  // search: show / hide what's already on the page (the input itself is never rebuilt)
+  function filterMenu() {
+    const q = query.trim().toLowerCase();
+    let any = false;
+    document.querySelectorAll("#app .section").forEach((sec) => {
+      let n = 0;
+      sec.querySelectorAll(".tile").forEach((el) => {
+        const i = items[el.dataset.item];
+        const ok = !q || (i && (i.name + " " + (i.desc || "")).toLowerCase().includes(q));
+        el.hidden = !ok; if (ok) n++;
+      });
+      sec.hidden = !n; if (n) any = true;
+      const chip = document.querySelector('.chip[data-cat="' + CSS.escape(sec.id.slice(4)) + '"]');
+      if (chip) chip.hidden = !n;
+    });
+    const h = $(".hero"); if (h) h.hidden = !!q;
+    const nm = $("#no-match");
+    if (nm) { nm.hidden = any; nm.textContent = any ? "" : t("nothing_matches", { q: query }); }
+  }
   function bindMenu() {
     const qi = $("#q");
-    qi.addEventListener("input", () => { query = qi.value; const pos = qi.selectionStart; renderMenu(); const n = $("#q"); n.focus(); n.setSelectionRange(pos, pos); });
+    let deb = null;
+    const onSearch = (e) => {
+      if (e && e.isComposing) return;   // wait until the word is finished (Amharic keyboards compose)
+      clearTimeout(deb);
+      deb = setTimeout(() => { query = qi.value; filterMenu(); }, 150);
+    };
+    qi.addEventListener("input", onSearch);
+    qi.addEventListener("compositionend", onSearch);
     const heroEl = $("#hero");
     if (heroEl) heroEl.addEventListener("scroll", () => {
       const n = Math.round(heroEl.scrollLeft / heroEl.clientWidth);
@@ -451,8 +605,8 @@
     const chips = $("#chips");
     const secs = [...document.querySelectorAll(".section")];
     const onScroll = () => {
-      let cur = secs[0];
-      for (const s of secs) if (s.getBoundingClientRect().top < 140) cur = s;
+      let cur = null;
+      for (const s of secs) if (!s.hidden && (!cur || s.getBoundingClientRect().top < 140)) cur = s;
       if (!cur) return;
       const id = cur.id.slice(4);
       chips.querySelectorAll(".chip").forEach((c) => {
@@ -466,10 +620,17 @@
   }
 
   // ---------------- sheets ----------------
+  // show the sheet as a dialog and move focus into it (a button, so no keyboard pops up)
+  function showSheet() {
+    const sh = $("#sheet");
+    sh.hidden = false; $("#sheet-backdrop").hidden = false;
+    const first = sh.querySelector("button:not([disabled]), [href], select");
+    try { (first || sh).focus({ preventScroll: true }); } catch (e) {}
+  }
   function openSheetHtml(html, state) {
     $("#sheet").innerHTML = '<div class="grab"></div>' + html;
-    $("#sheet").hidden = false; $("#sheet-backdrop").hidden = false;
     sheetItem = state || { other: true };
+    showSheet();
     syncBack();
   }
   function openSheet(id, variant) {
@@ -477,8 +638,7 @@
     if (!it) return;
     sheetItem = { it, variant: variant || (it.variants[0] && it.variants[0].id) || "", qty: 1 };
     renderSheet();
-    $("#sheet").hidden = false;
-    $("#sheet-backdrop").hidden = false;
+    showSheet();
     syncBack();
     haptic("light");
   }
@@ -494,7 +654,7 @@
       '<div class="tags">' + tags.map((x) => "<span>" + esc(x) + "</span>").join("") + "</div>" +
       '<h1 class="display">' + esc(it.name) + "</h1>" + (it.desc ? '<p class="desc">' + esc(it.desc) + "</p>" : "") +
       (it.variants.length ? '<div class="seg">' + it.variants.map((v) => '<button data-variant="' + v.id + '" class="' + (v.id === variant ? "on" : "") + '">' + esc(v.name) + "<small>" + money(v.price) + "</small></button>").join("") + "</div>" : "") +
-      '<div class="buy"><div class="stepper"><button data-sq="-1">−</button><span>' + qty + '</span><button data-sq="1">+</button></div>' +
+      '<div class="buy"><div class="stepper"><button data-sq="-1" aria-label="' + T("less") + '">−</button><span aria-live="polite">' + qty + '</span><button data-sq="1" aria-label="' + T("more") + '">+</button></div>' +
       (it.sold_out ? '<button class="btn" disabled>' + T("sold_today") + "</button></div>" : '<button class="btn" id="sheet-add">' + T("add_btn") + " · " + money(price * qty) + " <i>+</i></button></div>");
   }
   function langSheet() {
@@ -503,7 +663,7 @@
   }
   function setLang(l) {
     lang = I.pick(l);
-    localStorage.setItem("gh_lang", lang);
+    store.set("gh_lang", lang);
     document.documentElement.lang = lang;
     if (initData) api("/api/lang", { lang }).catch(() => {});
     closeSheet();
@@ -513,7 +673,8 @@
   // ---------------- render: cart / checkout ----------------
   function payments() {
     const pays = [];
-    const restricted = form.when || discount();
+    const q = fresh();
+    const restricted = form.when || (discount() && !(q && q.promo === "LOYALTY"));   // the loyalty reward works with card too
     if (M.payments.cash) pays.push({ id: "cash", ic: "💵", t: t("cash"), s: form.fulfillment === "delivery" ? t("cash_rider") : t("cash_pickup") });
     if (M.payments.chapa) pays.push({ id: "chapa", ic: "⚡", t: t("chapa"), s: t("chapa_s") });
     M.payments.transfers.forEach((a) => pays.push({ id: "tr:" + a.index, ic: a.name.toLowerCase().includes("tele") ? "📱" : "🏦", t: a.name, s: t("transfer_to", { acc: a.account }) }));
@@ -533,13 +694,14 @@
   function whenCard() {
     if (!M.schedule) return "";
     const ss = slots();
-    if (form.when && !ss.includes(form.when)) form.when = null;
+    const shut = !!M.open_info && M.open_info.manual === false;   // switched closed by hand: no orders for later either
+    if (shut || (form.when && !ss.includes(form.when))) form.when = null;
     const forced = laterOnly();
     if (forced && !form.when && ss.length) form.when = ss[0];
     const later = !!form.when;
     return '<div class="card"><h3>' + T("when_h") + '</h3><div class="seg" style="margin-top:0">' +
       '<button data-when="now" class="' + (later ? "" : "on") + '"' + (forced ? " disabled" : "") + ">⚡ " + T("asap") + "</button>" +
-      '<button data-when="later" class="' + (later ? "on" : "") + '"' + (ss.length ? "" : " disabled") + ">🕒 " + T("later") + "</button></div>" +
+      '<button data-when="later" class="' + (later ? "on" : "") + '"' + (ss.length && !shut ? "" : " disabled") + ">🕒 " + T("later") + "</button></div>" +
       (later ? '<select class="field" id="when" style="margin-top:8px" aria-label="' + T("pick_time") + '">' + ss.map((s) => '<option value="' + s + '"' + (s === form.when ? " selected" : "") + ">" + esc(whenText(s)) + "</option>").join("") + "</select>" : "") + "</div>";
   }
   function promoNote() {
@@ -574,12 +736,16 @@
     if (q && q.promo_error) return q.promo_error;
     return "";
   }
+  // an error from placing the order stays on screen until the order itself changes
+  function errSig() { return JSON.stringify([quoteBody(), form.payment, form.when, form.address, form.phone]); }
+  function showOrderErr(msg) { orderErr = { msg, sig: errSig() }; cartBits(); }
   // the parts of the checkout that change with the price, updated in place (keeps the keyboard where it is)
   function cartBits() {
     const s = $("#sum-card"); if (s) s.innerHTML = sumCard();
     const pn = $("#promo-note"); if (pn) pn.innerHTML = promoNote();
     const err = $("#err"), p = problem();
-    if (err && !placing) { err.textContent = p; err.hidden = !p; }
+    const shown = p || (orderErr && orderErr.sig === errSig() ? orderErr.msg : "");
+    if (err && !placing) { err.textContent = shown; err.hidden = !shown; }
     const b = $("#place");
     if (b) {
       b.disabled = placing || !!p;
@@ -605,9 +771,9 @@
     $("#app").innerHTML = pageHead(t("your_order")) +
       '<div class="card"><h3>' + (count() === 1 ? T("item") : T("items", { n: count() })) + "</h3>" + ls.map((l) =>
         '<div class="line' + (l.r.item.sold_out ? " gone" : "") + '"><div class="th">' + img(l.r.item) + '</div><div class="t"><b>' + esc(l.r.name) + "</b>" + (l.r.item.sold_out ? '<span class="out">' + T("sold_out_remove") + "</span>" : '<span class="price">' + money(l.r.price * l.qty) + "</span>") +
-        '</div><div class="stepper"><button data-line="' + esc(l.key) + '" data-n="-1">−</button><span>' + l.qty + '</span><button data-line="' + esc(l.key) + '" data-n="1">+</button></div></div>').join("") + "</div>" +
+        '</div><div class="stepper"><button data-line="' + esc(l.key) + '" data-n="-1" aria-label="' + T("less") + '">−</button><span>' + l.qty + '</span><button data-line="' + esc(l.key) + '" data-n="1" aria-label="' + T("more") + '">+</button></div></div>').join("") + "</div>" +
       (drinks.length ? '<div class="card"><h3>' + esc(M.upsell.title || t("drink_q")) + '</h3><div class="drinks">' + drinks.map((d) =>
-        '<div class="drink">' + img(d) + "<b>" + esc(d.name) + '</b><span class="price">' + money(d.price) + '</span><button class="plus" data-drink="' + esc(d.id) + '">+</button></div>').join("") + "</div></div>" : "") +
+        '<div class="drink">' + img(d) + "<b>" + esc(d.name) + '</b><span class="price">' + money(d.price) + '</span><button class="plus" data-drink="' + esc(d.id) + '" aria-label="' + T("add_aria", { name: d.name }) + '">+</button></div>').join("") + "</div></div>" : "") +
       '<div class="card"><h3>' + T("notes_h") + '</h3><textarea class="field" id="notes" rows="2" placeholder="' + T("notes_ph") + '">' + esc(form.notes) + "</textarea></div>" +
       '<div class="card"><h3>' + T("how_h") + '</h3><div class="seg" style="margin-top:0"><button data-ful="delivery" class="' + (f === "delivery" ? "on" : "") + '">' + T("delivery_opt") + "<small>" +
       (delFee ? money(delFee) : T("free")) + '</small></button><button data-ful="pickup" class="' + (f === "pickup" ? "on" : "") + '">' + T("pickup_opt") + "<small>" + esc(M.restaurant.address || t("at_shop")) + "</small></button></div>" +
@@ -680,49 +846,97 @@
   }
 
   function pageHead(title) {
-    return '<div class="page"><div class="page-head"><button class="back" data-go="menu">←</button><h1 class="display">' + esc(title) + "</h1></div>";
+    return '<div class="page"><div class="page-head"><button class="back" data-go="menu" aria-label="' + T("back_aria") + '">←</button><h1 class="display">' + esc(title) + "</h1></div>";
   }
 
   // ---------------- placing an order ----------------
+  function newKey() {
+    try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) {}
+    const a = new Uint8Array(16);
+    try { crypto.getRandomValues(a); } catch (e) { for (let n = 0; n < 16; n++) a[n] = Math.floor(Math.random() * 256); }
+    return Array.from(a, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  // One key per checkout: sending the same order twice (a retry after a timeout) can never make two orders.
+  // A changed cart, another way to pay or a key older than 30 min gets a new one.
+  function orderKey() {
+    const sig = JSON.stringify([cart, form.fulfillment, form.payment, form.when]);
+    if (!form.order_key || form.order_key_sig !== sig || Date.now() - (form.order_key_at || 0) > 30 * 60000) {
+      form.order_key = newKey(); form.order_key_sig = sig; form.order_key_at = Date.now();
+    }
+    save();
+    return form.order_key;
+  }
+  function dropKey() { form.order_key = ""; form.order_key_sig = ""; save(); }
+  // after a timeout: did the order arrive anyway? (newest order, made in the last 2 minutes, same size and total)
+  async function findPlaced(qty, total) {
+    let r;
+    try { r = await api("/api/my-orders", {}); } catch (e) { return null; }
+    const os = (r.orders || []).slice().sort((a, b) => b.created - a.created);
+    const o = os[0];
+    if (!o || Date.now() / 1000 - o.created > 120 || CLOSED.includes(o.status)) return null;
+    if (o.lines.reduce((a, l) => a + l.qty, 0) !== qty || (total != null && o.total !== total)) return null;
+    return o;
+  }
   async function placeOrder() {
     if (placing) return;
-    const err = $("#err");
-    const fail = (m) => { err.textContent = m; err.hidden = false; err.scrollIntoView({ behavior: "smooth", block: "center" }); haptic("heavy"); };
+    orderErr = null;
+    const fail = (m) => { showOrderErr(m); const err = $("#err"); if (err) err.scrollIntoView({ behavior: "smooth", block: "center" }); haptic("heavy"); };
     if (!initData) return fail(t("open_from_bot"));
     if (form.fulfillment === "delivery" && !form.address.trim() && form.lat == null) return fail(t("need_address"));
     if (form.fulfillment === "delivery" && form.phone.replace(/\D/g, "").length < 9) return fail(t("need_phone"));
     placing = true; cartBits();
-    const placedLines = lines(), ful = form.fulfillment, when = form.when, q = fresh();
+    const placedLines = lines(), ful = form.fulfillment, when = form.when, q = fresh(), qty = count();
+    const body = { cart, fulfillment: ful, address: form.address, phone: form.phone, notes: form.notes, payment: form.payment,
+      lat: form.lat, lon: form.lon, promo: form.promo, scheduled_for: when, expect_total: q ? q.total : null, order_key: orderKey() };
+    let res = null;
     try {
-      const res = await api("/api/order", { cart, fulfillment: ful, address: form.address, phone: form.phone, notes: form.notes, payment: form.payment,
-        lat: form.lat, lon: form.lon, promo: form.promo, scheduled_for: when, expect_total: q ? q.total : null });
-      if (res.next === "invoice" && tg && tg.openInvoice) {
-        tg.openInvoice(res.invoice_url, (status) => {
-          placing = false;
-          if (status === "paid") { clearCart(); renderDone({ next: "paid", total: res.total, lines: placedLines, fulfillment: ful }); }
-          else renderCart();
-        });
+      res = await api("/api/order", body);
+    } catch (e) {
+      const unknown = e.net || e.status >= 500;   // it may have gone through
+      if (unknown && (form.payment === "cash" || form.payment.startsWith("tr:"))) {
+        const o = await findPlaced(qty, q ? q.total : null);
+        if (o) {
+          res = { next: "placed", code: o.code, total: o.total, drop_code: o.drop_code };
+          if (form.payment.startsWith("tr:")) {
+            const a = M.payments.transfers.find((x) => "tr:" + x.index === form.payment);
+            if (a) { res.next = "receipt"; res.account = a; }
+          }
+        }
+      }
+      if (!res) {
+        placing = false;
+        if (!unknown) dropKey();   // the server said no, so nothing was made: the next try is a new order
+        quoteKey = "";             // the price may have moved: ask again
+        renderCart();
+        if (e.data && e.data.need === "phone") return verifySheet();
+        fail(e.message);
+        if (!unknown) reloadMenu();   // maybe a dish or size changed
         return;
       }
-      placing = false;
-      if (res.next === "chapa") {
-        localStorage.setItem("gh_chapa", JSON.stringify({ tx_ref: res.tx_ref, url: res.checkout_url, total: res.total, test: res.test, at: Date.now() }));
-        openPayPage(res.checkout_url);
-        return go("chapa");
-      }
-      Object.assign(res, { lines: placedLines, fulfillment: ful, when });
-      clearCart();
-      renderDone(res);
-    } catch (e) {
-      placing = false;
-      quoteKey = "";   // the price may have moved: ask again
-      renderCart();
-      if (e.data && e.data.need === "phone") return verifySheet();
-      const el = $("#err"); el.textContent = e.message; el.hidden = false; haptic("heavy");
     }
+    if (res.next === "invoice" && tg && tg.openInvoice) {
+      dropKey();
+      tg.openInvoice(res.invoice_url, (status) => {
+        placing = false;
+        if (status === "paid") { clearCart(); renderDone({ next: "paid", total: res.total, lines: placedLines, fulfillment: ful }); }
+        else renderCart();
+      });
+      return;
+    }
+    placing = false;
+    if (res.next === "chapa") {
+      dropKey();
+      store.set("gh_chapa", JSON.stringify({ tx_ref: res.tx_ref, url: res.checkout_url, total: res.total, test: res.test, at: Date.now() }));
+      openPayPage(res.checkout_url);
+      return go("chapa");
+    }
+    Object.assign(res, { lines: placedLines, fulfillment: ful, when });
+    clearCart();
+    renderDone(res);
   }
   function clearCart() {
-    cart = {}; form.notes = ""; form.promo = ""; form.when = null; quote = null; quoteKey = ""; hist = null; save();
+    cart = {}; form.notes = ""; form.promo = ""; form.when = null; form.order_key = ""; form.order_key_sig = "";
+    quote = null; quoteKey = ""; hist = null; histErr = false; orderErr = null; save();
   }
 
   // first cash order: the customer shares their Telegram number with one tap
@@ -759,7 +973,7 @@
   }
   function pendingPay() {
     const p = load("gh_chapa", null);
-    if (p && Date.now() - p.at > 3 * 3600 * 1000) { localStorage.removeItem("gh_chapa"); return null; }
+    if (p && Date.now() - p.at > 3 * 3600 * 1000) { store.remove("gh_chapa"); return null; }
     return p;
   }
   function renderChapa() {
@@ -768,7 +982,8 @@
     if (!p) return go("menu");
     $("#app").innerHTML = '<div class="done"><div class="check wait"><span>⏳</span></div><div class="kicker">' + T("chapa_wait") + '</div><h1 class="display">' + money(p.total) + "</h1><p>" + T("chapa_text") + "</p>" +
       (p.test ? '<p class="muted">' + T("chapa_test") + "</p>" : "") + '<div class="err" id="pay-note" hidden></div>' +
-      '<button class="linkbtn" id="pay-open" style="margin-top:14px">' + T("chapa_open") + "</button></div>" +
+      '<button class="linkbtn" id="pay-open" style="margin-top:14px">' + T("chapa_open") + "</button>" +
+      '<button class="linkbtn" id="pay-other" style="margin-top:6px">' + T("pay_other") + "</button></div>" +
       '<div class="dock"><button class="btn block" id="pay-check">' + T("chapa_check") + " <i>✓</i></button></div>";
     clearInterval(payTimer);
     payTimer = setInterval(() => { if (!document.hidden) checkPay(false); }, 4000);
@@ -776,17 +991,38 @@
   async function checkPay(loud) {
     const p = pendingPay();
     if (!p) { clearInterval(payTimer); return; }
+    if (checkPay.busy) return;
+    checkPay.busy = true;
     let r;
-    try { r = await api("/api/pay-status", { tx_ref: p.tx_ref }); } catch (e) { if (loud) toast(e.message); return; }
+    try { r = await api("/api/pay-status", { tx_ref: p.tx_ref }); } catch (e) { if (loud) toast(e.message); return; } finally { checkPay.busy = false; }
+    if (!pendingPay()) return;   // cancelled meanwhile
     if (r.status === "paid") {
-      clearInterval(payTimer); localStorage.removeItem("gh_chapa");
+      clearInterval(payTimer); store.remove("gh_chapa");
       const placedLines = lines(), ful = form.fulfillment;
       clearCart();
       renderDone({ next: "paid", code: r.code, total: p.total, lines: placedLines, fulfillment: ful });
-    } else if (r.status === "failed" || r.status === "unknown") {
-      clearInterval(payTimer); localStorage.removeItem("gh_chapa");
-      if (view === "chapa") { go("cart"); const el = $("#err"); if (el) { el.textContent = t("chapa_failed"); el.hidden = false; } }
+    } else if (r.status === "failed" || r.status === "unknown" || r.status === "cancelled") {
+      clearInterval(payTimer); store.remove("gh_chapa");
+      if (view === "chapa") { go("cart"); if (r.status !== "cancelled") showOrderErr(t("chapa_failed")); }
     } else if (loud && view === "chapa") { const n = $("#pay-note"); if (n) { n.textContent = t("chapa_pending"); n.hidden = false; } }
+  }
+
+  // changed their mind: cancel the waiting online payment and go back to the cart to pick another way
+  async function payOther(btn) {
+    const p = pendingPay();
+    if (!p) return go("cart");
+    if (btn) btn.disabled = true;
+    try { await api("/api/pay-cancel", { tx_ref: p.tx_ref }); }
+    catch (e) {
+      if (btn) btn.disabled = false;
+      toast(e.message);
+      if (!e.net) checkPay(false);   // maybe it was paid after all
+      return;
+    }
+    clearInterval(payTimer); payTimer = null;
+    store.remove("gh_chapa");
+    if (form.payment === "chapa") { form.payment = ""; save(); }
+    go("cart");
   }
 
   // ---------------- render: done ----------------
@@ -812,23 +1048,25 @@
       (res.next === "receipt" ? "" : '<button class="linkbtn" id="to-chat" style="margin-top:18px">' + T("back_chat") + "</button>") +
       '</div><div class="dock">' + (res.next === "receipt" ? '<button class="btn block" id="to-chat">' + T("send_receipt") + " <i>→</i></button>" :
         '<button class="btn block" data-go="track">' + T("track_my") + " <i>→</i></button>") + "</div>";
-    loadLive();
+    kickLive();
     refreshMe();
   }
 
   // ---------------- navigation ----------------
   function go(v) {
+    const was = view;
     view = v;
     window.onscroll = null;
-    clearInterval(trackTimer); trackTimer = null;
     if (v !== "chapa") { clearInterval(payTimer); payTimer = null; }
+    if (was === "track" && v !== "track") { dropMaps(""); trackSig = ""; }
     if (window.GHStaff) window.GHStaff.stop();
-    if (v === "staff" && window.GHStaff) { window.GHStaff.open(me.role); syncBack(); return; }
-    if (v === "track") { renderTrack(); loadLive(); trackTimer = setInterval(loadLive, 5000); }
+    if (v === "staff" && window.GHStaff) { clearTimeout(liveTimer); window.GHStaff.open(me.role); syncBack(); return; }
+    if (v === "track") { renderTrack(); kickLive(); }
     else if (v === "cart") renderCart();
     else if (v === "history") renderHistory();
     else if (v === "chapa") renderChapa();
     else { view = "menu"; renderMenu(); }
+    if (v !== "track" && was === "staff") schedLive();   // back from the team screens: the customer poll resumes
     window.scrollTo(0, 0);
     syncBack();
   }
@@ -884,27 +1122,46 @@
     if (d.saveplace) return savePlaceSheet();
     if (d.saveas) return savePlace(d.saveas);
     if (d.again) return orderAgain(d.again);
+    if (d.histretry) { histErr = false; return renderHistory(); }
     if (d.cancel) {
       if (!(await confirmBox(t("cancel_confirm")))) return;
-      try { live = (await api("/api/cancel", { id: Number(d.cancel) })).orders || []; toast(t("cancelled_toast")); haptic("ok"); renderTrack(); }
-      catch (err) { toast(err.message); loadLive(); }
+      el.disabled = true;
+      liveGen++;   // a tracker answer already on its way is older than this
+      try { const r = await api("/api/cancel", { id: Number(d.cancel) }); liveGen++; setLive(r.orders || []); toast(t("cancelled_toast")); haptic("ok"); }
+      catch (err) { el.disabled = false; toast(err.message); kickLive(); }
       return;
     }
     if (d.rate) {
+      const group = el.closest(".stars"), btns = group ? [...group.querySelectorAll("button")] : [el];
+      btns.forEach((b) => { b.disabled = true; });
+      liveGen++;
       const body = { id: Number(d.id) }; body[d.rate] = Number(d.n);
       try {
         const r = await api("/api/rate", body);
+        liveGen++;
         const o = live.find((x) => x.id === Number(d.id));
         if (o) { o.rating = r.rating; o.rider_rating = r.rider_rating; }
-        toast(t("thanks_rating")); haptic("ok"); renderTrack();
-      } catch (err) { toast(err.message); }
+        toast(t("thanks_rating")); haptic("ok"); if (view === "track") renderTrack(true);
+      } catch (err) { btns.forEach((b) => { b.disabled = false; }); toast(err.message); }
       return;
     }
-    if (d.copy) { try { await navigator.clipboard.writeText(d.copy); } catch (err) {} toast(t("copied", { x: d.copy })); return; }
+    if (d.copy) {
+      let ok = false;
+      try { await navigator.clipboard.writeText(d.copy); ok = true; } catch (err) {
+        try {   // older WebViews: the textarea trick
+          const ta = document.createElement("textarea"); ta.value = d.copy; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+          document.body.appendChild(ta); ta.select(); ok = document.execCommand("copy"); ta.remove();
+        } catch (e2) { ok = false; }
+      }
+      toast(ok ? t("copied", { x: d.copy }) : t("copy_fail"));
+      if (ok) haptic("light");
+      return;
+    }
     if (el.id === "place") return placeOrder();
     if (el.id === "verify-go") return verifyPhone();
     if (el.id === "pay-open") { const p = pendingPay(); if (p) openPayPage(p.url); return; }
     if (el.id === "pay-check") return checkPay(true);
+    if (el.id === "pay-other") return payOther(el);
     if (el.id === "pin-open") return openPicker();
     if (el.id === "pin-me") return findMe(true);
     if (el.id === "pin-ok" && maps.picker) {
@@ -913,7 +1170,7 @@
       closeSheet(); haptic("ok"); renderCart(); return;
     }
     if (el.id === "to-chat") { if (tg) tg.close(); else go("menu"); return; }
-    if (el.id === "share-phone") {
+    if (el.id === "share-phone" && tg && tg.requestContact) {
       tg.requestContact((ok, res) => {
         const p = ok && res && res.responseUnsafe && res.responseUnsafe.contact && res.responseUnsafe.contact.phone_number;
         if (ok && res && res.response) api("/api/verify-phone", { response: res.response }).then(() => { me.verified = true; }).catch(() => {});
@@ -923,7 +1180,14 @@
     }
   });
   $("#sheet-backdrop").addEventListener("click", closeSheet);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden && view === "chapa") checkPay(false); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (!M) return;
+    if (view === "chapa") checkPay(false);
+    if (view === "track" || view === "menu") kickLive();   // one fresh look when the app comes back
+    if (hiddenAt && Date.now() - hiddenAt > 10 * 60000) { reloadMenu(true); refreshMe(); }   // away a while: prices or sold-out may have changed
+    hiddenAt = 0;
+  });
 
   // ---------------- start ----------------
   async function refreshMe() {
@@ -931,34 +1195,50 @@
     try {
       const r = await api("/api/me", {});
       me = { role: r.role, open: r.open !== false, places: r.places || {}, loyalty: r.loyalty, verified: !!r.verified };
-      if (!localStorage.getItem("gh_lang") && r.lang) { lang = I.pick(r.lang); document.documentElement.lang = lang; }
+      if (!store.get("gh_lang") && r.lang) { lang = I.pick(r.lang); document.documentElement.lang = lang; }
       if (!form.phone && r.phone) form.phone = r.phone;
       if (!form.address && r.address) form.address = r.address;
       if (form.lat == null && r.pin) { form.lat = r.pin.lat; form.lon = r.pin.lon; }
       save();
     } catch (e) {}
   }
+  // the menu: from the server, or (no connection) the copy from the last visit
+  async function loadMenu() {
+    try {
+      const m = await api("/api/menu");
+      setMenu(m); offline = false; cacheMenu(m);
+      return true;
+    } catch (e) {
+      let c = null;
+      try { c = JSON.parse(store.get("gh_menu_cache")); } catch (e2) { c = null; }
+      if (c && c.items) { setMenu(c); offline = true; menuAt = 0; return true; }
+      $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("menu_fail") + "<br>" + esc(e.message) +
+        '<br><br><button class="btn" id="menu-retry">' + T("retry") + " <i>↻</i></button></div>";
+      return false;
+    }
+  }
+  function initTelegram() {
+    if (!tg || initTelegram.done) return;
+    initTelegram.done = true;
+    try { tg.ready(); tg.expand(); } catch (e) {}
+    try { tg.setHeaderColor("#F4F6F2"); tg.setBackgroundColor("#F4F6F2"); tg.disableVerticalSwipes && tg.disableVerticalSwipes(); } catch (e) {}
+    tg.BackButton && tg.BackButton.onClick(() => {
+      if (sheetItem) closeSheet();
+      else if (view === "staff" && window.GHStaff && window.GHStaff.back()) syncBack();
+      else go("menu");
+    });
+  }
+  // offline: keep trying for the live menu every 20 s while the app is open
+  function retryMenu() {
+    setTimeout(async () => { if (!offline) return; if (document.hidden || !(await reloadMenu(true))) retryMenu(); }, 20000);
+  }
   async function start() {
     document.documentElement.lang = lang;
-    if (tg) {
-      tg.ready(); tg.expand();
-      try { tg.setHeaderColor("#F4F6F2"); tg.setBackgroundColor("#F4F6F2"); tg.disableVerticalSwipes && tg.disableVerticalSwipes(); } catch (e) {}
-      tg.BackButton && tg.BackButton.onClick(() => {
-        if (sheetItem) closeSheet();
-        else if (view === "staff" && window.GHStaff && window.GHStaff.back()) syncBack();
-        else go("menu");
-      });
-    }
-    try {
-      M = await api("/api/menu");
-    } catch (e) {
-      $("#app").innerHTML = '<div class="empty" style="padding-top:120px">Couldn\'t load the menu.<br>Please close and open again.</div>';
-      return;
-    }
-    items = Object.fromEntries(M.items.map((i) => [i.id, i]));
-    for (const k of Object.keys(cart)) if (!resolve(k)) delete cart[k];   // dishes that left the menu
-    save();
-    me.open = M.open !== false;
+    initTelegram();
+    if (!(await loadMenu())) return;
+    const gone = pruneCart(items);   // dishes that left the menu
+    if (gone.length) toast(t("menu_changed", { list: gone.join(", ") }));
+    if (offline) retryMenu();
     const wantStaff = location.hash === "#staff";
     if (!wantStaff) renderMenu();
     if (!initData) { if (wantStaff) renderMenu(); return; }
@@ -966,14 +1246,18 @@
     if (wantStaff && me.role) return go("staff");
     if (pendingPay()) go("chapa");   // back from the payment page
     else if (view === "menu") renderMenu();
-    loadLive();
-    setInterval(() => { if (view === "menu" && !document.hidden) loadLive(); }, 30000);
+    kickLive();
   }
+  document.addEventListener("click", (e) => {
+    if (e.target.closest("#menu-retry")) { $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("loading") + "</div>"; start(); }
+  });
   // shared with staff.js
-  window.GH = { tg, initData, $, esc, api, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack,
+  window.GH = { tg, initData, $, esc, api, fetchBlob, store, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack,
     mountMap, mark, sweep, fit, locate, kmText, distKm, JIMMA, maps: () => maps,
-    setView: (v) => { view = v; }, setSheet: (html) => { $("#sheet").innerHTML = html; $("#sheet").hidden = false; $("#sheet-backdrop").hidden = false; },
-    closeSheet: () => { $("#sheet").hidden = true; $("#sheet-backdrop").hidden = true; },
-    refreshMenu: async () => { M = await api("/api/menu"); items = Object.fromEntries(M.items.map((i) => [i.id, i])); me.open = M.open !== false; } };
+    setView: (v) => { view = v; },
+    // staff sheets are dialogs too, and Telegram's back button closes them
+    setSheet: (html) => { $("#sheet").innerHTML = html; sheetItem = sheetItem || { other: true, staff: true }; showSheet(); syncBack(); },
+    closeSheet: () => { closeSheet(); },
+    refreshMenu: async () => { setMenu(await api("/api/menu")); cacheMenu(M); offline = false; } };
   start();
 })();

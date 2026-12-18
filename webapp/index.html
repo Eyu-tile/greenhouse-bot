@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#F4F6F2">
 <title>GREEN HOUSE</title>
 <link rel="preload" href="/assets/fonts/Orbitron.ttf" as="font" type="font/ttf" crossorigin>
@@ -11,15 +11,15 @@
 </head>
 <body>
 <div id="app">
-  <div class="splash" id="splash">
+  <div class="splash" id="splash" aria-busy="true">
     <img src="/assets/logo.png" alt="">
     <div class="splash-name">GREEN HOUSE</div>
     <div class="splash-bar"><i></i></div>
   </div>
 </div>
 <div id="sheet-backdrop" class="backdrop" hidden></div>
-<div id="sheet" class="sheet" hidden></div>
-<div id="toast" class="toast" hidden></div>
+<div id="sheet" class="sheet" role="dialog" aria-modal="true" tabindex="-1" hidden></div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script src="/app/static/i18n.js?v={{V}}"></script>
 <script src="/app/static/app.js?v={{V}}"></script>
 <script src="/app/static/staff.js?v={{V}}"></script>

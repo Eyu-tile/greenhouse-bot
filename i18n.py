@@ -2,9 +2,12 @@
 
 The language comes from the customer's Telegram app (language_code) or the switch in the Mini App.
 The Amharic and Afaan Oromo text was machine-written: have a native speaker read it before launch.
-The ordering chat itself (menus, buttons) is still English; the Mini App has all three languages.
+The ordering chat's menus and buttons are still English; errors, confirmations and payment steps are
+translated. The Mini App has all three languages. Other modules may add keys in i18n_extra.T_EXTRA.
 """
 from __future__ import annotations
+
+import logging
 
 LANGS = ("en", "am", "om")
 
@@ -92,6 +95,240 @@ T = {
         "om": "Galatoomaa! 💚",
     },
     "track": {"en": "📦 Track order", "am": "📦 ትዕዛዜን ተከታተል", "om": "📦 Ajaja hordofi"},
+
+    # ---- order confirmations (screens.confirmed) ----
+    "conf_transfer": {
+        "en": "🧾 Receipt received! Order <b>{code}</b> is with our team.\nWe'll confirm as soon as the payment is "
+              "checked.",
+        "am": "🧾 ደረሰኙ ደርሷል! ትዕዛዝ <b>{code}</b> ቡድናችን ጋር ነው።\nክፍያው እንደተረጋገጠ እናሳውቅዎታለን።",
+        "om": "🧾 Nagahee argameera! Ajajni <b>{code}</b> garee keenya bira jira.\nAkkuma kaffaltiin mirkanaa'een "
+              "isin beeksifna.",
+    },
+    "conf_paid": {
+        "en": "✅ {total} received. Order <b>{code}</b> confirmed!",
+        "am": "✅ {total} ደርሷል። ትዕዛዝ <b>{code}</b> ተረጋግጧል!",
+        "om": "✅ {total} argameera. Ajajni <b>{code}</b> mirkanaa'eera!",
+    },
+    "conf_cash_delivery": {
+        "en": "✅ Order <b>{code}</b> placed! Please pay {total} on delivery.",
+        "am": "✅ ትዕዛዝ <b>{code}</b> ተቀብለናል! እባክዎ ሲደርስልዎ {total} ይክፈሉ።",
+        "om": "✅ Ajajni <b>{code}</b> galmaa'eera! Maaloo yeroo isin ga'u {total} kaffalaa.",
+    },
+    "conf_cash_pickup": {
+        "en": "✅ Order <b>{code}</b> placed! Please pay {total} at pickup.",
+        "am": "✅ ትዕዛዝ <b>{code}</b> ተቀብለናል! እባክዎ ሲወስዱ {total} ይክፈሉ።",
+        "om": "✅ Ajajni <b>{code}</b> galmaa'eera! Maaloo yeroo fudhattan {total} kaffalaa.",
+    },
+    "conf_for": {"en": "\n🗓 For <b>{when}</b>", "am": "\n🗓 ለ<b>{when}</b>", "om": "\n🗓 <b>{when}</b>f"},
+    "conf_sending": {
+        "en": "\n⏳ Sending it to the team…",
+        "am": "\n⏳ ለቡድኑ እየላክን ነው…",
+        "om": "\n⏳ Gareef erguu irra jirra…",
+    },
+
+    # ---- ratings (screens.rating_request / rating_thanks) ----
+    "rate_meal": {
+        "en": "How was your meal from <b>{name}</b>? 😋\nTap to rate order {code}:",
+        "am": "ከ<b>{name}</b> ያዘዙት ምግብ እንዴት ነበር? 😋\nትዕዛዝ {code}ን ለመገምገም ይንኩ:",
+        "om": "Nyaanni <b>{name}</b> irraa akkam ture? 😋\nAjaja {code} madaaluuf tuqaa:",
+    },
+    "rate_good": {
+        "en": "{stars} Thank you! 💚\nIf you enjoyed it, share the love and follow us:",
+        "am": "{stars} እናመሰግናለን! 💚\nከወደዱት ለሌሎች ያጋሩ፣ ይከተሉን:",
+        "om": "{stars} Galatoomaa! 💚\nYoo isin gammachiise, nu hordofaa:",
+    },
+    "rate_bad": {
+        "en": "{stars} Thank you for telling us 🙏 We're sorry it wasn't great.\nTell our team what went wrong and "
+              "we'll make it right.",
+        "am": "{stars} ስለነገሩን እናመሰግናለን 🙏 ጥሩ ስላልነበረ ይቅርታ።\nምን እንደተበላሸ ለቡድናችን ይንገሩ፣ እናስተካክላለን።",
+        "om": "{stars} Nutti himuu keessaniif galatoomaa 🙏 Gaarii waan hin turreef dhiifama.\nMaal akka dogoggore "
+              "gareen keenya haa beeku, ni sirreessina.",
+    },
+    "btn_review": {"en": "⭐ Leave a Google review", "am": "⭐ በGoogle ግምገማ ይጻፉ", "om": "⭐ Google irratti yaada barreessaa"},
+    "btn_talk": {"en": "💬 Talk to our team", "am": "💬 ቡድናችንን ያናግሩ", "om": "💬 Garee keenya haasofsiisaa"},
+
+    # ---- bank / telebirr transfer (screens.transfer_instructions) ----
+    "transfer": {
+        "en": "📱 <b>Pay with {name}</b>\n\nSend <b>{total}</b> to:\n<code>{account}</code>{holder}\n\n"
+              "Then send a <b>screenshot of the receipt</b> here 📸\nWe'll check it and start cooking right away.",
+        "am": "📱 <b>በ{name} ይክፈሉ</b>\n\n<b>{total}</b> ወደዚህ ይላኩ:\n<code>{account}</code>{holder}\n\n"
+              "ከዚያ የደረሰኙን <b>ስክሪንሾት</b> እዚህ ይላኩ 📸\nአረጋግጠን ወዲያው ማብሰል እንጀምራለን።",
+        "om": "📱 <b>{name}n kaffalaa</b>\n\n<b>{total}</b> gara kanaatti ergaa:\n<code>{account}</code>{holder}\n\n"
+              "Sana booda <b>suuraa nagahee</b> asitti ergaa 📸\nMirkaneessinee battalumatti bilcheessuu jalqabna.",
+    },
+    "btn_other_pay": {"en": "← Other payment options", "am": "← ሌላ የክፍያ መንገድ", "om": "← Karaa kaffaltii biraa"},
+
+    # ---- errors and notices for customers (bot.py) ----
+    "cart_empty": {
+        "en": "Your cart is empty, or those dishes are no longer on the menu.",
+        "am": "ጋሪዎ ባዶ ነው፣ ወይም እነዚያ ምግቦች ከምናሌው ወጥተዋል።",
+        "om": "Gaariin keessan duwwaa dha, yookaan nyaanni sun tarree nyaataa irra hin jiru.",
+    },
+    "too_many": {
+        "en": "That's a very big order 🙂 For more than {n} of one dish, please call us at {phone}.",
+        "am": "ይህ በጣም ትልቅ ትዕዛዝ ነው 🙂 ከአንድ ምግብ ከ{n} በላይ ለማዘዝ በ{phone} ይደውሉልን።",
+        "om": "Kun ajaja guddaa dha 🙂 Nyaata tokko {n} ol ajajuuf {phone} irratti nu bilbilaa.",
+    },
+    "order_later": {
+        "en": " You can order for later instead.",
+        "am": " በምትኩ ለሌላ ጊዜ ማዘዝ ይችላሉ።",
+        "om": " Qooda isaa yeroo booda ajajuu dandeessu.",
+    },
+    "closed_cart_saved": {
+        "en": "\nYour cart is saved.",
+        "am": "\nጋሪዎ ተቀምጧል።",
+        "om": "\nGaariin keessan kuufameera.",
+    },
+    "closed_app_later": {
+        "en": " (In the app you can also order for later.)",
+        "am": " (በመተግበሪያው ለሌላ ጊዜም ማዘዝ ይችላሉ።)",
+        "om": " (Appii keessatti yeroo boodaafis ajajuu dandeessu.)",
+    },
+    "sold_out_app": {
+        "en": "Sorry, sold out today: {items}. Please remove it from your cart.",
+        "am": "ይቅርታ፣ ዛሬ አልቋል: {items}። እባክዎ ከጋሪዎ ያስወግዱት።",
+        "om": "Dhiifama, har'a dhumeera: {items}. Maaloo gaarii keessan keessaa baasaa.",
+    },
+    "sold_out_one": {
+        "en": "Sorry, that one is sold out today 😔",
+        "am": "ይቅርታ፣ ያ ዛሬ አልቋል 😔",
+        "om": "Dhiifama, inni sun har'a dhumeera 😔",
+    },
+    "sold_out_removed": {
+        "en": "😔 Sold out today, so I took it out of your cart: {items}",
+        "am": "😔 ዛሬ ስላለቀ ከጋሪዎ አውጥቼዋለሁ: {items}",
+        "om": "😔 Har'a waan dhumeef gaarii keessan keessaa baaseera: {items}",
+    },
+    "menu_removed": {
+        "en": "ℹ️ No longer on the menu, so I took it out of your cart: {items}",
+        "am": "ℹ️ ከምናሌው ስለወጣ ከጋሪዎ አውጥቼዋለሁ: {items}",
+        "om": "ℹ️ Tarree nyaataa irra waan hin jirreef gaarii keessan keessaa baaseera: {items}",
+    },
+    "a_dish": {"en": "a dish", "am": "አንድ ምግብ", "om": "nyaata tokko"},
+    "choose_fulfillment": {
+        "en": "Please choose delivery or pickup.",
+        "am": "እባክዎ ማድረስ ወይም መውሰድ ይምረጡ።",
+        "om": "Maaloo geejjiba yookaan fudhachuu filadhaa.",
+    },
+    "need_address": {
+        "en": "Please tell us where to deliver, or pin it on the map.",
+        "am": "እባክዎ የት እንደምናደርስ ይንገሩን ወይም በካርታው ላይ ምልክት ያድርጉ።",
+        "om": "Maaloo eessatti akka geessinu nutti himaa, yookaan kaartaa irratti mallattoo godhaa.",
+    },
+    "need_pin": {
+        "en": "Please pin your location on the map, so we can check we deliver there.",
+        "am": "እባክዎ እዚያ ማድረስ እንደምንችል እንድናረጋግጥ ቦታዎን በካርታው ላይ ምልክት ያድርጉ።",
+        "om": "Maaloo bakka keessan kaartaa irratti mallattoo godhaa, akka achitti geessuu dandeenyu "
+              "mirkaneessinuuf.",
+    },
+    "share_location": {
+        "en": "📍 Please also share your location (📎 → Location), so we can check we deliver there.",
+        "am": "📍 እባክዎ ቦታዎንም ያጋሩ (📎 → Location)፣ እዚያ ማድረስ እንደምንችል እንድናረጋግጥ።",
+        "om": "📍 Maaloo bakka keessanis qoodaa (📎 → Location), akka achitti geessuu dandeenyu mirkaneessinuuf.",
+    },
+    "zone_error": {
+        "en": "📍 {error} Please send another address, or choose pickup.",
+        "am": "📍 {error} እባክዎ ሌላ አድራሻ ይላኩ ወይም መውሰድ ይምረጡ።",
+        "om": "📍 {error} Maaloo teessoo biraa ergaa, yookaan fudhachuu filadhaa.",
+    },
+    "need_rider_phone": {
+        "en": "Please add a phone number the rider can call.",
+        "am": "እባክዎ አድራሹ የሚደውልበት ስልክ ቁጥር ያስገቡ።",
+        "om": "Maaloo lakkoofsa bilbilaa geejjibaan bilbiluu danda'u galchaa.",
+    },
+    "price_changed": {
+        "en": "The price changed to {total}. Please check your order and try again.",
+        "am": "ዋጋው ወደ {total} ተቀይሯል። እባክዎ ትዕዛዝዎን አይተው እንደገና ይሞክሩ።",
+        "om": "Gatiin gara {total}tti jijjiirameera. Maaloo ajaja keessan ilaalaa irra deebi'aa yaalaa.",
+    },
+    "check_order": {
+        "en": "Please check your order and try again.",
+        "am": "እባክዎ ትዕዛዝዎን አይተው እንደገና ይሞክሩ።",
+        "om": "Maaloo ajaja keessan ilaalaa irra deebi'aa yaalaa.",
+    },
+    "card_no_promo": {
+        "en": "Card payment can't be used with a promo code or a later time yet. Please choose another way to pay.",
+        "am": "በካርድ መክፈል ከፕሮሞ ኮድ ወይም ከሌላ ጊዜ ትዕዛዝ ጋር ገና አይሰራም። እባክዎ ሌላ የክፍያ መንገድ ይምረጡ።",
+        "om": "Kaardiin kaffaluun koodii promoo yookaan ajaja yeroo boodaa wajjin ammaaf hin hojjetu. Maaloo karaa "
+              "biraa filadhaa.",
+    },
+    "choose_payment": {
+        "en": "Please choose how you'd like to pay.",
+        "am": "እባክዎ እንዴት መክፈል እንደሚፈልጉ ይምረጡ።",
+        "om": "Maaloo akkamitti kaffaluu akka barbaaddan filadhaa.",
+    },
+    "chapa_failed": {
+        "en": "Online payment couldn't start right now. Please try again, or choose another way to pay.",
+        "am": "የኦንላይን ክፍያ አሁን መጀመር አልቻለም። እባክዎ እንደገና ይሞክሩ ወይም ሌላ የክፍያ መንገድ ይምረጡ።",
+        "om": "Kaffaltiin online amma jalqabuu hin dandeenye. Maaloo irra deebi'aa yaalaa, yookaan karaa biraa "
+              "filadhaa.",
+    },
+    "already_placed": {
+        "en": "This order was already placed or changed 🙂",
+        "am": "ይህ ትዕዛዝ ቀድሞ ተልኳል ወይም ተቀይሯል 🙂",
+        "om": "Ajajni kun duraan ergameera yookaan jijjiirameera 🙂",
+    },
+    "invoice_changed": {
+        "en": "Your order changed since this invoice was created. Please review it and tap Pay again.",
+        "am": "ይህ ደረሰኝ ከተዘጋጀ በኋላ ትዕዛዝዎ ተቀይሯል። እባክዎ አይተው እንደገና ክፈል ይንኩ።",
+        "om": "Erga nagaheen kun qophaa'ee ajajni keessan jijjiirameera. Maaloo ilaalaa irra deebi'aa kaffali tuqaa.",
+    },
+    "payment_no_order": {
+        "en": "✅ Payment received. Our team will confirm your order shortly.",
+        "am": "✅ ክፍያው ደርሷል። ቡድናችን ትዕዛዝዎን በቅርቡ ያረጋግጣል።",
+        "om": "✅ Kaffaltiin argameera. Gareen keenya ajaja keessan dhiyootti ni mirkaneessa.",
+    },
+    "receipt_expired": {
+        "en": "⌛ That payment step expired. Please place your order again.",
+        "am": "⌛ ያ የክፍያ ደረጃ ጊዜው አልፏል። እባክዎ እንደገና ያዝዙ።",
+        "om": "⌛ Sadarkaan kaffaltii sun yeroon isaa darbeera. Maaloo irra deebi'aa ajajaa.",
+    },
+    "receipt_refused": {
+        "en": "{reason}\nIf you already sent the money, please call us at {phone} and we'll refund it.",
+        "am": "{reason}\nገንዘቡን አስቀድመው ልከው ከሆነ በ{phone} ይደውሉልን፣ እንመልስልዎታለን።",
+        "om": "{reason}\nYoo maallaqa duraan ergitan, {phone} irratti nu bilbilaa, ni deebisna.",
+    },
+    "send_receipt": {
+        "en": "Please send a <b>screenshot</b> of the payment receipt 📸, or tap “Other payment options”.",
+        "am": "እባክዎ የክፍያ ደረሰኙን <b>ስክሪንሾት</b> ይላኩ 📸፣ ወይም “ሌላ የክፍያ መንገድ” ይንኩ።",
+        "om": "Maaloo <b>suuraa</b> nagahee kaffaltii ergaa 📸, yookaan “Karaa kaffaltii biraa” tuqaa.",
+    },
+    "paid_back": {
+        "en": "🙏 Thanks! We're checking your payment; you'll get the confirmation here in a moment.",
+        "am": "🙏 እናመሰግናለን! ክፍያዎን እያረጋገጥን ነው፤ ማረጋገጫው በቅርቡ እዚህ ይደርስዎታል።",
+        "om": "🙏 Galatoomaa! Kaffaltii keessan mirkaneessaa jirra; mirkaneessi yeroo gabaabaatti asitti isin ga'a.",
+    },
+    "phone_saved": {
+        "en": "Thanks! 📱 {phone} saved.",
+        "am": "እናመሰግናለን! 📱 {phone} ተቀምጧል።",
+        "om": "Galatoomaa! 📱 {phone} kuufameera.",
+    },
+    "location_later": {
+        "en": "Thanks! I'll use that when you check out 📍",
+        "am": "እናመሰግናለን! ሲያዝዙ እጠቀምበታለሁ 📍",
+        "om": "Galatoomaa! Yeroo ajajjan itti fayyadama 📍",
+    },
+    "only_text": {
+        "en": "I can read text messages 🙂 Tap a button or tell me what you'd like.",
+        "am": "የጽሑፍ መልእክት ማንበብ እችላለሁ 🙂 ቁልፍ ይንኩ ወይም ምን እንደሚፈልጉ ይንገሩኝ።",
+        "om": "Ergaa barreeffamaa dubbisuu nan danda'a 🙂 Qabduu tuqaa yookaan maal akka barbaaddan natti himaa.",
+    },
+    "not_understood": {
+        "en": "Sorry, I didn't quite get that 🙈 Tap a button below, or tell me what you'd like to eat.",
+        "am": "ይቅርታ፣ በደንብ አልገባኝም 🙈 ከታች ያለውን ቁልፍ ይንኩ ወይም ምን መብላት እንደሚፈልጉ ይንገሩኝ።",
+        "om": "Dhiifama, sirriitti hin hubanne 🙈 Qabduu armaan gadii tuqaa, yookaan maal nyaachuu akka barbaaddan "
+              "natti himaa.",
+    },
+    "kitchen_unreachable": {
+        "en": "⚠️ We couldn't reach the kitchen automatically. Please call us at {phone}.",
+        "am": "⚠️ ወጥ ቤቱን በራስ-ሰር ማግኘት አልቻልንም። እባክዎ በ{phone} ይደውሉልን።",
+        "om": "⚠️ Kushinaa ofumaan qunnamuu hin dandeenye. Maaloo {phone} irratti nu bilbilaa.",
+    },
+    "oops": {
+        "en": "Oops, something went wrong on our side. Please try again.",
+        "am": "ይቅርታ፣ በእኛ በኩል ችግር ተፈጥሯል። እባክዎ እንደገና ይሞክሩ።",
+        "om": "Dhiifama, gama keenyaan rakkoon uumameera. Maaloo irra deebi'aa yaalaa.",
+    },
 }
 
 
@@ -100,6 +337,23 @@ def lang_of(code: str | None) -> str:
     return code if code in LANGS else "en"
 
 
+def _extra() -> dict:
+    """Keys other modules add (i18n_extra.T_EXTRA = {"en": {key: text}, "am": {...}, "om": {...}})."""
+    try:
+        from i18n_extra import T_EXTRA
+    except ImportError:
+        return {}
+    return T_EXTRA if isinstance(T_EXTRA, dict) else {}
+
+
 def tr(lang: str, key: str, **kw) -> str:
-    text = T[key].get(lang_of(lang)) or T[key]["en"]
+    lang = lang_of(lang)
+    if key in T:
+        text = T[key].get(lang) or T[key]["en"]
+    else:
+        extra = _extra()
+        text = (extra.get(lang) or {}).get(key) or (extra.get("en") or {}).get(key)
+        if text is None:  # a missing text must not break an order: show the key and log it
+            logging.getLogger(__name__).warning("i18n: no text for %r", key)
+            return key
     return text.format(**kw) if kw else text
