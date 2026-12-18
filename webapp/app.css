@@ -332,3 +332,46 @@ img { display: block; }
 .inv-link code { display: block; margin-top: 4px; font-size: 12px; word-break: break-all; color: var(--ink); }
 .receipt-img { width: 100%; border-radius: 18px; background: var(--tile); }
 .big-empty .em { display: block; font-size: 44px; margin-bottom: 8px; }
+
+/* ---------- maps ---------- */
+.map, .map-slot { height: 220px; border-radius: 20px; overflow: hidden; background: var(--tile); z-index: 0; }
+.map-slot.tall, .map-card .map:first-child { height: 300px; }
+.map-card { padding: 8px; }
+.map-card .trip { padding: 10px 8px 4px; font-size: 15px; }
+.map-card .trip b { font-family: Orbitron; font-weight: 800; color: var(--green); }
+.leaflet-container { font: 12px "DM Sans", sans-serif; background: #E9EEE7; }
+.leaflet-tile-pane { filter: saturate(.75) hue-rotate(-8deg) brightness(1.03); }
+.leaflet-control-attribution { font-size: 9px; background: rgba(255,255,255,.7) !important; }
+.leaflet-control-zoom a { border-radius: 12px !important; border: 0 !important; color: var(--deep) !important; }
+.leaflet-control-zoom { border: 0 !important; box-shadow: 0 6px 16px -8px rgba(16,41,30,.5) !important; border-radius: 12px !important; }
+.mk { background: none; border: 0; }
+.mk-dot { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-size: 20px; background: #fff; box-shadow: 0 8px 16px -6px rgba(15,42,31,.6); border: 3px solid #fff; }
+.leaflet-container .mk-dot img { width: 34px !important; height: 34px !important; border-radius: 50%; }
+.mk-dot { overflow: hidden; }
+.mk-label { position: absolute; left: 50%; top: 42px; transform: translateX(-50%); white-space: nowrap; font: 700 10px Orbitron; letter-spacing: .5px; color: #fff; background: var(--deep); padding: 3px 7px; border-radius: 8px; }
+.mk-rider .mk-dot { background: var(--green-2); border-color: #fff; animation: pulse 1.6s infinite; box-shadow: 0 0 0 0 rgba(47,169,104,.6); }
+.mk-rider.stale .mk-dot { background: #AAB5AE; animation: none; }
+.mk-home .mk-dot, .mk-dest .mk-dot { background: #FFF4D6; }
+.mk-dest-out .mk-dot { background: #D8F0E2; border-color: var(--green-2); }
+.mk-shop .mk-dot { border-color: var(--deep); }
+.legend { display: flex; flex-wrap: wrap; gap: 10px; padding: 10px 8px 4px; font-size: 12px; color: var(--ink-2); }
+.legend span { display: flex; align-items: center; gap: 5px; }
+.lg { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+.lg.rider { background: var(--green-2); } .lg.out { background: #D8F0E2; border: 2px solid var(--green-2); } .lg.wait { background: #FFF4D6; border: 2px solid #E8C66A; } .lg.shop { background: #fff; border: 2px solid var(--deep); }
+.pin-card { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; margin-top: 10px; padding: 12px; border-radius: 18px; background: #EAF6EF; border: 2px dashed rgba(30,122,76,.35); }
+.pin-card.on { border-style: solid; border-color: var(--green-2); background: #fff; }
+.pin-card .pin-ic { width: 40px; height: 40px; flex: none; border-radius: 12px; background: #fff; display: grid; place-items: center; font-size: 20px; box-shadow: 0 4px 10px -6px rgba(16,41,30,.5); }
+.pin-card .t { flex: 1; }
+.pin-card .t b { display: block; }
+.pin-card .t small { color: var(--muted); }
+.pin-card .arr { font: 700 10px Orbitron; letter-spacing: 1px; color: var(--green); }
+.picker-h { margin: 4px 0 0; font-size: 20px; }
+.picker { position: relative; }
+.picker .map, .picker .map-slot { height: 52vh; border-radius: 24px; }
+.center-pin { position: absolute; left: 50%; top: 50%; z-index: 500; pointer-events: none; transform: translate(-50%, -100%); font-size: 38px; filter: drop-shadow(0 6px 4px rgba(0,0,0,.35)); }
+.center-pin:after { content: ""; position: absolute; left: 50%; bottom: -3px; width: 10px; height: 4px; margin-left: -5px; border-radius: 50%; background: rgba(15,42,31,.35); }
+.locate { position: absolute; left: 12px; bottom: 12px; z-index: 500; height: 40px; padding: 0 14px; border-radius: 20px; background: #fff; font-weight: 700; font-size: 13px; color: var(--deep); box-shadow: 0 8px 18px -8px rgba(16,41,30,.6); }
+.gps.on { background: #EAF6EF; }
+.gps .btn.sm { height: 42px; padding-left: 16px; }
+.gps .btn.sm i { width: 32px; height: 32px; font-size: 14px; }
+.mini.nav { background: var(--deep); color: #fff; }

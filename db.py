@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS invites (
     created_at  REAL,
     used_by     INTEGER
 );
+CREATE TABLE IF NOT EXISTS rider_locations (
+    user_id   INTEGER PRIMARY KEY,
+    lat       REAL NOT NULL,
+    lon       REAL NOT NULL,
+    accuracy  REAL,
+    heading   REAL,
+    source    TEXT DEFAULT '',
+    at        REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key    TEXT PRIMARY KEY,
     value  TEXT
@@ -94,6 +103,8 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "ready_at", "REAL"),
                  ("orders", "out_at", "REAL"),
                  ("orders", "done_at", "REAL"),
+                 ("orders", "lat", "REAL"),
+                 ("orders", "lon", "REAL"),
                  ("staff", "phone", "TEXT DEFAULT ''"),
                  ("sessions", "phone", "TEXT DEFAULT ''"),
                  ("sessions", "last_address", "TEXT DEFAULT ''"),
@@ -158,6 +169,8 @@ class Order:
     ready_at: float | None = None
     out_at: float | None = None
     done_at: float | None = None
+    lat: float | None = None   # the customer's pinned spot, if they shared one
+    lon: float | None = None
 
     @property
     def is_delivery(self) -> bool:
@@ -313,7 +326,7 @@ class Store:
 
     def update_order(self, order_id: int, **fields) -> Order:
         allowed = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id",
-                   "rider_name", "receipt_file", "accepted_at", "ready_at", "out_at", "done_at"}
+                   "rider_name", "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon"}
         assert set(fields) <= allowed, fields
         sets = ", ".join(f"{k} = ?" for k in fields)
         self._q(
@@ -342,7 +355,7 @@ class Store:
             kitchen_msg_id=row["kitchen_msg_id"], created_at=row["created_at"], rating=row["rating"],
             updated_at=row["updated_at"], rider_id=row["rider_id"], rider_name=row["rider_name"] or "",
             receipt_file=row["receipt_file"] or "", accepted_at=row["accepted_at"], ready_at=row["ready_at"],
-            out_at=row["out_at"], done_at=row["done_at"],
+            out_at=row["out_at"], done_at=row["done_at"], lat=row["lat"], lon=row["lon"],
         )
 
     def board_orders(self, since: float) -> list[Order]:
@@ -393,6 +406,22 @@ class Store:
         self._q("UPDATE invites SET used_by = ? WHERE code = ?", (user_id, code))
         self._commit()
         return row["role"]
+
+    # ---- where the riders are ----------------------------------------------
+    def set_rider_location(self, user_id: int, lat: float, lon: float, accuracy: float | None = None,
+                           heading: float | None = None, source: str = "") -> None:
+        self._q("INSERT INTO rider_locations (user_id, lat, lon, accuracy, heading, source, at) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET lat = excluded.lat, lon = excluded.lon, "
+                "accuracy = excluded.accuracy, heading = excluded.heading, source = excluded.source, at = excluded.at",
+                (user_id, lat, lon, accuracy, heading, source, time.time()))
+        self._commit()
+
+    def rider_location(self, user_id: int) -> dict | None:
+        row = self._q("SELECT * FROM rider_locations WHERE user_id = ?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+    def rider_locations(self) -> list[dict]:
+        return [dict(r) for r in self._q("SELECT * FROM rider_locations").fetchall()]
 
     def get_setting(self, key: str, default: str = "") -> str:
         row = self._q("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()

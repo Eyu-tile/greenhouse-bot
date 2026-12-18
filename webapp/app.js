@@ -10,10 +10,11 @@
   const ICON_BAG = '<svg viewBox="0 0 24 24" fill="none" stroke="#0F2A1F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 8.5h15l-1.3 10.4a2.3 2.3 0 0 1-2.3 2H8.1a2.3 2.3 0 0 1-2.3-2L4.5 8.5z"/><path d="M8.5 11V7.5a3.5 3.5 0 0 1 7 0V11"/></svg>';
   const ICON_SEARCH = '<svg viewBox="0 0 24 24" fill="none" stroke="#0F2A1F" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
 
+  const VER = ((document.currentScript && document.currentScript.src) || "").split("v=")[1] || "";
   let M = null;                 // menu payload from /api/menu
   let items = {};               // id -> item
   let cart = load("gh_cart", {});
-  let form = Object.assign({ fulfillment: "delivery", address: "", phone: "", notes: "", payment: "cash" }, load("gh_form", {}));
+  let form = Object.assign({ fulfillment: "delivery", address: "", phone: "", notes: "", payment: "cash", lat: null, lon: null }, load("gh_form", {}));
   let view = "menu";
   let query = "";
   let sheetItem = null;
@@ -67,6 +68,89 @@
   }
   function catOf(it) { return M.categories.find((c) => c.id === it.category) || {}; }
   function fromPrice(it) { return it.variants.length ? Math.min(...it.variants.map((v) => v.price)) : it.price; }
+
+  // ---------------- maps (Leaflet + OpenStreetMap: free, no key) ----------------
+  const JIMMA = [7.6735, 36.8344];
+  let leaflet = null;
+  const maps = {};   // key -> { el, map, marks: {}, moved }
+  function loadLeaflet() {
+    if (window.L) return Promise.resolve(window.L);
+    if (leaflet) return leaflet;
+    leaflet = new Promise((ok, fail) => {
+      const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "/app/static/vendor/leaflet.css?v=" + VER; document.head.appendChild(css);
+      const js = document.createElement("script"); js.src = "/app/static/vendor/leaflet.js?v=" + VER;
+      js.onload = () => ok(window.L); js.onerror = () => { leaflet = null; fail(new Error("The map couldn't load.")); };
+      document.head.appendChild(js);
+    });
+    return leaflet;
+  }
+  // Put the map called `key` where #slotId is. The same map (and its tiles) is reused when the page re-renders.
+  async function mountMap(slotId, key, center, zoom) {
+    const L = await loadLeaflet();
+    const slot = document.getElementById(slotId);
+    if (!slot) return null;
+    let m = maps[key];
+    if (!m) {
+      const el = document.createElement("div"); el.className = "map";
+      slot.replaceWith(el);
+      m = maps[key] = { el, marks: {}, moved: false };
+      m.map = L.map(el, { zoomControl: false }).setView(center || JIMMA, zoom || 14);
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(m.map);
+      L.control.zoom({ position: "bottomright" }).addTo(m.map);
+      m.map.on("dragstart zoomstart", (e) => { if (e.originalEvent || e.type === "dragstart") m.moved = true; });
+    } else {
+      slot.replaceWith(m.el);
+      m.map.invalidateSize();
+    }
+    setTimeout(() => m.map.invalidateSize(), 60);
+    return m;
+  }
+  function mark(m, id, ll, kind, html, label) {
+    const L = window.L;
+    const key = kind + ":" + html + ":" + (label || "");
+    const icon = () => L.divIcon({ className: "mk mk-" + kind, html: '<span class="mk-dot">' + html + "</span>" + (label ? '<span class="mk-label">' + esc(label) + "</span>" : ""), iconSize: [40, 40], iconAnchor: [20, 20] });
+    let x = m.marks[id];
+    if (!x) { x = m.marks[id] = L.marker(ll, { icon: icon(), keyboard: false }).addTo(m.map); x._k = key; }
+    else { x.setLatLng(ll); if (x._k !== key) { x.setIcon(icon()); x._k = key; } }
+    x._seen = true;
+    return x;
+  }
+  function sweep(m) { for (const id of Object.keys(m.marks)) { if (!m.marks[id]._seen) { m.marks[id].remove(); delete m.marks[id]; } else m.marks[id]._seen = false; } }
+  function fit(m, points, force) {
+    if ((m.moved && !force) || !points.length) return;
+    if (points.length === 1) m.map.setView(points[0], 16);
+    else m.map.fitBounds(points, { padding: [46, 46], maxZoom: 17 });
+  }
+  function kmText(km) { return km < 1 ? Math.round(km * 1000 / 10) * 10 + " m" : km.toFixed(1) + " km"; }
+  function distKm(a, b) {
+    const r = (x) => x * Math.PI / 180, dLat = r(b[0] - a[0]), dLon = r(b[1] - a[1]);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(r(a[0])) * Math.cos(r(b[0])) * Math.sin(dLon / 2) ** 2;
+    return 6371 * 2 * Math.asin(Math.sqrt(h));
+  }
+  // Where is this phone? Telegram's own location access first (Bot API 8), then the browser's.
+  function locate() {
+    return new Promise((ok, fail) => {
+      const lm = tg && tg.LocationManager;
+      const viaBrowser = () => {
+        if (!navigator.geolocation) return fail(new Error("Location isn't available on this phone."));
+        navigator.geolocation.getCurrentPosition((p) => ok({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy, heading: p.coords.heading }),
+          (e) => fail(new Error(e.code === 1 ? "Please allow location access for Telegram." : "Couldn't find your location. Try again outside.")), { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 });
+      };
+      if (!lm || !tg.isVersionAtLeast || !tg.isVersionAtLeast("8.0")) return viaBrowser();
+      const ask = () => {
+        if (!lm.isLocationAvailable) return viaBrowser();
+        lm.getLocation((d) => {
+          if (d) return ok({ lat: d.latitude, lon: d.longitude, accuracy: d.horizontal_accuracy, heading: d.course });
+          if (lm.isAccessRequested && !lm.isAccessGranted) {
+            fail(new Error("Location is off for this app. Turn it on in the settings that just opened, then try again."));
+            try { lm.openSettings(); } catch (e) {}
+          } else viaBrowser();
+        });
+      };
+      if (lm.isInited) ask(); else lm.init(ask);
+    });
+  }
+  const shopPoint = () => (M && M.restaurant.location ? [M.restaurant.location.lat, M.restaurant.location.lon] : null);
 
   // ---------------- API ----------------
   async function api(path, body) {
@@ -170,13 +254,30 @@
     const stepper = rejected ? '<div class="card"><p style="margin:0">😔 Sorry, the restaurant couldn\'t take this order. ' + (o.paid || (o.payment || "").startsWith("transfer") ? "Your payment will be refunded. " : "") + "Please call us.</p></div>" :
       '<div class="card steps">' + steps.map((st, n) => '<div class="step' + (n < at ? " past" : n === at ? " now" : "") + '"><i></i><div><b>' + esc(names[st]) + "</b>" +
         (times[st] && n <= at ? "<small>" + clock(times[st]) + "</small>" : n === at + 1 && st === "ready" && o.eta && o.accepted ? "<small>around " + clock(o.accepted + o.eta * 60) + "</small>" : "") + "</div></div>").join("") + "</div>";
+    const out = o.status === "out_for_delivery";
+    const showMap = !rejected && o.fulfillment === "delivery" && (out || o.status === "ready") && (o.lat != null || o.rider_pos);
+    const trip = o.trip && o.trip.km != null ? '<div class="trip"><b>' + kmText(o.trip.km) + "</b> away · about <b>" + o.trip.min + " min</b></div>" :
+      out ? '<div class="trip muted">Waiting for the rider\'s location…</div>' : "";
+    const mapCard = showMap ? '<div class="card map-card"><div id="track-slot" class="map-slot tall"></div>' + trip + "</div>" : "";
     const rider = o.status === "out_for_delivery" && o.rider_name ? '<div class="card rider-card"><div class="av">🛵</div><div class="t"><small>YOUR RIDER</small><b>' + esc(o.rider_name) + "</b></div>" +
       (o.rider_phone ? '<a class="call" href="tel:' + esc(o.rider_phone) + '">📞 CALL</a>' : "") + "</div>" : "";
     $("#app").innerHTML = pageHead("Order " + o.code) +
       '<div class="track-hero"><div class="kicker">' + esc(rejected ? "Cancelled" : stepLabel(o)) + '</div><h1 class="display">' + esc(liveHint(o) || (o.status === "delivered" ? "Enjoy your meal!" : "")) + "</h1></div>" +
-      rider + stepper +
+      rider + mapCard + stepper +
       '<div class="card receipt"><h3>' + (o.fulfillment === "pickup" ? "Pickup" : "Delivery") + " order</h3>" + o.lines.map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.name) +
         "</span><span>" + money(l.total) + "</span></div>").join("") + '<div class="sum total"><span>Total</span><b>' + money(o.total) + "</b></div></div></div>";
+    if (showMap) drawTrack(o).catch(() => {});
+  }
+  async function drawTrack(o) {
+    const m = await mountMap("track-slot", "track:" + o.id);
+    if (!m) return;
+    const pts = [];
+    const shop = o.shop ? [o.shop.lat, o.shop.lon] : null;
+    if (shop) { mark(m, "shop", shop, "shop", '<img src="/assets/logo.png" alt="">'); pts.push(shop); }
+    if (o.lat != null) { mark(m, "home", [o.lat, o.lon], "home", "🏠", "You"); pts.push([o.lat, o.lon]); }
+    if (o.rider_pos) { mark(m, "rider", [o.rider_pos.lat, o.rider_pos.lon], "rider", "🛵", (o.rider_name || "Rider").split(" ")[0]); pts.push([o.rider_pos.lat, o.rider_pos.lon]); }
+    sweep(m);
+    fit(m, o.rider_pos ? pts.filter((p) => p !== shop) : pts);
   }
 
   function cartBar() {
@@ -278,7 +379,7 @@
       '<div class="card"><h3>Notes for the kitchen</h3><textarea class="field" id="notes" rows="2" placeholder="e.g. no onions, extra spicy">' + esc(form.notes) + "</textarea></div>" +
       '<div class="card"><h3>How do you want it?</h3><div class="seg" style="margin-top:0"><button data-ful="delivery" class="' + (f === "delivery" ? "on" : "") + '">🛵 Delivery<small>' +
       (M.restaurant.delivery_fee ? money(M.restaurant.delivery_fee) : "FREE") + '</small></button><button data-ful="pickup" class="' + (f === "pickup" ? "on" : "") + '">🏠 Pickup<small>' + esc(M.restaurant.address || "AT THE SHOP") + "</small></button></div>" +
-      (f === "delivery" ? '<textarea class="field" id="address" rows="2" style="margin-top:10px" placeholder="Where should we deliver? (area, street, landmark)">' + esc(form.address) + "</textarea>" : "") +
+      (f === "delivery" ? pinCard() + '<textarea class="field" id="address" rows="2" style="margin-top:8px" placeholder="' + (form.lat != null ? "Landmarks for the rider: gate colour, building, floor" : "Where should we deliver? (area, street, landmark)") + '">' + esc(form.address) + "</textarea>" : "") +
       '<input class="field" id="phone" inputmode="tel" style="margin-top:8px" placeholder="Phone number' + (f === "delivery" ? " for the rider" : " (optional)") + '" value="' + esc(form.phone) + '">' +
       (canContact ? '<button class="linkbtn" id="share-phone">📱 Use my Telegram number</button>' : "") + "</div>" +
       '<div class="card"><h3>Payment</h3>' + pays.map((p) => '<button class="pay' + (p.id === form.payment ? " on" : "") + '" data-pay="' + p.id + '"><span class="ic">' + p.ic +
@@ -290,6 +391,36 @@
     ["notes", "address", "phone"].forEach((k) => { const el = $("#" + k); if (el) el.addEventListener("input", () => { form[k] = el.value; save(); }); });
   }
 
+  function pinCard() {
+    const on = form.lat != null;
+    const shop = shopPoint();
+    const km = on && shop ? distKm(shop, [form.lat, form.lon]) : null;
+    return '<button class="pin-card' + (on ? " on" : "") + '" id="pin-open"><span class="pin-ic">📍</span><span class="t"><b>' + (on ? "Pinned on the map ✓" : "Pin your door on the map") + "</b><small>" +
+      (on ? (km != null ? kmText(km) + " from us · " : "") + "tap to change" : "The rider comes straight to you, no calls needed") + '</small></span><span class="arr">' + (on ? "EDIT" : "PIN") + "</span></button>";
+  }
+  async function openPicker() {
+    const start = form.lat != null ? [form.lat, form.lon] : shopPoint() || JIMMA;
+    $("#sheet").innerHTML = '<div class="grab"></div><h3 class="display picker-h">Where should we deliver?</h3><p class="hint" style="margin:2px 0 10px">Move the map so the pin sits on your door.</p>' +
+      '<div class="picker"><div id="picker-slot" class="map-slot"></div><div class="center-pin"><span>📍</span></div><button class="locate" id="pin-me">◎ My location</button></div>' +
+      '<div class="err" id="pin-err" hidden></div><button class="btn block" id="pin-ok" style="margin-top:14px">CONFIRM THIS SPOT <i>✓</i></button>';
+    $("#sheet").hidden = false; $("#sheet-backdrop").hidden = false; sheetItem = { picker: true }; syncBack();
+    try {
+      const m = await mountMap("picker-slot", "picker", start, form.lat != null ? 17 : 15);
+      if (m) m.map.setView(start, form.lat != null ? 17 : 15);
+      if (form.lat == null) findMe(false);
+    } catch (e) { const er = $("#pin-err"); er.textContent = e.message; er.hidden = false; }
+  }
+  async function findMe(loud) {
+    const btn = $("#pin-me"); if (btn) btn.textContent = "◎ Finding you…";
+    try {
+      const p = await locate();
+      const m = maps.picker;
+      if (m && $("#pin-ok")) m.map.setView([p.lat, p.lon], 17);
+      haptic("light");
+    } catch (e) { if (loud) toast(e.message); }
+    const b2 = $("#pin-me"); if (b2) b2.textContent = "◎ My location";
+  }
+
   function pageHead(title) {
     return '<div class="page"><div class="page-head"><button class="back" data-go="menu">←</button><h1 class="display">' + esc(title) + "</h1></div>";
   }
@@ -299,11 +430,11 @@
     const err = $("#err");
     const fail = (m) => { err.textContent = m; err.hidden = false; err.scrollIntoView({ behavior: "smooth", block: "center" }); haptic("heavy"); };
     if (!initData) return fail("Open this from the GREEN HOUSE bot in Telegram to place an order.");
-    if (form.fulfillment === "delivery" && !form.address.trim()) return fail("Please tell us where to deliver.");
+    if (form.fulfillment === "delivery" && !form.address.trim() && form.lat == null) return fail("Please pin your door on the map, or tell us where to deliver.");
     if (form.fulfillment === "delivery" && form.phone.replace(/\D/g, "").length < 9) return fail("Please add a phone number the rider can call.");
     placing = true; renderCart();
     try {
-      const res = await api("/api/order", { cart, fulfillment: form.fulfillment, address: form.address, phone: form.phone, notes: form.notes, payment: form.payment });
+      const res = await api("/api/order", { cart, fulfillment: form.fulfillment, address: form.address, phone: form.phone, notes: form.notes, payment: form.payment, lat: form.lat, lon: form.lon });
       if (res.next === "invoice" && tg && tg.openInvoice) {
         tg.openInvoice(res.invoice_url, (status) => {
           placing = false;
@@ -352,7 +483,7 @@
     clearInterval(trackTimer); trackTimer = null;
     if (window.GHStaff) window.GHStaff.stop();
     if (v === "staff" && window.GHStaff) { window.GHStaff.open(me.role); syncBack(); return; }
-    if (v === "track") { renderTrack(); loadLive(); trackTimer = setInterval(loadLive, 8000); }
+    if (v === "track") { renderTrack(); loadLive(); trackTimer = setInterval(loadLive, 5000); }
     else if (v === "cart") renderCart(); else { view = "menu"; renderMenu(); }
     window.scrollTo(0, 0);
     syncBack();
@@ -395,6 +526,13 @@
     if (d.pay) { form.payment = d.pay; save(); haptic("light"); return renderCart(); }
     if (d.copy) { try { await navigator.clipboard.writeText(d.copy); } catch (err) {} toast("Copied " + d.copy); return; }
     if (t.id === "place") return placeOrder();
+    if (t.id === "pin-open") return openPicker();
+    if (t.id === "pin-me") return findMe(true);
+    if (t.id === "pin-ok" && maps.picker) {
+      const c = maps.picker.map.getCenter();
+      form.lat = Math.round(c.lat * 1e6) / 1e6; form.lon = Math.round(c.lng * 1e6) / 1e6; save();
+      closeSheet(); haptic("ok"); renderCart(); return;
+    }
     if (t.id === "to-chat") { if (tg) tg.close(); else go("menu"); return; }
     if (t.id === "share-phone") {
       tg.requestContact((ok, res) => {
@@ -435,6 +573,7 @@
       me = { role: r.role, open: r.open !== false };
       if (!form.phone && r.phone) form.phone = r.phone;
       if (!form.address && r.address) form.address = r.address;
+      if (form.lat == null && r.pin) { form.lat = r.pin.lat; form.lon = r.pin.lon; }
       save();
     } catch (e) {}
     if (wantStaff && me.role) return go("staff");
@@ -444,6 +583,7 @@
   }
   // shared with staff.js
   window.GH = { tg, initData, $, esc, api, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack,
+    mountMap, mark, sweep, fit, locate, kmText, distKm, JIMMA, maps: () => maps,
     setView: (v) => { view = v; }, setSheet: (html) => { $("#sheet").innerHTML = html; $("#sheet").hidden = false; $("#sheet-backdrop").hidden = false; },
     closeSheet: () => { $("#sheet").hidden = true; $("#sheet-backdrop").hidden = true; },
     refreshMenu: async () => { M = await api("/api/menu"); items = Object.fromEntries(M.items.map((i) => [i.id, i])); me.open = M.open !== false; } };

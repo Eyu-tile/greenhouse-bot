@@ -58,7 +58,7 @@ from db import Order, Session, Store
 from menu import Menu, load_restaurant
 from menu_source import MenuSource
 from screens import Screen
-from staff import StaffMixin
+from staff import StaffMixin, pin_from_address, valid_point
 
 log = logging.getLogger("greenhouse-bot")
 
@@ -465,6 +465,7 @@ class RestaurantBot(StaffMixin):
         subtotal = self.menu.subtotal(s.cart)
         fee = self.menu.restaurant.delivery_fee if delivery else 0
         order = self.store.create_order(s, self.menu.restaurant.order_prefix, subtotal, fee, payment, paid)
+        order = self.pin_order(order)
         if receipt is not None:
             file_id = (receipt.photo[-1].file_id if receipt.photo else
                        receipt.document.file_id if receipt.document else "")
@@ -494,8 +495,11 @@ class RestaurantBot(StaffMixin):
             raise ValueError("Please choose delivery or pickup.")
         address = str(data.get("address") or "").strip()[:300]
         phone = str(data.get("phone") or "").strip()[:30]
-        if fulfillment == "delivery" and not address:
-            raise ValueError("Please tell us where to deliver.")
+        pin = valid_point(data.get("lat"), data.get("lon")) if fulfillment == "delivery" else None
+        if fulfillment == "delivery" and not address and not pin:
+            raise ValueError("Please tell us where to deliver, or pin it on the map.")
+        if pin:  # kept in the address like a location shared in the chat, so every payment path keeps it
+            address = (address or "Pinned on the map") + f" · 📍 https://maps.google.com/?q={pin[0]:.6f},{pin[1]:.6f}"
         if fulfillment == "delivery" and len(re.sub(r"\D", "", phone)) < 9:
             raise ValueError("Please add a phone number the rider can call.")
         method = str(data.get("payment") or "")
@@ -514,8 +518,8 @@ class RestaurantBot(StaffMixin):
         ctx = self.ctx
 
         if method == "cash" and m.restaurant.cash:
-            order = self.store.create_order(s, m.restaurant.order_prefix, m.subtotal(cart),
-                                            total - m.subtotal(cart), "cash", False)
+            order = self.pin_order(self.store.create_order(s, m.restaurant.order_prefix, m.subtotal(cart),
+                                                           total - m.subtotal(cart), "cash", False))
             s.reset_order()
             self.store.save_session(s)
             await self.send(ctx, s.chat_id, screens.confirmed(m, order))
@@ -542,6 +546,11 @@ class RestaurantBot(StaffMixin):
                 currency=self.cfg.currency_code, prices=prices)
             return {"ok": True, "next": "invoice", "invoice_url": link, "total": total}
         raise ValueError("Please choose how you'd like to pay.")
+
+    def pin_order(self, order: Order) -> Order:
+        """Save the customer's map spot on a delivery order, if they shared one."""
+        pin = pin_from_address(order.address) if order.is_delivery else None
+        return self.store.update_order(order.id, lat=pin[0], lon=pin[1]) if pin else order
 
     @property
     def ctx(self) -> Ctx:
@@ -638,6 +647,10 @@ class RestaurantBot(StaffMixin):
         # Otherwise the AI answered a question; the reply above is enough.
 
     async def on_location(self, update: Update, ctx: Ctx) -> None:
+        if await self.on_rider_location(update, ctx):
+            return
+        if update.edited_message:  # a customer's live location moving: the first one is enough
+            return
         s = self.session(update)
         if s.human_mode:
             return await self.relay_to_staff(update, ctx, s)

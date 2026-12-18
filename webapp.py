@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import time
 from pathlib import Path
 from urllib.parse import parse_qsl
@@ -90,7 +91,8 @@ def menu_payload(bot) -> dict:
     return {
         "open": bot.shop_open,
         "restaurant": {
-            "name": r.name, "tagline": r.tagline, "subtitle": r.subtitle, "currency": r.currency,
+            "name": r.name, "tagline": r.tagline,
+            "location": ({"lat": bot.shop_location[0], "lon": bot.shop_location[1]} if bot.shop_location else None), "subtitle": r.subtitle, "currency": r.currency,
             "address": r.address, "hours": r.hours, "phones": r.phones,
             "delivery_fee": r.delivery_fee, "prep_times": list(r.prep_times), "delivery_note": r.delivery_note, "links": r.links,
         },
@@ -113,8 +115,9 @@ def menu_payload(bot) -> dict:
 
 def _version() -> str:
     h = hashlib.sha1()
-    for p in sorted(WEBAPP_DIR.glob("*")):
-        h.update(p.read_bytes())
+    for p in sorted(WEBAPP_DIR.rglob("*")):
+        if p.is_file():
+            h.update(p.read_bytes())
     return h.hexdigest()[:10]
 
 
@@ -123,7 +126,7 @@ def routes(app) -> list:
     from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
     from telegram.error import TelegramError
 
-    from staff import ADMIN, OWNER, ActionError
+    from staff import ADMIN, OWNER, ActionError, pin_from_address, valid_point
     from starlette.routing import Mount, Route
     from starlette.staticfiles import StaticFiles
 
@@ -155,8 +158,13 @@ def routes(app) -> list:
         role = bot.role_of(user["id"])
         if role == OWNER and bot.store.staff_member(user["id"]) is None:  # so the team list shows their name
             bot.store.add_staff(user["id"], OWNER, _full_name(user), user.get("username", ""))
-        return JSONResponse({"name": user.get("first_name", ""), "phone": s.phone,
-                             "address": s.address or s.last_address, "role": role,
+        address = s.address or s.last_address
+        pin = pin_from_address(address)
+        address = re.sub(r"\s*(·\s*)?📍\s*https://maps\.google\.com/\?q=[-\d.,]+", "", address).strip()
+        if address in ("Pinned on the map", "📍"):
+            address = ""
+        return JSONResponse({"name": user.get("first_name", ""), "phone": s.phone, "address": address,
+                             "pin": {"lat": pin[0], "lon": pin[1]} if pin else None, "role": role,
                              "open": bot.shop_open})
 
     async def order(request: Request):
@@ -255,13 +263,36 @@ def routes(app) -> list:
         _, _, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
+        if body.get("shop_location"):
+            point = valid_point(*(list(body["shop_location"]) + [None, None])[:2])
+            if not point:
+                return JSONResponse({"error": "That location doesn't look right."}, 400)
+            bot.store.set_setting("shop_location", f"{point[0]},{point[1]}")
         if "open" in body:
             bot.store.set_setting("shop_open", "1" if body["open"] else "0")
         if body.get("item"):
             if not bot.menu.item(str(body["item"])):
                 return JSONResponse({"error": "No such dish."}, 404)
             bot.set_sold_out(str(body["item"]), bool(body.get("sold_out")))
-        return JSONResponse({"open": bot.shop_open, "sold_out": sorted(bot.sold_out)})
+        shop = bot.shop_location
+        return JSONResponse({"open": bot.shop_open, "sold_out": sorted(bot.sold_out),
+                             "shop": {"lat": shop[0], "lon": shop[1]} if shop else None})
+
+    async def location(request: Request):
+        """A rider's phone reporting where it is, while the app is open."""
+        user, role, body, err = await _staff(request)
+        if err:
+            return err
+        point = valid_point(body.get("lat"), body.get("lon"))
+        if not point:
+            return JSONResponse({"error": "Bad location."}, 400)
+        def num(k):
+            try:
+                return float(body[k]) if body.get(k) is not None else None
+            except (TypeError, ValueError):
+                return None
+        bot.store.set_rider_location(user["id"], *point, accuracy=num("accuracy"), heading=num("heading"), source="app")
+        return JSONResponse({"ok": True})
 
     async def profile(request: Request):
         user, role, body, err = await _staff(request)
@@ -292,6 +323,7 @@ def routes(app) -> list:
         Route("/api/staff/remove", remove, methods=["POST"]),
         Route("/api/staff/menu", shop, methods=["POST"]),
         Route("/api/staff/profile", profile, methods=["POST"]),
+        Route("/api/staff/location", location, methods=["POST"]),
     ]
 
 

@@ -19,6 +19,8 @@
   let lastSig = "";
   let lastNew = -1;
   let busy = false;
+  // rider GPS while the app is open
+  let watchId = null, pollId = null, lastSent = 0, lastFix = null, gpsError = "";
 
   const MANAGER = () => role === "owner" || role === "admin";
   const ROLE_LABEL = { owner: "Owner", admin: "Admin", kitchen: "Kitchen", rider: "Rider" };
@@ -39,7 +41,14 @@
     const m = /https:\/\/maps\.google\.com\/\?q=[-\d.,]+/.exec(address || "");
     return m ? m[0] : "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent((address || "") + ", Jimma");
   }
-  function cleanAddress(a) { return (a || "").replace(/📍\s*https:\/\/maps\.google\.com\/\?q=[-\d.,]+/, "📍 Pinned location"); }
+  // turn-by-turn in the Google Maps app (a plain link: free, no key needed)
+  function navLink(o) {
+    return o.lat != null ? "https://www.google.com/maps/dir/?api=1&destination=" + o.lat + "," + o.lon + "&travelmode=driving" : mapLink(o.address);
+  }
+  function cleanAddress(a) {
+    const t = (a || "").replace(/\s*(·\s*)?📍\s*https:\/\/maps\.google\.com\/\?q=[-\d.,]+/, "").trim();
+    return t && t !== "Pinned on the map" ? t : "Pinned on the map";
+  }
   function phoneLink(p, label) { return p ? '<a class="call" href="tel:' + esc(p.replace(/\s/g, "")) + '">' + (label || "📞 " + esc(p)) + "</a>" : ""; }
   function payLine(o) {
     if (o.payment === "cash") return '<span class="pay-tag cash">💵 Cash · collect ' + money(o.total) + "</span>";
@@ -102,7 +111,7 @@
     if (G._view !== "staff") return;
     const active = document.activeElement;
     if (fromPoll && active && (active.tagName === "SELECT" || (active.tagName === "INPUT" && active.closest("#staff-body")))) return; // don't yank it while someone types or picks
-    const tabs = MANAGER() ? [["orders", "Orders"], ["menu", "Menu"], ["team", "Team"]] : [];
+    const tabs = MANAGER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team"]] : [];
     $("#app").innerHTML =
       '<div class="top staff-top"><div class="brand"><img src="/assets/logo.png" alt="">STAFF</div><div class="top-r">' +
       '<span class="role-pill">' + esc(ROLE_LABEL[role] || role) + "</span>" +
@@ -110,10 +119,16 @@
       '<button class="cart-pill" data-go="menu" title="Customer menu">🍔</button></div></div>' +
       (tabs.length ? '<div class="seg staff-tabs">' + tabs.map(([id, t]) => '<button data-tab="' + id + '" class="' + (tab === id ? "on" : "") + '">' + t + "</button>").join("") + "</div>" : "") +
       '<div id="staff-body">' + (B ? body() : '<div class="empty">Loading…</div>') + "</div>";
+    if (B) afterPaint();
+  }
+  function afterPaint() {
+    if (MANAGER() && tab === "map") drawFleet().catch(() => {});
+    if (role === "rider" && document.getElementById("rider-slot")) drawRider().catch(() => {});
   }
   function body() {
     if (role === "kitchen") return kitchen();
     if (role === "rider") return rider();
+    if (tab === "map") return mapTab();
     if (tab === "menu") return menuTab();
     if (tab === "team") return teamTab();
     return board();
@@ -161,7 +176,8 @@
       '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
       itemsHtml(o) +
       '<div class="oc-meta"><div>👤 ' + esc(o.customer || "Customer") + " " + phoneLink(o.phone) + "</div>" +
-      (o.fulfillment === "delivery" ? '<div>📍 ' + esc(cleanAddress(o.address)) + ' <a class="mini" href="' + esc(mapLink(o.address)) + '" data-open>Map</a></div>' : "") +
+      (o.fulfillment === "delivery" ? '<div>📍 ' + esc(cleanAddress(o.address)) + (o.km_from_shop != null ? ' <span class="muted">· ' + o.km_from_shop + " km</span>" : "") +
+        ' <a class="mini" href="' + esc(navLink(o)) + '" data-open>' + (o.lat != null ? "Pin" : "Map") + "</a></div>" : "") +
       "<div>" + payLine(o) + "</div>" + (o.status === "accepted" ? "<div>" + timerHtml(o) + "</div>" : "") + "</div>" +
       riderPicker(o) +
       (actions ? '<div class="oc-act">' + actions + "</div>" : "") +
@@ -187,7 +203,13 @@
     const mine = B.orders.filter((o) => o.rider_id && o.status !== "delivered");  // the server only sends me mine
     const open = B.orders.filter((o) => !o.rider_id);
     const doneToday = B.stats || {};
-    return '<div class="stats"><div><small>DELIVERED TODAY</small><b>' + (doneToday.delivered || 0) + "</b></div><div><small>CASH COLLECTED</small><b>" + money(doneToday.cash || 0) + "</b></div></div>" +
+    const onRoad = mine.some((o) => o.status === "out_for_delivery");
+    if (onRoad && !sharing() && !gpsError) startGps();                // heading out: share automatically
+    if (!mine.length && sharing() && !localStorage.getItem("gh_gps_keep")) stopGps();  // nothing left to deliver
+    const pinned = mine.filter((o) => o.lat != null);
+    return gpsCard(mine.length > 0) +
+      (pinned.length ? '<div class="card map-card"><div id="rider-slot" class="map-slot"></div></div>' : "") +
+      '<div class="stats"><div><small>DELIVERED TODAY</small><b>' + (doneToday.delivered || 0) + "</b></div><div><small>CASH COLLECTED</small><b>" + money(doneToday.cash || 0) + "</b></div></div>" +
       (B.phone ? "" : '<div class="card"><h3>Your phone number</h3><p class="hint" style="margin:0 0 8px">Customers see it when you\'re on the way.</p><input class="field" id="my-phone" inputmode="tel" placeholder="09…"><button class="btn block sm" style="margin-top:10px" data-savephone>SAVE <i>✓</i></button></div>') +
       '<div class="sub-h">MY DELIVERIES</div>' +
       (mine.length ? mine.map((o) => riderCard(o, true)).join("") : '<div class="empty">No deliveries yet. Take one below.</div>') +
@@ -203,11 +225,101 @@
     return '<div class="oc rider-job' + (mine ? " mine" : "") + '">' +
       '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
       '<div class="addr-big">📍 ' + esc(cleanAddress(o.address)) + "</div>" +
-      '<div class="rj-btns"><a class="mini" href="' + esc(mapLink(o.address)) + '" data-open>🗺 Map</a>' + phoneLink(o.phone, "📞 Call " + esc((o.customer || "customer").split(" ")[0])) + "</div>" +
+      (o.km_from_me != null ? '<div class="hint">' + G.kmText(o.km_from_me) + " from you</div>" : "") +
+      '<div class="rj-btns"><a class="mini nav" href="' + esc(navLink(o)) + '" data-open>🧭 ' + (o.lat != null ? "Navigate" : "Find on map") + "</a>" + phoneLink(o.phone, "📞 Call " + esc((o.customer || "customer").split(" ")[0])) + "</div>" +
       '<div class="oc-meta"><div>' + (o.payment === "cash" ? '<span class="pay-tag cash">💵 Collect ' + money(o.total) + "</span>" : '<span class="pay-tag ok">Paid ✓ nothing to collect</span>') + "</div></div>" +
       '<div class="oc-items small">' + o.lines.map((l) => l.qty + "× " + esc(l.name)).join(", ") + "</div>" +
       (o.notes ? '<div class="oc-notes">⚠ ' + esc(o.notes.toUpperCase()) + "</div>" : "") +
       '<div class="oc-act">' + action + "</div></div>";
+  }
+
+  // ---------------- managers: live map ----------------
+  function seen(t) { const s = Math.round(B.now - t); return s < 60 ? s + "s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; }
+  function mapTab() {
+    const riders = B.riders || [];
+    const jobs = B.orders.filter((o) => o.fulfillment === "delivery" && ["accepted", "ready", "out_for_delivery"].includes(o.status));
+    const unpinned = jobs.filter((o) => o.lat == null).length;
+    return '<div class="card map-card"><div id="fleet-slot" class="map-slot tall"></div>' +
+      '<div class="legend"><span><i class="lg rider"></i>Rider</span><span><i class="lg out"></i>On the way</span><span><i class="lg wait"></i>Cooking / ready</span><span><i class="lg shop"></i>Shop</span></div></div>' +
+      (B.shop ? "" : '<div class="closed">📍 Set the shop\'s location so distances and the customer map start from it.</div>') +
+      '<div class="card"><h3>Shop location</h3><div class="rj-btns" style="margin-top:0"><button class="mini" data-setshop="me">📍 I\'m at the shop: use my location</button><button class="mini" data-setshop="center">⌖ Use the map centre</button></div></div>' +
+      '<div class="sub-h">RIDERS · ' + riders.length + "</div>" +
+      (riders.length ? '<div class="card list">' + riders.map((r) => '<div class="li"><span><b>' + esc(r.name) + '</b><br><small class="muted">' +
+        (r.busy ? r.busy + " active job" + (r.busy > 1 ? "s" : "") : "free") + " · " + (r.pos ? "📍 " + seen(r.pos.at) : "location off") + "</small></span>" +
+        (r.pos ? '<button class="mini" data-focus="' + r.id + '">Show</button>' : "") + phoneLink(r.phone, "📞") + "</div>").join("") + "</div>" :
+        '<div class="empty">No riders yet. Invite one in Team.</div>') +
+      (unpinned ? '<p class="hint" style="margin:12px 18px">' + unpinned + " active deliver" + (unpinned > 1 ? "ies have" : "y has") + " no map pin (the customer typed the address).</p>" : "") +
+      '<div style="height:40px"></div>';
+  }
+  async function drawFleet() {
+    const m = await G.mountMap("fleet-slot", "fleet", B.shop ? [B.shop.lat, B.shop.lon] : G.JIMMA, 14);
+    if (!m) return;
+    const pts = [];
+    if (B.shop) { G.mark(m, "shop", [B.shop.lat, B.shop.lon], "shop", '<img src="/assets/logo.png" alt="">'); pts.push([B.shop.lat, B.shop.lon]); }
+    for (const o of B.orders) {
+      if (o.fulfillment !== "delivery" || o.lat == null || !["accepted", "ready", "out_for_delivery"].includes(o.status)) continue;
+      G.mark(m, "o" + o.id, [o.lat, o.lon], o.status === "out_for_delivery" ? "dest-out" : "dest", "🏠", o.code.replace(/^#\w+-/, "#"));
+      pts.push([o.lat, o.lon]);
+    }
+    for (const r of B.riders || []) {
+      if (!r.pos) continue;
+      const stale = B.now - r.pos.at > 15 * 60;
+      G.mark(m, "r" + r.id, [r.pos.lat, r.pos.lon], stale ? "rider stale" : "rider", "🛵", r.name.split(" ")[0]);
+      pts.push([r.pos.lat, r.pos.lon]);
+    }
+    G.sweep(m);
+    G.fit(m, pts);
+  }
+
+  // ---------------- rider: GPS ----------------
+  function sendFix(p) {
+    lastFix = p; gpsError = "";
+    const now = Date.now();
+    if (now - lastSent < 8000) return;
+    lastSent = now;
+    api("/api/staff/location", { lat: p.lat, lon: p.lon, accuracy: p.accuracy, heading: p.heading }).catch(() => {});
+    const el = document.getElementById("gps-state"); if (el) el.textContent = "Live · sent just now";
+  }
+  function startGps() {
+    if (watchId != null || pollId != null) return;
+    gpsError = "";
+    if (navigator.geolocation && navigator.geolocation.watchPosition) {
+      watchId = navigator.geolocation.watchPosition(
+        (p) => sendFix({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy, heading: p.coords.heading }),
+        (e) => {
+          if (e.code === 1) { stopGps(); gpsError = "Location is blocked. Allow it for Telegram in your phone settings."; lastSig = ""; paint(); }
+        }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+    } else {
+      const tick = () => G.locate().then(sendFix).catch((e) => { gpsError = e.message; });
+      tick(); pollId = setInterval(tick, 10000);
+    }
+    localStorage.setItem("gh_gps", "1");
+  }
+  function stopGps() {
+    if (watchId != null && navigator.geolocation) navigator.geolocation.clearWatch(watchId);
+    clearInterval(pollId); watchId = null; pollId = null;
+    localStorage.removeItem("gh_gps");
+  }
+  const sharing = () => watchId != null || pollId != null;
+  function gpsCard(active) {
+    const fresh = B.me && B.now - B.me.at < 120;
+    return '<div class="card gps' + (sharing() || fresh ? " on" : "") + '"><div class="row-between"><div><b>' + (sharing() ? "📡 Sharing my location" : fresh ? "📡 Location received" : "📍 Location is off") + "</b>" +
+      '<div class="hint" id="gps-state">' + esc(gpsError || (sharing() ? (lastFix ? "Live · ±" + Math.round(lastFix.accuracy || 0) + " m" : "Finding you…") : fresh ? "From Telegram live location · " + seen(B.me.at) :
+        active ? "Customers can't see you yet" : "Turn it on when you head out")) + "</div></div>" +
+      (sharing() ? '<button class="mini" data-gps="off">Stop</button>' : '<button class="btn sm" data-gps="on">SHARE <i>📍</i></button>') + "</div>" +
+      '<p class="hint" style="margin:8px 0 0">This works while the app is open. To keep sharing with the phone in your pocket, also send a <b>Live Location</b> in the bot chat (📎 → Location).</p></div>';
+  }
+  async function drawRider() {
+    const mine = B.orders.filter((o) => o.rider_id && o.status !== "delivered" && o.lat != null);
+    const m = await G.mountMap("rider-slot", "rider", B.me ? [B.me.lat, B.me.lon] : B.shop ? [B.shop.lat, B.shop.lon] : G.JIMMA, 14);
+    if (!m) return;
+    const pts = [];
+    if (B.shop) { G.mark(m, "shop", [B.shop.lat, B.shop.lon], "shop", '<img src="/assets/logo.png" alt="">'); pts.push([B.shop.lat, B.shop.lon]); }
+    for (const o of mine) { G.mark(m, "o" + o.id, [o.lat, o.lon], o.status === "out_for_delivery" ? "dest-out" : "dest", "🏠", (o.customer || "").split(" ")[0]); pts.push([o.lat, o.lon]); }
+    const me = lastFix || B.me;
+    if (me) { G.mark(m, "me", [me.lat, me.lon], "rider", "🛵", "Me"); pts.push([me.lat, me.lon]); }
+    G.sweep(m);
+    G.fit(m, pts);
   }
 
   // ---------------- managers: menu (sold out, open/closed) ----------------
@@ -289,6 +401,25 @@
       });
     }
     if (d.receipt) return showReceipt(Number(d.receipt));
+    if (d.gps) { if (d.gps === "on") { startGps(); localStorage.setItem("gh_gps_keep", "1"); } else { stopGps(); localStorage.removeItem("gh_gps_keep"); } lastSig = ""; paint(); return; }
+    if (d.focus) {
+      const r = (B.riders || []).find((x) => String(x.id) === d.focus);
+      const m = G.maps().fleet;
+      if (r && r.pos && m) { m.moved = true; m.map.setView([r.pos.lat, r.pos.lon], 17); window.scrollTo({ top: 0, behavior: "smooth" }); }
+      return;
+    }
+    if (d.setshop) {
+      let p = null;
+      try {
+        if (d.setshop === "me") p = await G.locate();
+        else { const fm = G.maps().fleet; p = fm ? { lat: fm.map.getCenter().lat, lon: fm.map.getCenter().lng } : null; }
+      } catch (err) { toast(err.message); return; }
+      if (!p) return;
+      return confirmThen("Save this as the shop's location?", async () => {
+        try { await api("/api/staff/menu", { shop_location: [p.lat, p.lon] }); toast("Shop location saved 📍"); G.refreshMenu().catch(() => {}); } catch (err) { toast(err.message); }
+        refresh(true);
+      });
+    }
     if (t.hasAttribute("data-savephone")) {
       const v = ($("#my-phone") || {}).value || "";
       try { await api("/api/staff/profile", { phone: v }); toast("Saved ✅"); } catch (err) { toast(err.message); return; }
@@ -337,7 +468,7 @@
       timer = setInterval(() => { if (!document.hidden) refresh(false); }, 8000);
       window.scrollTo(0, 0);
     },
-    stop() { clearInterval(timer); timer = null; G._view = null; },
+    stop() { clearInterval(timer); timer = null; G._view = null; stopGps(); },
     canGoBack() { return MANAGER() && tab !== "orders"; },
     back() { if (MANAGER() && tab !== "orders") { tab = "orders"; lastSig = ""; paint(); return true; } return false; },
   };

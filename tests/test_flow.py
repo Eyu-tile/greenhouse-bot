@@ -32,11 +32,11 @@ def fresh_test_database() -> str:
     if TEST_DATABASE_URL.startswith(("libsql://", "http")):
         from turso import Turso
         Turso(TEST_DATABASE_URL, os.getenv("TEST_DATABASE_TOKEN", "")).execute_many(
-            [(f"DROP TABLE IF EXISTS {t}", ()) for t in ("sessions", "orders", "support_links", "staff", "invites", "settings")])
+            [(f"DROP TABLE IF EXISTS {t}", ()) for t in ("sessions", "orders", "support_links", "staff", "invites", "settings", "rider_locations")])
     elif TEST_DATABASE_URL:
         import psycopg
         with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as c:
-            c.execute("DROP TABLE IF EXISTS sessions, orders, support_links, staff, invites, settings")
+            c.execute("DROP TABLE IF EXISTS sessions, orders, support_links, staff, invites, settings, rider_locations")
     return TEST_DATABASE_URL
 
 

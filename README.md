@@ -37,6 +37,19 @@ The bot also messages each person privately when something needs them: admins ge
 "Take" button. When a rider picks up the food, the customer gets the rider's name and phone number, and
 customers can follow their order live in the app.
 
+**Maps and live tracking** (free: OpenStreetMap through the Leaflet library, no Google key or card needed)
+
+- Customers pin their door on a map at checkout ("My location" finds them), or share a location in the chat.
+- When the rider sets off, the customer's tracker shows a live map: the rider's scooter moving towards
+  their house, the distance and about how many minutes are left.
+- Riders share their position two ways: from the app while it's open (it starts by itself when they head
+  out), and as a Telegram **Live Location** in the bot chat (📎 → Location → Share My Live Location), which
+  keeps updating with the phone in their pocket. The bot asks them for it when they pick up an order.
+- Riders get a **Navigate** button that opens turn-by-turn directions in Google Maps (a plain link, free).
+- Admins have a **Map** tab: every rider, every delivery, and the shop. Set the shop's location once there
+  ("I'm at the shop: use my location"), so distances start from it.
+- Customers only see a rider's position while that rider is bringing *their* order.
+
 **Setting up the team**
 
 1. Send `/myid` to the bot, put the number in `OWNER_IDS` (Render → Environment) and redeploy. You are now
@@ -164,7 +177,7 @@ One service running all month fits in Render's 750 free hours.
 | `restaurant.json` | Your details: phones, address, payments, drink suggestions |
 | `ai.py` | Understands typed messages (Claude, with a keyword fallback) |
 | `db.py`, `turso.py` | Carts, orders, ratings (SQLite file, Turso, or Postgres) |
-| `webapp.py`, `webapp/` | The Mini App and its API (`app.js` for customers, `staff.js` for the team) |
+| `webapp.py`, `webapp/` | The Mini App and its API (`app.js` for customers, `staff.js` for the team, `vendor/` the Leaflet map library) |
 | `cards.py` | Draws the designed dish cards |
 | `assets/` | Banner, covers, dish cut-outs, card template, fonts |
 

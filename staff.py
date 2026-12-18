@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import time
 from html import escape
 
@@ -47,6 +49,41 @@ ACTIONS = {
 }
 # the old staff-group button names
 GROUP_ACTIONS = {"acc": "accept", "rej": "reject", "ready": "ready", "out": "out", "done": "done"}
+
+
+# ---- maps ------------------------------------------------------------------
+FRESH_SECONDS = 15 * 60        # a rider position older than this isn't shown to customers
+TOWN_SPEED_KMH = 18            # a scooter in town, stops included
+ROAD_FACTOR = 1.3              # roads are longer than a straight line
+_PIN = re.compile(r"[?&]q=(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)")
+
+
+def valid_point(lat, lon) -> tuple[float, float] | None:
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0) or math.isnan(lat + lon):
+        return None
+    return round(lat, 6), round(lon, 6)
+
+
+def pin_from_address(address: str) -> tuple[float, float] | None:
+    """The spot from a location shared in the chat ("📍 https://maps.google.com/?q=7.67,36.83")."""
+    m = _PIN.search(address or "")
+    return valid_point(m.group(1), m.group(2)) if m else None
+
+
+def distance_km(a, b) -> float:
+    (lat1, lon1), (lat2, lon2) = a, b
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    h = (math.sin((p2 - p1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    return 6371 * 2 * math.asin(math.sqrt(h))
+
+
+def ride_minutes(km: float) -> int:
+    return max(1, round(km * ROAD_FACTOR / TOWN_SPEED_KMH * 60))
 
 
 class ActionError(ValueError):
@@ -95,6 +132,11 @@ class StaffMixin:
             return set(json.loads(self.store.get_setting("sold_out", "[]")))
         except ValueError:
             return set()
+
+    @property
+    def shop_location(self) -> tuple[float, float] | None:
+        lat, _, lon = self.store.get_setting("shop_location", "").partition(",")
+        return valid_point(lat, lon) if lon else None
 
     def set_sold_out(self, item_id: str, out: bool) -> None:
         ids = self.sold_out
@@ -233,6 +275,14 @@ class StaffMixin:
                               self.rider_job_buttons(o), skip=me)
         elif action == "ready":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🍔 <b>{o.code}</b> is ready for pickup.", skip=me)
+        if action == "out" and o.rider_id:
+            loc = self.store.rider_location(o.rider_id)
+            if not loc or loc.get("source") != "telegram" or time.time() - loc["at"] > 120:
+                await self.dm(ctx, [o.rider_id],
+                              f"🛵 <b>{o.code}</b>: on your way!\n\n📍 So the customer can follow you on the map, share "
+                              "your <b>live location</b> with me: tap 📎 → <b>Location</b> → <b>Share My Live Location</b> "
+                              "→ 1 hour. It keeps working while your phone is in your pocket.",
+                              self.staff_app_button("📋 Open my jobs"))
         elif action == "take":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🛵 {escape(o.rider_name)} took <b>{o.code}</b>.",
                           skip=me)
@@ -290,6 +340,48 @@ class StaffMixin:
                                           reply_markup=self.staff_app_button())
             except BadRequest:
                 pass
+
+    async def on_rider_location(self, update: Update, ctx) -> bool:
+        """A location from a rider (a live location keeps updating). True if it was handled here."""
+        msg = update.effective_message
+        user = update.effective_user
+        if not msg or not msg.location or not user or self.role_of(user.id) not in (RIDER, OWNER, ADMIN):
+            return False
+        if self.role_of(user.id) != RIDER and not self.active_jobs(user.id):
+            return False  # an owner or admin ordering for themselves
+        loc = msg.location
+        point = valid_point(loc.latitude, loc.longitude)
+        if point:
+            self.store.set_rider_location(user.id, *point, accuracy=loc.horizontal_accuracy, heading=loc.heading,
+                                          source="telegram" if loc.live_period else "telegram-once")
+        if update.message:  # the first message, not the updates of a live location
+            if loc.live_period:
+                await msg.reply_text("📍 Got it! Customers on your deliveries can follow you on the map until you "
+                                     "stop sharing.")
+            else:
+                await msg.reply_text("📍 Saved. For live tracking, share a <b>live</b> location instead: 📎 → Location "
+                                     "→ Share My Live Location.")
+        return True
+
+    def active_jobs(self, rider_id: int) -> list[Order]:
+        return [o for o in self.store.active_orders() if o.rider_id == rider_id]
+
+    def rider_position(self, rider_id: int | None, max_age: float = FRESH_SECONDS) -> dict | None:
+        loc = self.store.rider_location(rider_id) if rider_id else None
+        if not loc or time.time() - loc["at"] > max_age:
+            return None
+        return {"lat": loc["lat"], "lon": loc["lon"], "at": loc["at"], "heading": loc.get("heading"),
+                "accuracy": loc.get("accuracy")}
+
+    def trip(self, o: Order, rider_pos: dict | None) -> dict:
+        """Distance and minutes from the rider (or the shop) to the customer, when both are known."""
+        if o.lat is None or o.lon is None:
+            return {}
+        start = (rider_pos["lat"], rider_pos["lon"]) if rider_pos else self.shop_location
+        if not start:
+            return {}
+        km = distance_km(start, (o.lat, o.lon))
+        return {"km": round(km, 2), "min": ride_minutes(km)}
 
     def staff_name(self, user_id: int, fallback: str = "") -> str:
         member = self.store.staff_member(user_id)
@@ -363,7 +455,9 @@ class StaffMixin:
             return out
         out.update(customer=o.customer_name, user_id=o.user_id, address=o.address, phone=o.phone,
                    total=o.total, delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid,
-                   has_receipt=bool(o.receipt_file))
+                   has_receipt=bool(o.receipt_file), lat=o.lat, lon=o.lon)
+        if o.lat is not None and self.shop_location:
+            out["km_from_shop"] = round(distance_km(self.shop_location, (o.lat, o.lon)), 1)
         return out
 
     def day_start(self) -> float:
@@ -380,8 +474,10 @@ class StaffMixin:
             orders = [o for o in orders if o.status in (db.ACCEPTED, db.READY) or
                       (o.status in (db.OUT_FOR_DELIVERY, db.DELIVERED) and o.ready_at
                        and time.time() - o.ready_at < 3600)]
+        shop = self.shop_location
         data = {"role": role, "orders": [self.order_json(o, role) for o in orders],
-                "shop_open": self.shop_open, "now": time.time()}
+                "shop_open": self.shop_open, "now": time.time(),
+                "shop": {"lat": shop[0], "lon": shop[1]} if shop else None}
         good = [o for o in today if o.status != db.REJECTED]
         if role in MANAGERS:
             data["stats"] = {
@@ -389,9 +485,10 @@ class StaffMixin:
                 "cash_open": sum(o.total for o in good if o.payment == "cash" and o.status != db.DELIVERED),
                 "new": sum(1 for o in orders if o.status == db.NEW),
             }
-            data["riders"] = [{"id": m["user_id"], "name": m["name"] or "Rider",
+            data["riders"] = [{"id": m["user_id"], "name": m["name"] or "Rider", "phone": m.get("phone") or "",
                                "busy": sum(1 for o in orders if o.rider_id == m["user_id"]
-                                           and o.status in db.ACTIVE_STATUSES)}
+                                           and o.status in db.ACTIVE_STATUSES),
+                               "pos": self.rider_position(m["user_id"], max_age=6 * 3600)}
                               for m in self.team() if m["role"] == RIDER]
             data["sold_out"] = sorted(self.sold_out)
         if role == RIDER:
@@ -400,6 +497,13 @@ class StaffMixin:
                              "cash": sum(o.total for o in mine if o.payment == "cash")}
             member = self.store.staff_member(user_id)
             data["phone"] = (member or {}).get("phone", "")
+            me = self.rider_position(user_id, max_age=6 * 3600)
+            data["me"] = me
+            if me:
+                for j in data["orders"]:
+                    if j.get("lat") is not None:
+                        km = distance_km((me["lat"], me["lon"]), (j["lat"], j["lon"]))
+                        j["km_from_me"] = round(km, 1)
         return data
 
     def team_json(self, viewer_role: str) -> dict:
@@ -414,9 +518,14 @@ class StaffMixin:
             if o.status in (db.DELIVERED, db.REJECTED) and time.time() - (o.updated_at or o.created_at) > 3 * 3600:
                 continue
             j = self.order_json(o, KITCHEN)
-            j.update(total=o.total, payment=o.payment, paid=o.paid)
+            j.update(total=o.total, payment=o.payment, paid=o.paid, lat=o.lat, lon=o.lon)
+            shop = self.shop_location
+            j["shop"] = {"lat": shop[0], "lon": shop[1]} if shop else None
             if o.rider_id and o.status == db.OUT_FOR_DELIVERY:
                 member = self.store.staff_member(o.rider_id)
                 j["rider_phone"] = (member or {}).get("phone", "")
+                pos = self.rider_position(o.rider_id)  # only while it's on the way to this customer
+                j["rider_pos"] = pos
+                j["trip"] = self.trip(o, pos)
             out.append(j)
         return out
