@@ -1,0 +1,210 @@
+"""The team side: owner, admins, kitchen and riders working one order from the same Mini App."""
+from __future__ import annotations
+
+import httpx
+
+from bot import web_app
+from tests.test_flow import CUSTOMER, STAFF_CHAT, Harness
+from webapp import sign_init_data
+
+TOKEN = "123:TEST"
+OWNER = {"id": 5001, "is_bot": False, "first_name": "Biruk"}
+ADMIN = {"id": 5002, "is_bot": False, "first_name": "Sara"}
+COOK = {"id": 5003, "is_bot": False, "first_name": "Kebede"}
+RIDER = {"id": 5004, "is_bot": False, "first_name": "Dawit", "last_name": "T."}
+RIDER2 = {"id": 5005, "is_bot": False, "first_name": "Yonas"}
+STRANGER = {"id": 5009, "is_bot": False, "first_name": "Eve"}
+
+
+def team_harness(tmp_path, **kw) -> Harness:
+    return Harness(tmp_path, owner_ids=(OWNER["id"],), **kw)
+
+
+class Api:
+    def __init__(self, h: Harness):
+        self.h = h
+        self.c = httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app(h.app)), base_url="http://app")
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.c.aclose()
+
+    async def post(self, path: str, user: dict, **body) -> httpx.Response:
+        return await self.c.post(path, json={"initData": sign_init_data(user, TOKEN), **body})
+
+    async def ok(self, path: str, user: dict, **body) -> dict:
+        r = await self.post(path, user, **body)
+        assert r.status_code == 200, (path, r.status_code, r.text)
+        return r.json()
+
+    async def act(self, user: dict, order_id: int, action: str, **kw) -> httpx.Response:
+        return await self.post("/api/staff/action", user, id=order_id, action=action, **kw)
+
+
+async def join(h: Harness, api: Api, inviter: dict, user: dict, role: str) -> None:
+    link = (await api.ok("/api/staff/invite", inviter, role=role))["link"]
+    assert link.startswith("https://t.me/greenhouse_test_bot?start=join-")
+    await h.say("/start " + link.rsplit("=", 1)[1], user=user)
+    assert "Welcome to the GREEN HOUSE team" in h.all_text(user["id"])
+
+
+async def setup_team(h: Harness, api: Api) -> None:
+    await join(h, api, OWNER, ADMIN, "admin")
+    await join(h, api, ADMIN, COOK, "kitchen")
+    await join(h, api, ADMIN, RIDER, "rider")
+    await join(h, api, ADMIN, RIDER2, "rider")
+    await api.ok("/api/staff/profile", RIDER, phone="0911222333")
+
+
+async def place_delivery(api: Api, **extra) -> dict:
+    body = {"cart": {"burger-3": 2}, "fulfillment": "delivery", "address": "Hermata, blue gate",
+            "phone": "0917000111", "notes": "extra hot", "payment": "cash", **extra}
+    return await api.ok("/api/order", CUSTOMER, **body)
+
+
+async def test_team_roles_and_invites(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        # the owner comes from OWNER_IDS; /myid tells anyone their id
+        await h.say("/myid", user=STRANGER)
+        assert "5009" in h.all_text(STRANGER["id"]) and "OWNER_IDS" in h.all_text(STRANGER["id"])
+        assert (await api.ok("/api/me", OWNER))["role"] == "owner"
+        assert (await api.ok("/api/me", CUSTOMER))["role"] is None
+        assert (await api.post("/api/staff/board", CUSTOMER)).status_code == 403
+
+        await setup_team(h, api)
+        assert (await api.ok("/api/me", RIDER))["role"] == "rider"
+        assert "Sara joined the team as <b>Kitchen</b>" not in h.all_text(OWNER["id"])
+        assert "Kebede joined the team as <b>Kitchen</b>" in h.all_text(OWNER["id"])
+        team = await api.ok("/api/staff/team", OWNER)
+        assert [m["role"] for m in team["members"]] == ["owner", "admin", "kitchen", "rider", "rider"]
+        assert team["can_invite"] == ["admin", "kitchen", "rider"]
+        # an admin can't invite or remove admins; the kitchen can't manage the team at all
+        assert (await api.post("/api/staff/invite", ADMIN, role="admin")).status_code == 403
+        assert (await api.post("/api/staff/team", COOK)).status_code == 403
+        # an invite works once
+        link = (await api.ok("/api/staff/invite", ADMIN, role="rider"))["link"]
+        await h.say("/start " + link.rsplit("=", 1)[1], user=STRANGER)
+        await h.say("/start " + link.rsplit("=", 1)[1], user={**STRANGER, "id": 5010})
+        assert "expired or was already used" in h.all_text(5010)
+        # removing someone takes them off the team
+        await api.ok("/api/staff/remove", ADMIN, id=STRANGER["id"])
+        assert (await api.ok("/api/me", STRANGER))["role"] is None
+        assert (await api.post("/api/staff/remove", ADMIN, id=OWNER["id"])).status_code == 403
+
+
+async def test_one_order_through_the_whole_team(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        await place_delivery(api)
+        store = h.app.bot_data["restaurant_bot"].store
+        o = store.latest_order(CUSTOMER["id"])
+
+        # 1. the admins get it privately, with quick buttons and the app
+        for boss in (OWNER, ADMIN):
+            assert "New order" in h.all_text(boss["id"]) and "EXTRA HOT" in h.all_text(boss["id"])
+        assert "25 min" in " ".join(h.labels(ADMIN["id"]))
+        board = await api.ok("/api/staff/board", ADMIN)
+        assert board["stats"]["new"] == 1 and board["orders"][0]["phone"] == "0917000111"
+        assert [r["name"] for r in board["riders"]] == ["Dawit T.", "Yonas"]
+
+        # the kitchen can't accept; the admin does, from the app
+        assert (await api.act(COOK, o.id, "accept", eta=25)).status_code == 409
+        r = await api.ok("/api/staff/board", COOK)
+        assert r["orders"] == []  # nothing to cook until it's accepted
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=25)
+        assert "Ready in about <b>25 min</b>" in h.all_text()
+
+        # 2. the kitchen gets a ticket (no customer phone or money on it)
+        assert "New ticket" in h.all_text(COOK["id"])
+        ticket = (await api.ok("/api/staff/board", COOK))["orders"][0]
+        assert ticket["notes"] == "extra hot" and "phone" not in ticket and "total" not in ticket
+
+        # 3. both riders hear about it; the first to tap gets it
+        assert "Delivery coming up" in h.all_text(RIDER["id"]) and "Delivery coming up" in h.all_text(RIDER2["id"])
+        await h.press("Take this delivery", chat_id=RIDER["id"], user=RIDER)
+        assert "It's yours" in h.last(RIDER["id"]).text
+        await h.press("Take this delivery", chat_id=RIDER2["id"], user=RIDER2)
+        alert = [p for a, p in h.fake.calls if a == "answerCallbackQuery"][-1]
+        assert "Too late, Dawit T. took" in alert["text"]
+        assert "Dawit T. took" in h.all_text(ADMIN["id"])
+        assert (await api.ok("/api/staff/board", RIDER2))["orders"] == []  # not offered to the other rider
+
+        # 4. kitchen: ready -> the rider is told to come
+        await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
+        assert "is ready" in h.last(RIDER["id"]).text
+        # the other rider can't deliver it
+        assert (await api.act(RIDER2, o.id, "out")).status_code == 409
+
+        # 5. rider: picked up -> the customer gets the rider's name and number
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="out")
+        assert "Your rider <b>Dawit T.</b> is on the way!" in h.all_text() and "0911222333" in h.all_text()
+        mine = await api.ok("/api/my-orders", CUSTOMER)
+        assert mine["orders"][0]["status"] == "out_for_delivery" and mine["orders"][0]["rider_phone"] == "0911222333"
+
+        # 6. delivered: the rider's cash for the day adds up, the staff group log followed along
+        res = await api.ok("/api/staff/action", RIDER, id=o.id, action="done")
+        assert res["board"]["stats"] == {"delivered": 1, "cash": o.total}
+        assert "Delivered" in h.all_text()
+        group = h.fake.messages[(STAFF_CHAT, store.get_order(o.id).kitchen_msg_id)]
+        assert "DONE" in group.text and "Rider: Dawit T." in group.text and not group.buttons()
+        stats = (await api.ok("/api/staff/board", OWNER))["stats"]
+        assert stats["orders"] == 1 and stats["sales"] == o.total and stats["cash_open"] == 0
+
+
+async def test_admin_assigns_and_reassigns_riders(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        await place_delivery(api)
+        o = h.app.bot_data["restaurant_bot"].store.latest_order(CUSTOMER["id"])
+        await h.press("15 min", chat_id=ADMIN["id"], user=ADMIN)  # quick accept from the private message
+        assert "Accepted · 15 min" in h.last(ADMIN["id"]).text
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER2["id"])
+        assert "You have a delivery" in h.last(RIDER2["id"]).text
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
+        assert "given to another rider" in h.last(RIDER2["id"]).text
+        assert (await api.act(ADMIN, o.id, "assign", rider=COOK["id"])).status_code == 409  # not a rider
+        # a rider can't reject, a pickup order can't get a rider
+        assert (await api.act(RIDER, o.id, "reject")).status_code == 409
+
+
+async def test_sold_out_and_closed(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        await api.ok("/api/staff/menu", ADMIN, item="burger-3", sold_out=True)
+        m = (await api.c.get("/api/menu")).json()
+        assert next(i for i in m["items"] if i["id"] == "burger-3")["sold_out"]
+        r = await api.post("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
+        assert r.status_code == 400 and "sold out" in r.json()["error"]
+        # in the chat too
+        await h.say("/menu")
+        await h.press("Burger")
+        await h.press("Special Cheese Burger")
+        await h.press("Add to cart")
+        alert = [p for a, p in h.fake.calls if a == "answerCallbackQuery"][-1]
+        assert "sold out" in alert["text"]
+        await api.ok("/api/staff/menu", ADMIN, item="burger-3", sold_out=False)
+
+        await api.ok("/api/staff/menu", OWNER, open=False)
+        assert (await api.ok("/api/me", CUSTOMER))["open"] is False
+        r = await api.post("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
+        assert r.status_code == 400 and "not taking orders" in r.json()["error"]
+        assert (await api.post("/api/staff/menu", COOK, open=True)).status_code == 403
+
+
+async def test_admin_sees_the_transfer_receipt(tmp_path):
+    async with team_harness(tmp_path, transfer=True) as h, Api(h) as api:
+        await setup_team(h, api)
+        await api.ok("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="tr:0")
+        await h.send(photo=[{"file_id": "small", "file_unique_id": "u1", "width": 10, "height": 10},
+                            {"file_id": "big", "file_unique_id": "u2", "width": 900, "height": 900}])
+        o = h.app.bot_data["restaurant_bot"].store.latest_order(CUSTOMER["id"])
+        assert o.receipt_file == "big"
+        board = await api.ok("/api/staff/board", ADMIN)
+        assert board["orders"][0]["has_receipt"] and board["orders"][0]["paid"] is False
+        r = await api.post("/api/staff/receipt", ADMIN, id=o.id)
+        assert r.status_code == 200 and r.content.startswith(b"\xff\xd8")
+        assert (await api.post("/api/staff/receipt", COOK, id=o.id)).status_code == 403
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
+        assert "Payment confirmed" in h.all_text()

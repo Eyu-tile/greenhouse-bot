@@ -62,6 +62,24 @@ CREATE TABLE IF NOT EXISTS support_links (
     staff_msg_id  INTEGER PRIMARY KEY,
     user_chat_id  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS staff (
+    user_id   INTEGER PRIMARY KEY,
+    role      TEXT NOT NULL,
+    name      TEXT DEFAULT '',
+    username  TEXT DEFAULT '',
+    added_at  REAL
+);
+CREATE TABLE IF NOT EXISTS invites (
+    code        TEXT PRIMARY KEY,
+    role        TEXT NOT NULL,
+    created_by  INTEGER,
+    created_at  REAL,
+    used_by     INTEGER
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT
+);
 """
 # Same tables for Postgres: Telegram ids need 64-bit columns.
 PG_SCHEMA = (SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
@@ -69,6 +87,14 @@ PG_SCHEMA = (SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIM
 # columns added after the first version
 LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFAULT ''"),
                  ("orders", "rating_asked", "INTEGER DEFAULT 0"),
+                 ("orders", "rider_id", "INTEGER"),
+                 ("orders", "rider_name", "TEXT DEFAULT ''"),
+                 ("orders", "receipt_file", "TEXT DEFAULT ''"),
+                 ("orders", "accepted_at", "REAL"),
+                 ("orders", "ready_at", "REAL"),
+                 ("orders", "out_at", "REAL"),
+                 ("orders", "done_at", "REAL"),
+                 ("staff", "phone", "TEXT DEFAULT ''"),
                  ("sessions", "phone", "TEXT DEFAULT ''"),
                  ("sessions", "last_address", "TEXT DEFAULT ''"),
                  ("sessions", "pay_method", "TEXT DEFAULT ''"))
@@ -125,6 +151,13 @@ class Order:
     created_at: float
     rating: int | None = None
     updated_at: float | None = None
+    rider_id: int | None = None
+    rider_name: str = ""
+    receipt_file: str = ""
+    accepted_at: float | None = None
+    ready_at: float | None = None
+    out_at: float | None = None
+    done_at: float | None = None
 
     @property
     def is_delivery(self) -> bool:
@@ -151,7 +184,7 @@ class Store:
                     self._q(stmt)
             for table, col, decl in LATER_COLUMNS:
                 self._q(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} "
-                        + decl.replace("INTEGER", "BIGINT"))
+                        + decl.replace("INTEGER", "BIGINT").replace("REAL", "DOUBLE PRECISION"))
         else:
             self.conn.executescript(SCHEMA)
             for table, col, decl in LATER_COLUMNS:
@@ -279,7 +312,8 @@ class Store:
         return [self._order(r) for r in self._q(q, ACTIVE_STATUSES).fetchall()]
 
     def update_order(self, order_id: int, **fields) -> Order:
-        allowed = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked"}
+        allowed = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id",
+                   "rider_name", "receipt_file", "accepted_at", "ready_at", "out_at", "done_at"}
         assert set(fields) <= allowed, fields
         sets = ", ".join(f"{k} = ?" for k in fields)
         self._q(
@@ -306,8 +340,68 @@ class Store:
             delivery_fee=row["delivery_fee"], total=row["total"], payment=row["payment"],
             paid=bool(row["paid"]), status=row["status"], eta_min=row["eta_min"],
             kitchen_msg_id=row["kitchen_msg_id"], created_at=row["created_at"], rating=row["rating"],
-            updated_at=row["updated_at"],
+            updated_at=row["updated_at"], rider_id=row["rider_id"], rider_name=row["rider_name"] or "",
+            receipt_file=row["receipt_file"] or "", accepted_at=row["accepted_at"], ready_at=row["ready_at"],
+            out_at=row["out_at"], done_at=row["done_at"],
         )
+
+    def board_orders(self, since: float) -> list[Order]:
+        """Orders still in progress, plus ones finished since `since` (newest first)."""
+        q = (f"SELECT * FROM orders WHERE status IN ({','.join('?' * len(ACTIVE_STATUSES))}) "
+             "OR created_at >= ? ORDER BY id DESC LIMIT 300")
+        return [self._order(r) for r in self._q(q, (*ACTIVE_STATUSES, since)).fetchall()]
+
+    def orders_for_user(self, user_id: int, limit: int = 5) -> list[Order]:
+        rows = self._q("SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit)).fetchall()
+        return [self._order(r) for r in rows]
+
+    # ---- staff, invites, settings ---------------------------------------
+    def staff_member(self, user_id: int) -> dict | None:
+        row = self._q("SELECT * FROM staff WHERE user_id = ?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_staff(self) -> list[dict]:
+        return [dict(r) for r in self._q("SELECT * FROM staff ORDER BY role, added_at").fetchall()]
+
+    def add_staff(self, user_id: int, role: str, name: str = "", username: str = "") -> None:
+        self._q("INSERT INTO staff (user_id, role, name, username, added_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, name = excluded.name, "
+                "username = excluded.username", (user_id, role, name, username, time.time()))
+        self._commit()
+
+    def set_staff_phone(self, user_id: int, phone: str) -> None:
+        self._q("UPDATE staff SET phone = ? WHERE user_id = ?", (phone, user_id))
+        self._commit()
+
+    def remove_staff(self, user_id: int) -> None:
+        self._q("DELETE FROM staff WHERE user_id = ?", (user_id,))
+        self._commit()
+
+    def create_invite(self, role: str, created_by: int) -> str:
+        import secrets
+        code = secrets.token_urlsafe(9).replace("-", "x").replace("_", "y")
+        self._q("INSERT INTO invites (code, role, created_by, created_at) VALUES (?,?,?,?)",
+                (code, role, created_by, time.time()))
+        self._commit()
+        return code
+
+    def use_invite(self, code: str, user_id: int, max_age: float = 7 * 24 * 3600) -> str | None:
+        """The role an invite gives, once; None if it is unknown, used or older than a week."""
+        row = self._q("SELECT * FROM invites WHERE code = ?", (code,)).fetchone()
+        if not row or row["used_by"] or time.time() - (row["created_at"] or 0) > max_age:
+            return None
+        self._q("UPDATE invites SET used_by = ? WHERE code = ?", (user_id, code))
+        self._commit()
+        return row["role"]
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        row = self._q("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row and row["value"] is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self._q("INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+        self._commit()
 
     # ---- human hand-off ------------------------------------------------
     def link_support_message(self, staff_msg_id: int, user_chat_id: int) -> None:

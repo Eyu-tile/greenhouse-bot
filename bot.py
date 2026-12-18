@@ -6,9 +6,10 @@ Customer flow (private chat):
   delivery or pickup → address + phone → pay cash / telebirr / CBE (receipt screenshot) / card →
   order confirmed → live status updates → star rating.
 
-Staff flow (a private Telegram group the bot is in):
-  new-order card with notes in red (and the payment receipt) → Accept (prep time) → Ready →
-  Out for delivery → Delivered. "Talk to us" chats are relayed to the group; staff reply to them.
+Team flow (staff.py): owner, admins, kitchen and riders each get their own screen in the same Mini
+App and private messages from the bot: admin accepts (prep time) → kitchen marks ready → a rider
+takes the delivery → picked up → delivered. Every order is also posted to the staff group (if set)
+as a backup log whose buttons work too. "Talk to us" chats are relayed to the group.
 
 Run:  python bot.py
 """
@@ -57,6 +58,7 @@ from db import Order, Session, Store
 from menu import Menu, load_restaurant
 from menu_source import MenuSource
 from screens import Screen
+from staff import StaffMixin
 
 log = logging.getLogger("greenhouse-bot")
 
@@ -64,7 +66,7 @@ Ctx = ContextTypes.DEFAULT_TYPE
 CAPTION_LIMIT = 1024
 
 
-class RestaurantBot:
+class RestaurantBot(StaffMixin):
     def __init__(self, cfg: Config, source: MenuSource, store: Store, waiter: Waiter) -> None:
         self.cfg = cfg
         self.source = source
@@ -178,6 +180,10 @@ class RestaurantBot:
         if s.stage != "idle":  # restarting mid-checkout goes back to browsing; the cart is kept
             s.stage = "idle"
             self.store.save_session(s)
+        if ctx.args and ctx.args[0].startswith("join-"):  # a team invite link
+            return await self.join_team(update, ctx, ctx.args[0][5:])
+        if ctx.args and ctx.args[0] == "staff":
+            return await self.cmd_staff(update, ctx)
         if ctx.args and ctx.args[0] == "menu":  # deep link: t.me/<bot>?start=menu
             return await self.render(update, ctx, screens.categories(self.menu, s.cart, self.banner))
         await self.render(update, ctx, self.welcome(update.effective_user.first_name))
@@ -219,7 +225,8 @@ class RestaurantBot:
         q = update.callback_query
         data = q.data or ""
         s = self.session(update)
-        await q.answer()
+        if not (q.data or "").startswith("add:"):
+            await q.answer()
         m = self.menu
 
         if data == "noop":
@@ -250,7 +257,12 @@ class RestaurantBot:
             return await self.render(update, ctx, screen._replace(photo=card) if card else screen)
         if data.startswith("add:"):
             _, item_id, variant_id, qty = data.split(":", 3)
+            if item_id not in self.sold_out:
+                await q.answer()
             key = m.line_key(item_id, variant_id or None)
+            if item_id in self.sold_out:
+                await q.answer("Sorry, that one is sold out today 😔", show_alert=True)
+                return
             if m.is_valid_key(key):
                 s.cart[key] = min(screens.MAX_QTY, s.cart.get(key, 0) + int(qty))
                 s.stage = "idle"
@@ -321,6 +333,21 @@ class RestaurantBot:
             s.stage = "idle"
             self.store.save_session(s)
             return await self.render(update, ctx, screens.cart(m, s.cart))
+        if not self.shop_open:
+            s.stage = "idle"
+            self.store.save_session(s)
+            return await self.render(update, ctx, Screen(
+                "😴 We're not taking orders right now. Your cart is saved, please try again a bit later!",
+                screens.cart(m, s.cart, s.notes)[1]))
+        gone = self.unavailable_lines(s.cart)
+        if gone:
+            out = self.sold_out
+            s.cart = {k: v for k, v in s.cart.items() if k.partition(":")[0] not in out}
+            s.stage = "idle"
+            self.store.save_session(s)
+            await self.send(ctx, s.chat_id, "😔 Sold out today, so I took it out of your cart: "
+                                            + ", ".join(escape(n) for n in gone))
+            return await self.render(_without_query(update), ctx, screens.cart(m, s.cart, s.notes))
         if not s.upsell_done and m.should_offer_upsell(s.cart):
             s.stage = "upsell"
             self.store.save_session(s)
@@ -438,6 +465,11 @@ class RestaurantBot:
         subtotal = self.menu.subtotal(s.cart)
         fee = self.menu.restaurant.delivery_fee if delivery else 0
         order = self.store.create_order(s, self.menu.restaurant.order_prefix, subtotal, fee, payment, paid)
+        if receipt is not None:
+            file_id = (receipt.photo[-1].file_id if receipt.photo else
+                       receipt.document.file_id if receipt.document else "")
+            if file_id:
+                order = self.store.update_order(order.id, receipt_file=file_id)
         s.reset_order()
         self.store.save_session(s)
         await self.render(update, ctx, screens.confirmed(self.menu, order))
@@ -452,6 +484,11 @@ class RestaurantBot:
                 cart[str(key)] = qty
         if not m.cart_lines(cart):
             raise ValueError("Your cart is empty, or those dishes are no longer on the menu.")
+        if not self.shop_open:
+            raise ValueError("We're not taking orders right now. Please try again a bit later!")
+        gone = self.unavailable_lines(cart)
+        if gone:
+            raise ValueError("Sorry, sold out today: " + ", ".join(gone) + ". Please remove it from your cart.")
         fulfillment = data.get("fulfillment")
         if fulfillment not in ("delivery", "pickup"):
             raise ValueError("Please choose delivery or pickup.")
@@ -627,8 +664,11 @@ class RestaurantBot:
     # kitchen
     # =========================================================================
     async def post_to_kitchen(self, ctx: Ctx, o: Order, receipt: Message | None = None) -> None:
+        """A new order: to the admins in private (staff.py) and to the staff group as a log."""
+        await self.notify_new_order(ctx, o)
         if not self.cfg.kitchen_chat_id:
-            log.warning("KITCHEN_CHAT_ID/STAFF_CHAT_ID not set; order %s not sent to a kitchen chat", o.code)
+            if not self.ids_with_role("owner", "admin"):
+                log.warning("No staff group and no admins yet; order %s reached nobody", o.code)
             return
         text, kb, _ = screens.kitchen_card(self.menu, o)
         sent = await self.send(ctx, self.cfg.kitchen_chat_id, text, kb)
@@ -641,40 +681,9 @@ class RestaurantBot:
                                                caption=f"🧾 Payment receipt for {o.code}")
                 except TelegramError as e:
                     log.warning("could not copy receipt: %s", e)
-        else:
+        elif not self.ids_with_role("owner", "admin"):
             await self.send(ctx, o.chat_id, "⚠️ We couldn't reach the kitchen automatically. "
                                             f"Please call us at {escape(self.menu.restaurant.phone)}.")
-
-    async def on_kitchen_button(self, update: Update, ctx: Ctx) -> None:
-        q = update.callback_query
-        if not isinstance(q.message, Message) or q.message.chat.id != self.cfg.kitchen_chat_id:
-            return await q.answer("Only the kitchen chat can do that.", show_alert=True)
-        parts = q.data.split(":")
-        action, order_id = parts[1], int(parts[2])
-        o = self.store.get_order(order_id)
-        if o is None:
-            return await q.answer("Order not found.", show_alert=True)
-
-        transitions = {
-            "acc": ({db.NEW}, db.ACCEPTED),
-            "rej": ({db.NEW}, db.REJECTED),
-            "ready": ({db.ACCEPTED}, db.READY),
-            "out": ({db.READY}, db.OUT_FOR_DELIVERY),
-            "done": ({db.READY, db.OUT_FOR_DELIVERY}, db.DELIVERED),
-        }
-        allowed_from, new_status = transitions[action]
-        if o.status not in allowed_from or (action == "out" and not o.is_delivery):
-            await q.answer(f"Order is already {o.status.replace('_', ' ')}.")
-            return await self.refresh_kitchen_card(q.message, o)
-        fields = {"status": new_status}
-        if action == "acc":
-            fields["eta_min"] = int(parts[3])
-            if o.payment.startswith("transfer"):
-                fields["paid"] = 1  # accepting a transfer order means staff checked the receipt
-        o = self.store.update_order(o.id, **fields)
-        await q.answer("Updated ✅")
-        await self.refresh_kitchen_card(q.message, o)
-        await self.notify_customer(ctx, o)
 
     async def refresh_kitchen_card(self, message: Message, o: Order) -> None:
         text, kb, _ = screens.kitchen_card(self.menu, o)
@@ -698,7 +707,10 @@ class RestaurantBot:
                 await self.send(ctx, o.chat_id, f"🍔 Your order <b>{o.code}</b> is ready! Come pick it up at "
                                                 f"{escape(r.name)}, {escape(r.address)}.", track)
         elif o.status == db.OUT_FOR_DELIVERY:
-            await self.send(ctx, o.chat_id, "🛵 Your rider is on the way!", track)
+            rider = self.store.staff_member(o.rider_id) if o.rider_id else None
+            who = f" <b>{escape(rider['name'])}</b>" if rider and rider.get("name") else ""
+            call = f"\n📞 {escape(rider['phone'])}" if rider and rider.get("phone") else ""
+            await self.send(ctx, o.chat_id, f"🛵 Your rider{who} is on the way!{call}", track)
         elif o.status == db.DELIVERED:
             done = "Delivered" if o.is_delivery else "Picked up"
             await self.send(ctx, o.chat_id, f"✅ {done}. Enjoy your meal! 😋💚")
@@ -890,6 +902,8 @@ class RestaurantBot:
         staff_chats = [c for c in {self.cfg.kitchen_chat_id, self.cfg.support_chat_id} if c]
 
         app.add_handler(CommandHandler("chatid", self.cmd_chatid))
+        app.add_handler(CommandHandler("myid", self.cmd_myid))
+        app.add_handler(CommandHandler("staff", self.cmd_staff, filters=private))
         app.add_handler(CommandHandler("orders", self.cmd_orders, filters=~private))
         app.add_handler(CommandHandler("syncmenu", self.cmd_syncmenu, filters=~private))
         app.add_handler(CommandHandler("start", self.cmd_start, filters=private))
@@ -899,7 +913,7 @@ class RestaurantBot:
         app.add_handler(CommandHandler("team", self.cmd_team, filters=private))
         app.add_handler(CommandHandler("help", self.cmd_help, filters=private))
 
-        app.add_handler(CallbackQueryHandler(self.on_kitchen_button, pattern=r"^k:"))
+        app.add_handler(CallbackQueryHandler(self.on_staff_button, pattern=r"^(k|r):"))
         app.add_handler(CallbackQueryHandler(self.on_support_button, pattern=r"^s:end:"))
         app.add_handler(CallbackQueryHandler(self.on_button))
 

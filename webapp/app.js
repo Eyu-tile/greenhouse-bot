@@ -1,4 +1,5 @@
-/* GREEN HOUSE Mini App: browse the menu, build a cart, check out. Plain JS, no build step. */
+/* GREEN HOUSE Mini App: browse the menu, build a cart, check out, follow the order live.
+   The team's screens (admin, kitchen, rider) are in staff.js. Plain JS, no build step. */
 (() => {
   "use strict";
   const tg = window.Telegram && window.Telegram.WebApp;
@@ -17,6 +18,9 @@
   let query = "";
   let sheetItem = null;
   let placing = false;
+  let me = { role: null, open: true };   // from /api/me
+  let live = [];                          // the customer's orders in progress
+  let trackTimer = null;
 
   function load(k, d) { try { return JSON.parse(localStorage.getItem(k)) || d; } catch (e) { return d; } }
   function save() { localStorage.setItem("gh_cart", JSON.stringify(cart)); localStorage.setItem("gh_form", JSON.stringify(form)); }
@@ -75,10 +79,10 @@
   // ---------------- render: menu ----------------
   function renderMenu() {
     // showcase: best sellers first, then one highlight from each category
-    const best = M.items.filter((i) => (i.best_seller || i.chef_special) && i.cutout);
+    const best = M.items.filter((i) => (i.best_seller || i.chef_special) && i.cutout && !i.sold_out);
     for (const c of M.categories) {
       if (best.length >= 6) break;
-      const pick = M.items.find((i) => i.category === c.id && i.cutout && !best.includes(i));
+      const pick = M.items.find((i) => i.category === c.id && i.cutout && !i.sold_out && !best.includes(i));
       if (pick && !best.some((b) => b.category === c.id)) best.push(pick);
     }
     const q = query.trim().toLowerCase();
@@ -93,7 +97,10 @@
     const r = M.restaurant;
     $("#app").innerHTML =
       '<div class="top"><div class="brand"><img src="/assets/logo.png" alt="">' + esc(r.name) + '</div>' +
-      '<button class="cart-pill" data-go="cart">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button></div>" +
+      '<div class="top-r">' + (me.role ? '<button class="staff-pill" data-go="staff">' + (me.role === "rider" ? "🛵" : me.role === "kitchen" ? "🍳" : "📋") + " STAFF</button>" : "") +
+      '<button class="cart-pill" data-go="cart">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button></div></div>" +
+      (me.open ? "" : '<div class="closed">😴 We\'re not taking orders right now. You can still look around!</div>') +
+      liveStrip() +
       (q ? "" : hero(best)) +
       '<label class="search">' + ICON_SEARCH + '<input id="q" placeholder="Search burgers, juice, pizza…" value="' + esc(query) + '" autocomplete="off"></label>' +
       '<nav class="chips" id="chips">' + M.categories.map((c) => '<button class="chip" data-cat="' + esc(c.id) + '">' + esc(c.emoji) + " " + esc(c.name) + "</button>").join("") + "</nav>" +
@@ -117,11 +124,59 @@
 
   function tile(i) {
     const q = itemQty(i.id);
-    const badge = i.best_seller ? '<span class="badge">BEST</span>' : i.chef_special ? '<span class="badge chef">CHEF</span>' : "";
-    return '<div class="tile" data-item="' + esc(i.id) + '">' + badge + (q ? '<span class="qtyb">' + q + "</span>" : "") +
+    const badge = i.sold_out ? '<span class="badge out">SOLD OUT</span>' : i.best_seller ? '<span class="badge">BEST</span>' : i.chef_special ? '<span class="badge chef">CHEF</span>' : "";
+    return '<div class="tile' + (i.sold_out ? " soldout" : "") + '" data-item="' + esc(i.id) + '">' + badge + (q ? '<span class="qtyb">' + q + "</span>" : "") +
       '<div class="pic"><div class="g"></div>' + img(i) + '</div><div class="nm">' + esc(i.name) + '</div><div class="row"><div>' +
       (i.variants.length ? "<small>FROM</small>" : "") + '<div class="price">' + money(fromPrice(i)) + '</div></div><button class="plus" data-quick="' +
       esc(i.id) + '" aria-label="Add">+</button></div></div>';
+  }
+
+  // ---------------- live order (tracker) ----------------
+  const STEP_NAMES = { new: "Placed", accepted: "Cooking", ready: "Ready", out_for_delivery: "On the way", delivered: "Delivered", rejected: "Cancelled" };
+  function liveStrip() {
+    const o = live.find((x) => x.status !== "delivered" && x.status !== "rejected");
+    if (!o) return "";
+    return '<button class="live" data-go="track"><span class="pulse"></span><span class="t"><b>' + esc(o.code) + " · " + esc(stepLabel(o)) +
+      "</b><small>" + esc(liveHint(o)) + '</small></span><span class="arr">TRACK →</span></button>';
+  }
+  function stepLabel(o) {
+    if (o.status === "ready") return o.fulfillment === "pickup" ? "Ready for pickup" : "Ready";
+    if (o.status === "delivered") return o.fulfillment === "pickup" ? "Picked up" : "Delivered";
+    return STEP_NAMES[o.status] || o.status;
+  }
+  function clock(t) { return new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
+  function liveHint(o) {
+    if (o.status === "new") return "Waiting for the restaurant to accept";
+    if (o.status === "accepted" && o.eta && o.accepted) return "Ready around " + clock(o.accepted + o.eta * 60);
+    if (o.status === "ready") return o.fulfillment === "pickup" ? "Come and get it!" : "Waiting for the rider";
+    if (o.status === "out_for_delivery") return (o.rider_name || "Your rider") + " is on the way";
+    return "";
+  }
+  async function loadLive() {
+    if (!initData) return;
+    try { live = (await api("/api/my-orders", {})).orders || []; } catch (e) { return; }
+    if (view === "track") renderTrack();
+    else if (view === "menu") { const old = $(".live"); const fresh = liveStrip(); if (old) old.outerHTML = fresh || ""; else if (fresh) { const top = $(".top"); top && top.insertAdjacentHTML("afterend", fresh); } }
+  }
+  function renderTrack() {
+    view = "track"; syncBack();
+    const o = live[0];
+    if (!o) { $("#app").innerHTML = pageHead("Your order") + '<div class="empty" style="padding-top:80px">No orders yet.</div>'; return; }
+    const steps = o.fulfillment === "pickup" ? ["new", "accepted", "ready", "delivered"] : ["new", "accepted", "ready", "out_for_delivery", "delivered"];
+    const at = steps.indexOf(o.status);
+    const names = { new: "Order placed", accepted: "Cooking", ready: o.fulfillment === "pickup" ? "Ready for pickup" : "Packed & ready", out_for_delivery: "On the way", delivered: o.fulfillment === "pickup" ? "Picked up" : "Delivered" };
+    const times = { new: o.created, accepted: o.accepted, ready: o.ready, out_for_delivery: o.out, delivered: o.done };
+    const rejected = o.status === "rejected";
+    const stepper = rejected ? '<div class="card"><p style="margin:0">😔 Sorry, the restaurant couldn\'t take this order. ' + (o.paid || (o.payment || "").startsWith("transfer") ? "Your payment will be refunded. " : "") + "Please call us.</p></div>" :
+      '<div class="card steps">' + steps.map((st, n) => '<div class="step' + (n < at ? " past" : n === at ? " now" : "") + '"><i></i><div><b>' + esc(names[st]) + "</b>" +
+        (times[st] && n <= at ? "<small>" + clock(times[st]) + "</small>" : n === at + 1 && st === "ready" && o.eta && o.accepted ? "<small>around " + clock(o.accepted + o.eta * 60) + "</small>" : "") + "</div></div>").join("") + "</div>";
+    const rider = o.status === "out_for_delivery" && o.rider_name ? '<div class="card rider-card"><div class="av">🛵</div><div class="t"><small>YOUR RIDER</small><b>' + esc(o.rider_name) + "</b></div>" +
+      (o.rider_phone ? '<a class="call" href="tel:' + esc(o.rider_phone) + '">📞 CALL</a>' : "") + "</div>" : "";
+    $("#app").innerHTML = pageHead("Order " + o.code) +
+      '<div class="track-hero"><div class="kicker">' + esc(rejected ? "Cancelled" : stepLabel(o)) + '</div><h1 class="display">' + esc(liveHint(o) || (o.status === "delivered" ? "Enjoy your meal!" : "")) + "</h1></div>" +
+      rider + stepper +
+      '<div class="card receipt"><h3>' + (o.fulfillment === "pickup" ? "Pickup" : "Delivery") + " order</h3>" + o.lines.map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.name) +
+        "</span><span>" + money(l.total) + "</span></div>").join("") + '<div class="sum total"><span>Total</span><b>' + money(o.total) + "</b></div></div></div>";
   }
 
   function cartBar() {
@@ -195,7 +250,7 @@
       '<h1 class="display">' + esc(it.name) + "</h1>" + (it.desc ? '<p class="desc">' + esc(it.desc) + "</p>" : "") +
       (it.variants.length ? '<div class="seg">' + it.variants.map((v) => '<button data-variant="' + v.id + '" class="' + (v.id === variant ? "on" : "") + '">' + esc(v.name) + "<small>" + money(v.price) + "</small></button>").join("") + "</div>" : "") +
       '<div class="buy"><div class="stepper"><button data-sq="-1">−</button><span>' + qty + '</span><button data-sq="1">+</button></div>' +
-      '<button class="btn" id="sheet-add">ADD · ' + money(price * qty) + " <i>+</i></button></div>";
+      (it.sold_out ? '<button class="btn" disabled>SOLD OUT TODAY</button></div>' : '<button class="btn" id="sheet-add">ADD · ' + money(price * qty) + " <i>+</i></button></div>");
   }
 
   // ---------------- render: cart / checkout ----------------
@@ -210,12 +265,13 @@
     M.payments.transfers.forEach((a) => pays.push({ id: "tr:" + a.index, ic: a.name.toLowerCase().includes("tele") ? "📱" : "🏦", t: a.name, s: "Transfer to " + a.account }));
     if (M.payments.card) pays.push({ id: "card", ic: "💳", t: "Card", s: "Pay securely in Telegram" });
     if (!pays.some((p) => p.id === form.payment)) form.payment = pays[0] ? pays[0].id : "";
-    const drinks = showsDrinks() ? M.upsell.items.map((id) => items[id]).filter((d) => d && !cart[d.id]) : [];
+    const drinks = showsDrinks() ? M.upsell.items.map((id) => items[id]).filter((d) => d && !cart[d.id] && !d.sold_out) : [];
+    const gone = ls.filter((l) => l.r.item.sold_out);
     const f = form.fulfillment;
     const canContact = tg && tg.isVersionAtLeast && tg.isVersionAtLeast("6.9") && tg.requestContact;
     $("#app").innerHTML = pageHead("Your order") +
       '<div class="card"><h3>' + count() + " item" + (count() === 1 ? "" : "s") + "</h3>" + ls.map((l) =>
-        '<div class="line"><div class="th">' + img(l.r.item) + '</div><div class="t"><b>' + esc(l.r.name) + '</b><span class="price">' + money(l.r.price * l.qty) +
+        '<div class="line' + (l.r.item.sold_out ? " gone" : "") + '"><div class="th">' + img(l.r.item) + '</div><div class="t"><b>' + esc(l.r.name) + "</b>" + (l.r.item.sold_out ? '<span class="out">SOLD OUT · remove it</span>' : '<span class="price">' + money(l.r.price * l.qty) + "</span>") +
         '</span></div><div class="stepper"><button data-line="' + esc(l.key) + '" data-n="-1">−</button><span>' + l.qty + '</span><button data-line="' + esc(l.key) + '" data-n="1">+</button></div></div>').join("") + "</div>" +
       (drinks.length ? '<div class="card"><h3>' + esc(M.upsell.title || "Something to drink?") + '</h3><div class="drinks">' + drinks.map((d) =>
         '<div class="drink">' + img(d) + "<b>" + esc(d.name) + '</b><span class="price">' + money(d.price) + '</span><button class="plus" data-drink="' + esc(d.id) + '">+</button></div>').join("") + "</div></div>" : "") +
@@ -229,8 +285,8 @@
         '</span><span class="t"><b>' + esc(p.t) + "</b><small>" + esc(p.s) + '</small></span><span class="dot"></span></button>').join("") + "</div>" +
       '<div class="card"><div class="sum"><span>Subtotal</span><span>' + money(subtotal()) + '</span></div><div class="sum"><span>' + (f === "delivery" ? "Delivery" : "Pickup") + "</span>" +
       (fee() ? "<span>" + money(fee()) + "</span>" : '<span class="free">FREE</span>') + '</div><div class="sum total"><span>Total</span><b>' + money(subtotal() + fee()) + "</b></div></div>" +
-      '<div class="err" id="err" hidden></div>' +
-      '<div class="dock"><button class="btn block" id="place"' + (placing ? " disabled" : "") + ">" + (placing ? "PLACING…" : "PLACE ORDER · " + money(subtotal() + fee())) + " <i>→</i></button></div>";
+      '<div class="err" id="err"' + (gone.length || !me.open ? "" : " hidden") + ">" + (!me.open ? "We're not taking orders right now. Please try again a bit later." : gone.length ? "Sold out today: " + esc(gone.map((l) => l.r.name).join(", ")) + ". Please remove it to continue." : "") + "</div>" +
+      '<div class="dock"><button class="btn block" id="place"' + (placing || gone.length || !me.open ? " disabled" : "") + ">" + (placing ? "PLACING…" : "PLACE ORDER · " + money(subtotal() + fee())) + " <i>→</i></button></div>";
     ["notes", "address", "phone"].forEach((k) => { const el = $("#" + k); if (el) el.addEventListener("input", () => { form[k] = el.value; save(); }); });
   }
 
@@ -283,20 +339,27 @@
       res.lines.map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.r.name) + "</span><span>" + money(l.qty * l.r.price) + "</span></div>").join("") +
       '<div class="sum total"><span>Total</span><b>' + money(res.total) + "</b></div></div>" : "";
     $("#app").innerHTML = '<div class="done"><div class="check"><span>✓</span></div>' + body + receipt +
-      '</div><div class="dock"><button class="btn block" id="to-chat">' + (res.next === "receipt" ? "SEND RECEIPT IN CHAT" : "BACK TO CHAT") + " <i>→</i></button></div>";
+      (res.next === "receipt" ? "" : '<button class="linkbtn" id="to-chat" style="margin-top:18px">Back to the chat</button>') +
+      '</div><div class="dock">' + (res.next === "receipt" ? '<button class="btn block" id="to-chat">SEND RECEIPT IN CHAT <i>→</i></button>' :
+        '<button class="btn block" data-go="track">TRACK MY ORDER <i>→</i></button>') + "</div>";
+    loadLive();
   }
 
   // ---------------- navigation ----------------
   function go(v) {
     view = v;
     window.onscroll = null;
-    if (v === "cart") renderCart(); else renderMenu();
+    clearInterval(trackTimer); trackTimer = null;
+    if (window.GHStaff) window.GHStaff.stop();
+    if (v === "staff" && window.GHStaff) { window.GHStaff.open(me.role); syncBack(); return; }
+    if (v === "track") { renderTrack(); loadLive(); trackTimer = setInterval(loadLive, 8000); }
+    else if (v === "cart") renderCart(); else { view = "menu"; renderMenu(); }
     window.scrollTo(0, 0);
     syncBack();
   }
   function syncBack() {
     if (!tg || !tg.BackButton) return;
-    if (sheetItem || view === "cart") tg.BackButton.show(); else tg.BackButton.hide();
+    if (sheetItem || view === "cart" || view === "track" || (view === "staff" && window.GHStaff && window.GHStaff.canGoBack())) tg.BackButton.show(); else tg.BackButton.hide();
   }
   function toast(msg) {
     const t = $("#toast"); t.textContent = msg; t.hidden = false;
@@ -310,6 +373,7 @@
     if (d.quick) {
       e.stopPropagation();
       const it = items[d.quick];
+      if (it.sold_out) { toast("Sorry, " + it.name + " is sold out today"); return; }
       if (it.variants.length) return openSheet(it.id);
       add(it.id, 1); refreshMenuBits(); toast("Added " + it.name);
       return;
@@ -347,7 +411,11 @@
     if (tg) {
       tg.ready(); tg.expand();
       try { tg.setHeaderColor("#F4F6F2"); tg.setBackgroundColor("#F4F6F2"); tg.disableVerticalSwipes && tg.disableVerticalSwipes(); } catch (e) {}
-      tg.BackButton && tg.BackButton.onClick(() => { if (sheetItem) closeSheet(); else go("menu"); });
+      tg.BackButton && tg.BackButton.onClick(() => {
+        if (sheetItem) closeSheet();
+        else if (view === "staff" && window.GHStaff && window.GHStaff.back()) syncBack();
+        else go("menu");
+      });
     }
     try {
       M = await api("/api/menu");
@@ -358,12 +426,26 @@
     items = Object.fromEntries(M.items.map((i) => [i.id, i]));
     for (const k of Object.keys(cart)) if (!resolve(k)) delete cart[k];   // dishes that left the menu
     save();
-    renderMenu();
-    if (initData) api("/api/me", {}).then((me) => {
-      if (!form.phone && me.phone) form.phone = me.phone;
-      if (!form.address && me.address) form.address = me.address;
+    me.open = M.open !== false;
+    const wantStaff = location.hash === "#staff";
+    if (!wantStaff) renderMenu();
+    if (!initData) { if (wantStaff) renderMenu(); return; }
+    try {
+      const r = await api("/api/me", {});
+      me = { role: r.role, open: r.open !== false };
+      if (!form.phone && r.phone) form.phone = r.phone;
+      if (!form.address && r.address) form.address = r.address;
       save();
-    }).catch(() => {});
+    } catch (e) {}
+    if (wantStaff && me.role) return go("staff");
+    if (view === "menu") renderMenu();
+    loadLive();
+    setInterval(() => { if (view === "menu" && !document.hidden) loadLive(); }, 30000);
   }
+  // shared with staff.js
+  window.GH = { tg, initData, $, esc, api, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack,
+    setView: (v) => { view = v; }, setSheet: (html) => { $("#sheet").innerHTML = html; $("#sheet").hidden = false; $("#sheet-backdrop").hidden = false; },
+    closeSheet: () => { $("#sheet").hidden = true; $("#sheet-backdrop").hidden = true; },
+    refreshMenu: async () => { M = await api("/api/menu"); items = Object.fromEntries(M.items.map((i) => [i.id, i])); me.open = M.open !== false; } };
   start();
 })();

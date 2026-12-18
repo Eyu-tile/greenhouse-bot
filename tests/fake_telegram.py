@@ -48,6 +48,8 @@ class FakeTelegram(BaseRequest):
         return 5.0
 
     async def do_request(self, url, method, request_data: RequestData | None = None, **kw):
+        if "/file/bot" in url:  # downloading a file a customer sent (a receipt screenshot)
+            return 200, b"\xff\xd8\xff fake jpeg"
         api = url.rsplit("/", 1)[-1]
         params = {}
         if request_data is not None:
@@ -103,6 +105,8 @@ class FakeTelegram(BaseRequest):
             markup = p.get("reply_markup") if "reply_markup" in p else (None if api != "editMessageText" else None)
             photo = api == "editMessageMedia" or bool(old and old.photo and api != "editMessageText")
             return self._record(api, key[0], key[1], text, markup, p, photo=photo)
+        if api == "getFile":
+            return {"file_id": p["file_id"], "file_unique_id": "f", "file_size": 11, "file_path": "photos/r.jpg"}
         if api == "deleteMessage":
             self.deleted.add((int(p["chat_id"]), int(p["message_id"])))
             return True

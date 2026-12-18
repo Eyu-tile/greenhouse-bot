@@ -4,6 +4,11 @@ The page itself is static (webapp/); this module serves it, plus a small JSON AP
   GET  /api/menu   the live menu, prices, drink suggestions and payment options
   POST /api/me     the customer's saved phone and address (to fill the form in)
   POST /api/order  place the order
+  POST /api/my-orders       the customer's live order tracker
+  POST /api/staff/board     the team's view of today's orders (what each role sees differs)
+  POST /api/staff/action    accept / reject / ready / assign / take / out / done
+  POST /api/staff/receipt   a transfer receipt screenshot (admins)
+  POST /api/staff/team, /invite, /remove, /menu, /profile   team and shop settings
 
 Telegram signs the data it hands to a Mini App (initData) with the bot's token, so the API
 knows which Telegram user is ordering and nobody can order in someone else's name.
@@ -70,6 +75,7 @@ def menu_payload(bot) -> dict:
     r = m.restaurant
     assets = bot.cfg.banner_path.parent
     cats, items = [], []
+    sold_out = bot.sold_out
     for c in m.categories:
         cats.append({"id": c.id, "name": c.name, "emoji": c.emoji})
         for i in c.items:
@@ -79,12 +85,14 @@ def menu_payload(bot) -> dict:
                 "price": i.price, "variants": [{"id": v.id, "name": v.name, "price": v.price} for v in i.variants],
                 "best_seller": i.best_seller, "chef_special": i.chef_special,
                 "image": img, "cutout": img.startswith("/assets/"),
+                "sold_out": i.id in sold_out,
             })
     return {
+        "open": bot.shop_open,
         "restaurant": {
             "name": r.name, "tagline": r.tagline, "subtitle": r.subtitle, "currency": r.currency,
             "address": r.address, "hours": r.hours, "phones": r.phones,
-            "delivery_fee": r.delivery_fee, "delivery_note": r.delivery_note, "links": r.links,
+            "delivery_fee": r.delivery_fee, "prep_times": list(r.prep_times), "delivery_note": r.delivery_note, "links": r.links,
         },
         "categories": cats,
         "items": items,
@@ -112,7 +120,10 @@ def _version() -> str:
 
 def routes(app) -> list:
     from starlette.requests import Request
-    from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
+    from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+    from telegram.error import TelegramError
+
+    from staff import ADMIN, OWNER, ActionError
     from starlette.routing import Mount, Route
     from starlette.staticfiles import StaticFiles
 
@@ -141,8 +152,12 @@ def routes(app) -> list:
         if not user:
             return JSONResponse({"error": "Please open this from the GREEN HOUSE bot in Telegram."}, 401)
         s = bot.store.get_session(user["id"], user["id"], _full_name(user))
+        role = bot.role_of(user["id"])
+        if role == OWNER and bot.store.staff_member(user["id"]) is None:  # so the team list shows their name
+            bot.store.add_staff(user["id"], OWNER, _full_name(user), user.get("username", ""))
         return JSONResponse({"name": user.get("first_name", ""), "phone": s.phone,
-                             "address": s.address or s.last_address})
+                             "address": s.address or s.last_address, "role": role,
+                             "open": bot.shop_open})
 
     async def order(request: Request):
         user, body = await _user(request)
@@ -154,6 +169,112 @@ def routes(app) -> list:
             return JSONResponse({"error": str(e)}, 400)
         return JSONResponse(result)
 
+    async def my_orders(request: Request):
+        user, _ = await _user(request)
+        if not user:
+            return JSONResponse({"error": "Please open this from the GREEN HOUSE bot in Telegram."}, 401)
+        return JSONResponse({"orders": bot.customer_orders(user["id"])})
+
+    async def _staff(request: Request, *roles: str):
+        """(user, role, body) for a team member, or a JSON error response."""
+        user, body = await _user(request)
+        if not user:
+            return None, None, body, JSONResponse({"error": "Please open this from the bot in Telegram."}, 401)
+        role = bot.role_of(user["id"])
+        if role is None or (roles and role not in roles):
+            return user, role, body, JSONResponse({"error": "This screen is for the GREEN HOUSE team."}, 403)
+        return user, role, body, None
+
+    async def board(request: Request):
+        user, role, _, err = await _staff(request)
+        return err or JSONResponse(bot.board(user["id"], role))
+
+    async def action(request: Request):
+        user, role, body, err = await _staff(request)
+        if err:
+            return err
+        try:
+            order_id = int(body.get("id"))
+            eta = int(body["eta"]) if body.get("eta") not in (None, "") else None
+            rider = int(body["rider"]) if body.get("rider") not in (None, "") else None
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "Bad request."}, 400)
+        actor = {"id": user["id"], "role": role, "name": bot.staff_name(user["id"], user.get("first_name", ""))}
+        try:
+            o = await bot.change_order(order_id, str(body.get("action", "")), actor, eta=eta, rider_id=rider)
+        except ActionError as e:
+            return JSONResponse({"error": str(e), "board": bot.board(user["id"], role)}, 409)
+        return JSONResponse({"ok": True, "order": bot.order_json(o, role), "board": bot.board(user["id"], role)})
+
+    async def receipt(request: Request):
+        _, _, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        o = bot.store.get_order(int(body.get("id") or 0))
+        if not o or not o.receipt_file:
+            return JSONResponse({"error": "No receipt for this order."}, 404)
+        try:
+            f = await app.bot.get_file(o.receipt_file)
+            data = bytes(await f.download_as_bytearray())
+        except TelegramError as e:
+            return JSONResponse({"error": f"Couldn't load the receipt: {e}"}, 502)
+        kind = "application/pdf" if data[:4] == b"%PDF" else "image/jpeg"
+        return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=3600"})
+
+    async def team(request: Request):
+        _, role, _, err = await _staff(request, OWNER, ADMIN)
+        return err or JSONResponse(bot.team_json(role))
+
+    async def invite(request: Request):
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        new_role = str(body.get("role", ""))
+        if new_role not in bot.team_json(role)["can_invite"]:
+            return JSONResponse({"error": "You can't invite that role."}, 403)
+        code = bot.store.create_invite(new_role, user["id"])
+        return JSONResponse({"link": bot.invite_link(code), "role": new_role})
+
+    async def remove(request: Request):
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        try:
+            target = int(body.get("id"))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "Bad request."}, 400)
+        their_role = bot.role_of(target)
+        if target in bot.cfg.owner_ids:
+            return JSONResponse({"error": "Owners are set in the hosting settings (OWNER_IDS)."}, 403)
+        if target == user["id"] or (their_role in (OWNER, ADMIN) and role != OWNER):
+            return JSONResponse({"error": "Only the owner can remove an admin."}, 403)
+        bot.store.remove_staff(target)
+        return JSONResponse(bot.team_json(role))
+
+    async def shop(request: Request):
+        _, _, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        if "open" in body:
+            bot.store.set_setting("shop_open", "1" if body["open"] else "0")
+        if body.get("item"):
+            if not bot.menu.item(str(body["item"])):
+                return JSONResponse({"error": "No such dish."}, 404)
+            bot.set_sold_out(str(body["item"]), bool(body.get("sold_out")))
+        return JSONResponse({"open": bot.shop_open, "sold_out": sorted(bot.sold_out)})
+
+    async def profile(request: Request):
+        user, role, body, err = await _staff(request)
+        if err:
+            return err
+        phone = str(body.get("phone", "")).strip()[:30]
+        if phone and len("".join(c for c in phone if c.isdigit())) < 9:
+            return JSONResponse({"error": "That phone number looks too short."}, 400)
+        if bot.store.staff_member(user["id"]) is None:  # an owner from OWNER_IDS
+            bot.store.add_staff(user["id"], role, _full_name(user), user.get("username", ""))
+        bot.store.set_staff_phone(user["id"], phone)
+        return JSONResponse({"phone": phone})
+
     return [
         Route("/app", page, methods=["GET", "HEAD"]),
         Route("/app/", lambda r: RedirectResponse("/app"), methods=["GET"]),
@@ -162,6 +283,15 @@ def routes(app) -> list:
         Route("/api/menu", menu, methods=["GET"]),
         Route("/api/me", me, methods=["POST"]),
         Route("/api/order", order, methods=["POST"]),
+        Route("/api/my-orders", my_orders, methods=["POST"]),
+        Route("/api/staff/board", board, methods=["POST"]),
+        Route("/api/staff/action", action, methods=["POST"]),
+        Route("/api/staff/receipt", receipt, methods=["POST"]),
+        Route("/api/staff/team", team, methods=["POST"]),
+        Route("/api/staff/invite", invite, methods=["POST"]),
+        Route("/api/staff/remove", remove, methods=["POST"]),
+        Route("/api/staff/menu", shop, methods=["POST"]),
+        Route("/api/staff/profile", profile, methods=["POST"]),
     ]
 
 

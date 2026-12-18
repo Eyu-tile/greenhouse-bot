@@ -21,7 +21,35 @@ menu with photos, order, pay and track delivery in Telegram. The kitchen gets ev
 
 Typed messages work in Amharic, Afaan Oromo and English when an Anthropic API key is set.
 
+## The team: owner, admin, kitchen, riders
+
+Everyone on the team opens the same Mini App and sees the screen for their job (a **STAFF** button
+appears for them, or they send `/staff` to the bot):
+
+| Role | What they get |
+|---|---|
+| **Owner / admin** (cashier) | The live order board: New · Cooking · Ready · On the way · Done. Accept with a prep time or reject, view telebirr/CBE receipt screenshots, pick a rider, mark ready / delivered. Today's orders, sales and cash still to collect. Switch dishes off when they run out, open or close the shop, invite and remove team members. |
+| **Kitchen** | Tickets to cook, big, with the notes in red and a countdown. One tap: READY. |
+| **Rider** | Open delivery jobs (the first rider to tap gets it) and their own deliveries: address with a map button, tap-to-call the customer, cash to collect, Picked up → Delivered, and their cash total for the day. |
+
+The bot also messages each person privately when something needs them: admins get every new order
+(with quick accept buttons), the kitchen gets each accepted order, riders get delivery jobs with a
+"Take" button. When a rider picks up the food, the customer gets the rider's name and phone number, and
+customers can follow their order live in the app.
+
+**Setting up the team**
+
+1. Send `/myid` to the bot, put the number in `OWNER_IDS` (Render → Environment) and redeploy. You are now
+   the owner. Several owners: separate the numbers with commas.
+2. Open the app → STAFF → Team → "+ Rider" (or Kitchen, Admin) and send the link to that person. They
+   open it, tap Start, and they're in. Each link works once, for 7 days. Only the owner can add admins.
+3. Riders put their phone number in once, in their screen, so customers can call them.
+
 ## What the staff group sees
+
+The staff group is optional now, and works as a backup log: every order is still posted there and its
+buttons still work.
+
 
 - An order card for each order: items, **kitchen notes in red**, address, phone, and how payment was made.
   For transfers, the receipt screenshot is posted under the card.
@@ -130,12 +158,13 @@ One service running all month fits in Render's 750 free hours.
 | File | What it is |
 |---|---|
 | `bot.py` | Telegram handlers: customer flow, kitchen buttons, human chat |
+| `staff.py` | The team: roles, invites, the order rules every screen shares, private messages to staff |
 | `screens.py` | Every message and button layout |
 | `menu.py`, `menu_source.py` | Reads the website menu and keeps it in sync |
 | `restaurant.json` | Your details: phones, address, payments, drink suggestions |
 | `ai.py` | Understands typed messages (Claude, with a keyword fallback) |
 | `db.py`, `turso.py` | Carts, orders, ratings (SQLite file, Turso, or Postgres) |
-| `webapp.py`, `webapp/` | The Mini App and its API |
+| `webapp.py`, `webapp/` | The Mini App and its API (`app.js` for customers, `staff.js` for the team) |
 | `cards.py` | Draws the designed dish cards |
 | `assets/` | Banner, covers, dish cut-outs, card template, fonts |
 

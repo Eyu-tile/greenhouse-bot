@@ -43,6 +43,8 @@ class Config:
     webhook_url: str = ""   # public https address; empty = polling (fine on your own computer)
     port: int = 10000       # where the webhook server listens
     webapp_url: str = ""    # the Mini App page; by default <webhook_url>/app
+    owner_ids: tuple[int, ...] = ()  # Telegram user ids of the owner(s): full access to the staff app
+    tz_offset_hours: int = 3         # for "today" in the staff app (Ethiopia = UTC+3)
 
 
 def load_config() -> Config:
@@ -75,4 +77,7 @@ def _load() -> Config:
         webhook_url=(os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip(),
         port=int(os.getenv("PORT", "10000")),
         webapp_url=os.getenv("WEBAPP_URL", "").strip(),
+        owner_ids=tuple(int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",")
+                        if x.lstrip("-").isdigit()),
+        tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "3")),
     )

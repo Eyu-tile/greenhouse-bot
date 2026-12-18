@@ -376,6 +376,8 @@ def kitchen_card(menu: Menu, o: Order) -> Screen:
     text += f'\n👤 <a href="tg://user?id={o.user_id}">{name}</a>'
     if o.phone:
         text += f"  📞 {escape(o.phone)}"
+    if o.rider_name and o.is_delivery:
+        text += f"\n🛵 Rider: {escape(o.rider_name)}"
     if o.eta_min and o.status not in (db.DELIVERED, db.REJECTED):
         text += f"\n⏱ Promised: {o.eta_min} min"
     if o.rating:
