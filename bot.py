@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import replace
 from html import escape, unescape
 from pathlib import Path
 
@@ -58,6 +59,8 @@ import screens
 from ai import Interpretation, Waiter
 from cards import CardMaker
 from config import Config, load_config
+
+STAFF_GROUP_KEY = "staff_group"  # setting: the group chosen with /setgroup (wins over STAFF_CHAT_ID)
 from db import Order, Session, Store
 from menu import Menu, load_restaurant
 from menu_source import MenuSource
@@ -65,7 +68,7 @@ from screens import Screen
 from i18n import lang_of, tr
 from ops import NeedPhone, OpsMixin
 from rules import apply_menu_edits
-from staff import MANAGERS, ActionError, StaffMixin, pin_from_address, valid_point
+from staff import MANAGERS, OWNER, ActionError, StaffMixin, pin_from_address, valid_point
 
 log = logging.getLogger("greenhouse-bot")
 
@@ -134,7 +137,11 @@ def _same_phone(a: str, b: str) -> bool:
 
 class RestaurantBot(StaffMixin, OpsMixin):
     def __init__(self, cfg: Config, source: MenuSource, store: Store, waiter: Waiter) -> None:
+        saved = store.get_setting(STAFF_GROUP_KEY)
+        if saved.lstrip("-").isdigit():  # the group an owner picked with /setgroup
+            cfg = replace(cfg, kitchen_chat_id=int(saved), support_chat_id=int(saved))
         self.cfg = cfg
+        self._staff_chats = filters.Chat(chat_id=[c for c in {cfg.kitchen_chat_id, cfg.support_chat_id} if c])
         self.source = source
         self.store = store
         self.waiter = waiter
@@ -1314,6 +1321,24 @@ class RestaurantBot(StaffMixin, OpsMixin):
     async def cmd_chatid(self, update: Update, ctx: Ctx) -> None:
         await update.effective_message.reply_text(f"This chat's id is <code>{update.effective_chat.id}</code>")
 
+    async def cmd_setgroup(self, update: Update, ctx: Ctx) -> None:
+        """/setgroup in a group, by an owner: new orders, alarms and customer hand-offs go to this group."""
+        chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+        if chat.type == "private":
+            await msg.reply_text("Send /setgroup inside your staff group (add me to the group first).")
+            return
+        if not user or self.role_of(user.id) != OWNER:
+            await msg.reply_text("Only the owner can choose the staff group.")
+            return
+        old = {c for c in (self.cfg.kitchen_chat_id, self.cfg.support_chat_id) if c}
+        self.store.set_setting(STAFF_GROUP_KEY, str(chat.id))
+        self.cfg = replace(self.cfg, kitchen_chat_id=chat.id, support_chat_id=chat.id)
+        self._staff_chats.remove_chat_ids(list(old))
+        self._staff_chats.add_chat_ids(chat.id)
+        log.info("Staff group set to %s by an owner", chat.id)
+        await msg.reply_text("✅ This is now the <b>GREEN HOUSE staff group</b>. New orders, alarms and customer "
+                             "messages come here. Team members can use the order buttons; others can't.")
+
     async def on_error(self, update: object, ctx: Ctx) -> None:
         # the update id only: the update itself holds customers' messages, phones and addresses
         uid = update.update_id if isinstance(update, Update) else None
@@ -1328,9 +1353,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
     def register(self, app: Application) -> None:
         self.app = app
         private = filters.ChatType.PRIVATE
-        staff_chats = [c for c in {self.cfg.kitchen_chat_id, self.cfg.support_chat_id} if c]
-
         app.add_handler(CommandHandler("chatid", self.cmd_chatid))
+        app.add_handler(CommandHandler("setgroup", self.cmd_setgroup))
         app.add_handler(CommandHandler("myid", self.cmd_myid))
         app.add_handler(CommandHandler("rider", self.start_application, filters=private))
         app.add_handler(CommandHandler("duty", self.cmd_duty, filters=private))
@@ -1354,9 +1378,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
         app.add_handler(PreCheckoutQueryHandler(self.on_precheckout))
         app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT & private, self.on_successful_payment))
 
-        if staff_chats:
-            app.add_handler(MessageHandler(filters.Chat(staff_chats) & filters.REPLY & ~filters.COMMAND,
-                                           self.on_staff_reply))
+        # the staff group can change at runtime (/setgroup), so this filter is kept and updated
+        app.add_handler(MessageHandler(self._staff_chats & filters.REPLY & ~filters.COMMAND, self.on_staff_reply))
         # free text may wait seconds for the AI: it runs beside other updates (on_text keeps each customer's in
         # order). Tests check replies right after each update, so build_app leaves it blocking there.
         app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, self.on_text,

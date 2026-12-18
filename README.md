@@ -145,7 +145,8 @@ cp .env.example .env
 
 Fill in `.env`:
 - `TELEGRAM_BOT_TOKEN`: from @BotFather.
-- `STAFF_CHAT_ID`: add the bot to your staff group, send `/chatid` there and paste the number.
+- Staff group: add the bot to your staff group and, as the owner, send `/setgroup` there (it is saved at once,
+  no restart). Or set `STAFF_CHAT_ID` to the number `/chatid` shows; a group chosen with `/setgroup` wins.
 - `ANTHROPIC_API_KEY` (optional): lets the bot understand typed orders in Amharic, Afaan Oromo and English.
 
 Then edit **`restaurant.json`**:

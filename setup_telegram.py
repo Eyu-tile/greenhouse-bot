@@ -56,8 +56,8 @@ async def main() -> None:
 
         for label, chat_id in (("Kitchen", cfg.kitchen_chat_id), ("Support", cfg.support_chat_id)):
             if not chat_id:
-                print(f"⚠️  {label} chat not set: add the bot to your staff group, send /chatid there, "
-                      "and put the number in STAFF_CHAT_ID in .env")
+                print(f"⚠️  {label} chat not set: add the bot to your staff group and send /setgroup there "
+                      "(or put the /chatid number in STAFF_CHAT_ID in .env)")
                 continue
             try:
                 chat = await bot.get_chat(chat_id)
