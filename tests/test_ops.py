@@ -284,8 +284,8 @@ async def test_opening_hours_and_scheduled_orders(tmp_path):
         await setup_team(h, api)
         bot = bot_of(h)
         now_local = R.local(time.time(), 3)
-        start = f"{(now_local.tm_hour + 2) % 24:02d}:00"
-        end = f"{(now_local.tm_hour + 6) % 24:02d}:00"
+        start = f"{(now_local.tm_hour + 3) % 24:02d}:00"
+        end = f"{(now_local.tm_hour + 7) % 24:02d}:00"
         await api.ok("/api/staff/rules", OWNER, rules={"hours": {"enabled": True, "open": start, "close": end}})
         menu = (await api.c.get("/api/menu")).json()
         assert menu["open"] is False and menu["open_info"]["opens_at"].startswith("today") or \

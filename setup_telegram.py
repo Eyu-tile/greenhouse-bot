@@ -24,6 +24,7 @@ COMMANDS = [
     BotCommand("track", "Track your order"),
     BotCommand("team", "Talk to a person"),
     BotCommand("help", "Address, phones & info"),
+    BotCommand("rider", "Deliver for GREEN HOUSE"),
 ]
 
 

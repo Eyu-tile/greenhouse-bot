@@ -534,7 +534,7 @@ class OpsMixin:
         return {
             "days": days, "from": start,
             "orders": len(good), "sales": sum(o.total for o in good),
-            "avg_order": int(sum(o.total for o in good) / len(good)) if good else 0,
+            "avg_order": int(round(sum(o.total for o in good) / len(good) / 100.0)) * 100 if good else 0,
             "deliveries": sum(1 for o in good if o.is_delivery), "pickups": sum(1 for o in good if not o.is_delivery),
             "avg_delivery_min": round(sum(times) / len(times)) if times else None,
             "rejected": sum(1 for o in orders if o.status == db.REJECTED),

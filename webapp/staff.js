@@ -9,12 +9,16 @@
   const { $, esc, api, money, haptic, toast, clock, tg } = G;
 
   let role = null;
-  let tab = "orders";        // managers: orders | menu | team
+  let tab = "orders";        // managers: orders | map | menu | team | reports | shop
   let filter = "new";        // managers' order filter
   let B = null;              // the last board from the server
   let team = null;
   let invite = null;         // { role, link } just created
   let menuQuery = "";
+  let edits = null;          // menu edits (prices, hidden, extra dishes)
+  let reportDays = 1, report = null;
+  let shopRules = null, promoList = null;
+  const photos = {};         // rider applicants' photos (object URLs)
   let timer = null;
   let lastSig = "";
   let lastNew = -1;
@@ -29,10 +33,18 @@
     { id: "cooking", label: "Cooking", st: ["accepted"] },
     { id: "ready", label: "Ready", st: ["ready"] },
     { id: "out", label: "On the way", st: ["out_for_delivery"] },
-    { id: "done", label: "Done", st: ["delivered", "rejected"] },
+    { id: "done", label: "Done", st: ["delivered", "rejected", "cancelled"] },
   ];
 
   // ---------------- helpers ----------------
+  const birr = (c) => (c == null ? "" : String(Math.round(c) / 100));
+  const cents = (v) => Math.round(parseFloat(String(v).replace(/,/g, "")) * 100);
+  function whenText(t) {
+    const d = new Date(t * 1000), today = new Date();
+    const days = Math.round((new Date(d.toDateString()) - new Date(today.toDateString())) / 864e5);
+    return (days === 0 ? "today " : days === 1 ? "tomorrow " : d.toLocaleDateString([], { weekday: "short" }) + " ") + clock(t);
+  }
+  function schedTag(o) { return o.scheduled_for ? '<span class="sched">🗓 For ' + esc(whenText(o.scheduled_for)) + "</span>" : ""; }
   function ago(t) {
     const m = Math.max(0, Math.round((B.now - t) / 60));
     return m < 1 ? "now" : m < 60 ? m + " min" : Math.floor(m / 60) + " h " + (m % 60) + " min";
@@ -51,7 +63,9 @@
   }
   function phoneLink(p, label) { return p ? '<a class="call" href="tel:' + esc(p.replace(/\s/g, "")) + '">' + (label || "📞 " + esc(p)) + "</a>" : ""; }
   function payLine(o) {
-    if (o.payment === "cash") return '<span class="pay-tag cash">💵 Cash · collect ' + money(o.total) + "</span>";
+    const off = o.discount ? ' <span class="muted">(' + money(o.discount) + " off" + (o.promo ? " · " + esc(o.promo === "LOYALTY" ? "🎁 loyalty" : o.promo) : "") + ")</span>" : "";
+    if (o.payment === "cash") return '<span class="pay-tag cash">💵 Cash · collect ' + money(o.total) + "</span>" + off;
+    if (o.payment === "chapa") return '<span class="pay-tag ok">✅ Paid online · ' + money(o.total) + "</span>" + off;
     if ((o.payment || "").startsWith("transfer")) {
       const name = o.payment.split(":")[1] || "Transfer";
       return '<span class="pay-tag ' + (o.paid ? "ok" : "warn") + '">📱 ' + esc(name) + " · " + money(o.total) + (o.paid ? " ✓" : " · check receipt") + "</span>" +
@@ -64,7 +78,7 @@
       (o.notes ? '<div class="oc-notes">⚠ ' + esc(o.notes.toUpperCase()) + "</div>" : "");
   }
   function statusPill(o) {
-    const map = { new: ["NEW", "new"], accepted: ["COOKING", "cook"], ready: ["READY", "ready"], out_for_delivery: ["ON THE WAY", "out"], delivered: [o.fulfillment === "pickup" ? "PICKED UP" : "DELIVERED", "done"], rejected: ["REJECTED", "rej"] };
+    const map = { new: ["NEW", "new"], accepted: ["COOKING", "cook"], ready: ["READY", "ready"], out_for_delivery: ["ON THE WAY", "out"], delivered: [o.fulfillment === "pickup" ? "PICKED UP" : "DELIVERED", "done"], rejected: ["REJECTED", "rej"], cancelled: ["CANCELLED", "rej"] };
     const [t, c] = map[o.status] || [o.status, ""];
     return '<span class="st st-' + c + '">' + t + "</span>";
   }
@@ -91,7 +105,7 @@
     const newCount = B.orders.filter((o) => o.status === "new").length;
     if (MANAGER() && lastNew >= 0 && newCount > lastNew) { haptic("ok"); toast("🔔 New order!"); }
     lastNew = newCount;
-    const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + Math.floor(B.now / 60);
+    const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + Math.floor(B.now / 60);
     if (force || sig !== lastSig) { lastSig = sig; paint(!force); }
   }
   async function act(id, action, extra) {
@@ -111,7 +125,7 @@
     if (G._view !== "staff") return;
     const active = document.activeElement;
     if (fromPoll && active && (active.tagName === "SELECT" || (active.tagName === "INPUT" && active.closest("#staff-body")))) return; // don't yank it while someone types or picks
-    const tabs = MANAGER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team"]] : [];
+    const tabs = MANAGER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] : [];
     $("#app").innerHTML =
       '<div class="top staff-top"><div class="brand"><img src="/assets/logo.png" alt="">STAFF</div><div class="top-r">' +
       '<span class="role-pill">' + esc(ROLE_LABEL[role] || role) + "</span>" +
@@ -131,6 +145,8 @@
     if (tab === "map") return mapTab();
     if (tab === "menu") return menuTab();
     if (tab === "team") return teamTab();
+    if (tab === "reports") return reportsTab();
+    if (tab === "shop") return shopTab();
     return board();
   }
 
@@ -143,7 +159,9 @@
     if (f.id !== "done") list.sort((a, b) => a.created - b.created);
     return '<div class="stats"><div><small>ORDERS</small><b>' + (s.orders || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
       "</b></div><div><small>TO COLLECT</small><b>" + money(s.cash_open || 0) + "</b></div></div>" +
-      (B.shop_open ? "" : '<div class="closed">😴 The shop is CLOSED: customers can\'t order. Tap CLOSED above to open.</div>') +
+      (B.shop_open ? (B.open_info && !B.open_info.open ? '<div class="closed">🕒 Closed by the opening hours' + (B.open_info.opens_at ? ": opens " + esc(B.open_info.opens_at) : "") + ". Customers can still order for later.</div>" : "") :
+        '<div class="closed">😴 The shop is CLOSED: customers can\'t order. Tap CLOSED above to open.</div>') +
+      (B.applications ? '<button class="banner-btn" data-tab="team">🛵 ' + B.applications + " rider application" + (B.applications > 1 ? "s" : "") + " waiting <b>Review →</b></button>" : "") +
       '<nav class="chips staff-chips">' + FILTERS.map((x) => '<button class="chip' + (x.id === filter ? " on" : "") + '" data-filter="' + x.id + '">' + x.label +
         (counts[x.id] ? '<b class="cnt' + (x.id === "new" ? " hot" : "") + '">' + counts[x.id] + "</b>" : "") + "</button>").join("") + "</nav>" +
       (list.length ? list.map(managerCard).join("") : '<div class="empty">' + (f.id === "new" ? "No new orders. New ones pop up here (and in your Telegram chat)." : "Nothing here right now.") + "</div>") +
@@ -155,7 +173,7 @@
     }
     if (!B.riders || !B.riders.length) return '<div class="oc-rider muted">🛵 No riders yet: invite one in Team</div>';
     return '<label class="oc-rider pick">🛵 <select data-assign="' + o.id + '"><option value="">' + (o.rider_id ? "— remove rider —" : "Choose a rider…") + "</option>" +
-      B.riders.map((r) => '<option value="' + r.id + '"' + (r.id === o.rider_id ? " selected" : "") + ">" + esc(r.name) + (r.busy ? " · " + r.busy + " active" : " · free") + "</option>").join("") +
+      B.riders.map((r) => '<option value="' + r.id + '"' + (r.id === o.rider_id ? " selected" : "") + ">" + (r.on_duty ? "🟢 " : "⚪️ ") + esc(r.name) + (r.busy ? " · " + r.busy + " active" : r.on_duty ? " · free" : " · off duty") + "</option>").join("") +
       "</select></label>";
   }
   function managerCard(o) {
@@ -172,16 +190,19 @@
     } else if (o.status === "out_for_delivery") {
       actions = '<button class="btn block sm" data-act="done" data-id="' + o.id + '">DELIVERED <i>✓</i></button>';
     }
+    const live = !["delivered", "rejected", "cancelled"].includes(o.status);
     return '<div class="oc">' +
       '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
-      itemsHtml(o) +
+      schedTag(o) + itemsHtml(o) +
       '<div class="oc-meta"><div>👤 ' + esc(o.customer || "Customer") + " " + phoneLink(o.phone) + "</div>" +
       (o.fulfillment === "delivery" ? '<div>📍 ' + esc(cleanAddress(o.address)) + (o.km_from_shop != null ? ' <span class="muted">· ' + o.km_from_shop + " km</span>" : "") +
         ' <a class="mini" href="' + esc(navLink(o)) + '" data-open>' + (o.lat != null ? "Pin" : "Map") + "</a></div>" : "") +
       "<div>" + payLine(o) + "</div>" + (o.status === "accepted" ? "<div>" + timerHtml(o) + "</div>" : "") + "</div>" +
       riderPicker(o) +
       (actions ? '<div class="oc-act">' + actions + "</div>" : "") +
-      (o.rating ? '<div class="oc-meta">' + "⭐".repeat(o.rating) + "</div>" : "") +
+      (o.rating || o.rider_rating ? '<div class="oc-meta">' + (o.rating ? "Food " + "⭐".repeat(o.rating) : "") + (o.rider_rating ? " · Rider " + "⭐".repeat(o.rider_rating) : "") + "</div>" : "") +
+      '<div class="oc-foot">' + (o.drop_code && live && o.fulfillment === "delivery" ? '<span class="muted">🔐 Code ' + esc(o.drop_code) + "</span>" : "<span></span>") +
+      (o.blocked ? '<span class="pay-tag warn">🚫 Blocked</span>' : '<button class="mini danger" data-block="' + o.user_id + '" data-name="' + esc(o.customer || "") + '">🚫 Block</button>') + "</div>" +
       "</div>";
   }
 
@@ -191,7 +212,7 @@
     const done = B.orders.filter((o) => o.status !== "accepted");
     return '<div class="stats"><div><small>TO COOK</small><b>' + cooking.length + "</b></div><div><small>READY · LAST HOUR</small><b>" + done.length + "</b></div></div>" +
       (cooking.length ? cooking.map((o) => '<div class="oc ticket">' +
-        '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + kind(o) + timerHtml(o) + "</div>" + itemsHtml(o, true) +
+        '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + kind(o) + timerHtml(o) + "</div>" + schedTag(o) + itemsHtml(o, true) +
         '<div class="oc-act"><button class="btn block" data-act="ready" data-id="' + o.id + '">READY <i>✓</i></button></div></div>').join("") :
         '<div class="empty big-empty"><span class="em">🍳</span>Nothing to cook right now.<br><small>Accepted orders appear here, and you get a message.</small></div>') +
       (done.length ? '<div class="sub-h">DONE</div>' + done.map((o) => '<div class="oc faded"><div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + "</div>" +
@@ -207,9 +228,14 @@
     if (onRoad && !sharing() && !gpsError) startGps();                // heading out: share automatically
     if (!mine.length && sharing() && !localStorage.getItem("gh_gps_keep")) stopGps();  // nothing left to deliver
     const pinned = mine.filter((o) => o.lat != null);
-    return gpsCard(mine.length > 0) +
+    const cash = B.cash || { amount: 0, orders: 0 };
+    return '<div class="card duty' + (B.on_duty ? " on" : "") + '"><div class="row-between"><div><b>' + (B.on_duty ? "🟢 On duty" : "⚪️ Off duty") + '</b><div class="hint">' +
+        (B.on_duty ? "New delivery jobs come to you." : "You won't get new jobs. Switch on when you're ready.") + "</div></div>" +
+        '<button class="toggle' + (B.on_duty ? " on" : "") + '" data-duty="' + (B.on_duty ? 0 : 1) + '"><i></i></button></div></div>' +
+      gpsCard(mine.length > 0) +
       (pinned.length ? '<div class="card map-card"><div id="rider-slot" class="map-slot"></div></div>' : "") +
-      '<div class="stats"><div><small>DELIVERED TODAY</small><b>' + (doneToday.delivered || 0) + "</b></div><div><small>CASH COLLECTED</small><b>" + money(doneToday.cash || 0) + "</b></div></div>" +
+      '<div class="stats"><div><small>DELIVERED TODAY</small><b>' + (doneToday.delivered || 0) + "</b></div><div><small>CASH IN HAND</small><b>" + money(cash.amount) + "</b></div></div>" +
+      (cash.amount ? '<p class="hint" style="margin:-4px 18px 10px">' + cash.orders + " cash order" + (cash.orders > 1 ? "s" : "") + " not handed over yet. Give it to the admin; they confirm it in their app.</p>" : "") +
       (B.phone ? "" : '<div class="card"><h3>Your phone number</h3><p class="hint" style="margin:0 0 8px">Customers see it when you\'re on the way.</p><input class="field" id="my-phone" inputmode="tel" placeholder="09…"><button class="btn block sm" style="margin-top:10px" data-savephone>SAVE <i>✓</i></button></div>') +
       '<div class="sub-h">MY DELIVERIES</div>' +
       (mine.length ? mine.map((o) => riderCard(o, true)).join("") : '<div class="empty">No deliveries yet. Take one below.</div>') +
@@ -221,9 +247,9 @@
     if (!mine) action = '<button class="btn block sm" data-act="take" data-id="' + o.id + '">TAKE THIS JOB <i>→</i></button>';
     else if (o.status === "accepted") action = '<button class="btn block sm" disabled>COOKING · ' + (o.accepted && o.eta ? "READY ~" + clock(o.accepted + o.eta * 60) : "WAIT") + "</button>";
     else if (o.status === "ready") action = '<button class="btn block sm" data-act="out" data-id="' + o.id + '">PICKED UP · GO <i>→</i></button>';
-    else if (o.status === "out_for_delivery") action = '<button class="btn block sm" data-act="done" data-id="' + o.id + '" data-confirm="Delivered ' + esc(o.code) + '?' + (o.payment === "cash" ? " Collected " + money(o.total) + " cash?" : "") + '">DELIVERED <i>✓</i></button>';
+    else if (o.status === "out_for_delivery") action = '<button class="btn block sm" data-deliver="' + o.id + '">DELIVERED · ENTER CODE <i>✓</i></button>';
     return '<div class="oc rider-job' + (mine ? " mine" : "") + '">' +
-      '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
+      '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + '<span class="ago">' + ago(o.created) + "</span></div>" + schedTag(o) +
       '<div class="addr-big">📍 ' + esc(cleanAddress(o.address)) + "</div>" +
       (o.km_from_me != null ? '<div class="hint">' + G.kmText(o.km_from_me) + " from you</div>" : "") +
       '<div class="rj-btns"><a class="mini nav" href="' + esc(navLink(o)) + '" data-open>🧭 ' + (o.lat != null ? "Navigate" : "Find on map") + "</a>" + phoneLink(o.phone, "📞 Call " + esc((o.customer || "customer").split(" ")[0])) + "</div>" +
@@ -244,9 +270,11 @@
       (B.shop ? "" : '<div class="closed">📍 Set the shop\'s location so distances and the customer map start from it.</div>') +
       '<div class="card"><h3>Shop location</h3><div class="rj-btns" style="margin-top:0"><button class="mini" data-setshop="me">📍 I\'m at the shop: use my location</button><button class="mini" data-setshop="center">⌖ Use the map centre</button></div></div>' +
       '<div class="sub-h">RIDERS · ' + riders.length + "</div>" +
-      (riders.length ? '<div class="card list">' + riders.map((r) => '<div class="li"><span><b>' + esc(r.name) + '</b><br><small class="muted">' +
-        (r.busy ? r.busy + " active job" + (r.busy > 1 ? "s" : "") : "free") + " · " + (r.pos ? "📍 " + seen(r.pos.at) : "location off") + "</small></span>" +
-        (r.pos ? '<button class="mini" data-focus="' + r.id + '">Show</button>' : "") + phoneLink(r.phone, "📞") + "</div>").join("") + "</div>" :
+      (riders.length ? '<div class="card list">' + riders.map((r) => '<div class="li wrap"><span><b>' + (r.on_duty ? "🟢 " : "⚪️ ") + esc(r.name) + '</b><br><small class="muted">' +
+        (r.on_duty ? (r.busy ? r.busy + " active job" + (r.busy > 1 ? "s" : "") : "free") : "off duty") + " · " + (r.pos ? "📍 " + seen(r.pos.at) : "location off") +
+        (r.cash && r.cash.amount ? ' · <b class="cash-due">💵 holds ' + money(r.cash.amount) + "</b>" : "") + "</small></span>" +
+        '<span class="li-btns">' + (r.pos ? '<button class="mini" data-focus="' + r.id + '">Show</button>' : "") + phoneLink(r.phone, "📞") +
+        (r.cash && r.cash.amount ? '<button class="mini" data-cash="' + r.id + '" data-amount="' + money(r.cash.amount) + '" data-name="' + esc(r.name) + '">Received ✓</button>' : "") + "</span></div>").join("") + "</div>" :
         '<div class="empty">No riders yet. Invite one in Team.</div>') +
       (unpinned ? '<p class="hint" style="margin:12px 18px">' + unpinned + " active deliver" + (unpinned > 1 ? "ies have" : "y has") + " no map pin (the customer typed the address).</p>" : "") +
       '<div style="height:40px"></div>';
@@ -327,32 +355,175 @@
     const M = G.menu();
     const out = new Set(B.sold_out || []);
     const q = menuQuery.trim().toLowerCase();
+    if (!edits) { api("/api/staff/menu-edit", {}).then((r) => { edits = r; lastSig = ""; paint(); }).catch((e) => toast(e.message)); }
+    const ed = Object.fromEntries(((edits && edits.items) || []).map((x) => [x.id, x]));
+    const hidden = ((edits && edits.items) || []).filter((x) => x.hidden && (!q || x.name.toLowerCase().includes(q)));
+    const tag = (i) => { const e = ed[i.id]; if (!e) return ""; const changed = e.new_price || (e.variants || []).some((v) => v.new_price); return (e.custom ? ' <small class="tag-new">EXTRA</small>' : "") + (changed ? ' <small class="tag-new">PRICE ' + money(i.price || (i.variants[0] || {}).price) + "</small>" : ""); };
     return '<div class="card"><div class="row-between"><div><b>Taking orders</b><div class="hint">' + (B.shop_open ? "Customers can order now." : "Closed: customers can look but not order.") + '</div></div>' +
       '<button class="toggle' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '"><i></i></button></div></div>' +
+      '<div class="rj-btns" style="margin:0 16px"><button class="mini" data-adddish>＋ Add a dish</button></div>' +
       '<label class="search">🔎<input id="menu-q" placeholder="Find a dish…" value="' + esc(menuQuery) + '" autocomplete="off"></label>' +
-      '<div class="hint" style="margin:10px 18px 0">Switch off what ran out today. It comes back on when you switch it on.</div>' +
+      '<div class="hint" style="margin:10px 18px 0">Switch off what ran out today. ✏️ changes the price or hides a dish (the website menu stays as it is).</div>' +
       M.categories.map((c) => {
         const its = M.items.filter((i) => i.category === c.id && (!q || i.name.toLowerCase().includes(q)));
         if (!its.length) return "";
         return '<div class="sub-h">' + esc(c.emoji) + " " + esc(c.name.toUpperCase()) + "</div><div class=\"card list\">" + its.map((i) =>
-          '<div class="li"><span class="' + (out.has(i.id) ? "struck" : "") + '">' + esc(i.name) + "</span>" +
-          '<button class="toggle' + (out.has(i.id) ? "" : " on") + '" data-soldout="' + esc(i.id) + '" data-val="' + (out.has(i.id) ? 0 : 1) + '"><i></i></button></div>').join("") + "</div>";
-      }).join("") + '<div style="height:40px"></div>';
+          '<div class="li"><span class="' + (out.has(i.id) ? "struck" : "") + '">' + esc(i.name) + tag(i) + '<br><small class="muted">' + money(i.price != null ? i.price : (i.variants[0] || {}).price) + "</small></span>" +
+          '<span class="li-btns"><button class="mini" data-editdish="' + esc(i.id) + '">✏️</button><button class="toggle' + (out.has(i.id) ? "" : " on") + '" data-soldout="' + esc(i.id) + '" data-val="' + (out.has(i.id) ? 0 : 1) + '"><i></i></button></span></div>').join("") + "</div>";
+      }).join("") +
+      (hidden.length ? '<div class="sub-h">HIDDEN FROM THE MENU</div><div class="card list">' + hidden.map((x) => '<div class="li"><span class="struck">' + esc(x.name) + '</span><button class="mini" data-unhide="' + esc(x.id) + '">Show again</button></div>').join("") + "</div>" : "") +
+      '<div style="height:40px"></div>';
   }
 
   // ---------------- managers: team ----------------
   function teamTab() {
     if (!team) { loadTeam(); return '<div class="empty">Loading…</div>'; }
     const labels = { admin: "🧾 Admin / cashier", kitchen: "🍳 Kitchen", rider: "🛵 Rider" };
-    return '<div class="card"><h3>Invite someone</h3><p class="hint" style="margin:0 0 10px">Each link works once, for one person, for 7 days. They open it, tap Start, and they\'re in.</p>' +
+    const bot = G.menu().bot_username;
+    const apps = team.applications || [];
+    for (const a of apps) if (a.photo && !photos[a.id]) loadPhoto(a.id);
+    return (apps.length ? '<div class="sub-h">RIDER APPLICATIONS · ' + apps.length + "</div>" + apps.map((a) => '<div class="oc app-card">' +
+        '<div class="app-row">' + (a.photo ? '<img class="app-photo" ' + (photos[a.id] ? 'src="' + photos[a.id] + '"' : "") + ' alt="">' : '<div class="app-photo none">🛵</div>') +
+        "<div><b>" + esc(a.name) + "</b>" + (a.username ? ' <small class="muted">@' + esc(a.username) + "</small>" : "") + "<br>" + phoneLink(a.phone) + ' <small class="pay-tag ok">✓ own number</small><br><small>' + esc(a.vehicle) + (a.plate ? " · " + esc(a.plate) : "") + " · applied " + ago(a.at) + " ago</small></div></div>" +
+        '<div class="oc-act"><button class="btn block sm" data-app="' + a.id + '" data-ok="1">APPROVE <i>✓</i></button><button class="ghost danger" data-app="' + a.id + '" data-ok="0">Reject</button></div></div>').join("") : "") +
+      (bot ? '<div class="card"><h3>Find riders</h3><p class="hint" style="margin:0 0 10px">Share this link in your channel. Riders sign up with their own Telegram phone number, and you approve them here.</p><code class="inv-code">https://t.me/' + esc(bot) + '?start=rider</code><div class="rj-btns"><button class="mini" data-share="https://t.me/' + esc(bot) + '?start=rider" data-text="Ride with GREEN HOUSE 🛵 Sign up here:">📤 Share</button><button class="mini" data-copy="https://t.me/' + esc(bot) + '?start=rider">⧉ Copy</button></div></div>' : "") +
+      '<div class="card"><h3>Invite someone</h3><p class="hint" style="margin:0 0 10px">Each link works once, for one person, for 7 days. They open it, tap Start, and they\'re in.</p>' +
       '<div class="inv-row">' + team.can_invite.map((r) => '<button class="chip" data-invite="' + r + '">+ ' + labels[r] + "</button>").join("") + "</div>" +
       (invite ? '<div class="inv-link"><small>' + esc(labels[invite.role]) + ' invite</small><code>' + esc(invite.link) + '</code><div class="rj-btns"><button class="mini" data-share="' + esc(invite.link) +
         '">📤 Send in Telegram</button><button class="mini" data-copy="' + esc(invite.link) + '">⧉ Copy</button></div></div>' : "") + "</div>" +
       '<div class="sub-h">THE TEAM · ' + team.members.length + "</div>" +
       '<div class="card list">' + team.members.map((m) => '<div class="li"><span><b>' + esc(m.name || "Owner") + "</b>" + (m.username ? ' <small class="muted">@' + esc(m.username) + "</small>" : "") +
-        "<br><small class=\"muted\">" + esc(ROLE_LABEL[m.role] || m.role) + (m.phone ? " · " + esc(m.phone) : "") + "</small></span>" +
+        "<br><small class=\"muted\">" + esc(ROLE_LABEL[m.role] || m.role) + (m.role === "rider" ? (m.on_duty ? " · 🟢 on duty" : " · ⚪️ off duty") : "") + (m.phone ? " · " + esc(m.phone) : "") + (m.plate ? " · " + esc(m.plate) : "") + "</small></span>" +
         (m.fixed || (m.role === "admin" && role !== "owner") ? "" : '<button class="mini danger" data-remove="' + m.id + '" data-name="' + esc(m.name) + '">Remove</button>') + "</div>").join("") + "</div>" +
+      ((team.blocked || []).length ? '<div class="sub-h">BLOCKED CUSTOMERS</div><div class="card list">' + team.blocked.map((b) => '<div class="li"><span><b>' + esc(b.name || "Customer") + '</b><br><small class="muted">id ' + b.id + "</small></span>" +
+        '<button class="mini" data-unblock="' + b.id + '">Unblock</button></div>').join("") + "</div>" : "") +
       '<p class="hint" style="margin:14px 18px">Owners are set once in the hosting settings (OWNER_IDS). Anyone can send /myid to the bot to see their number.</p><div style="height:40px"></div>';
+  }
+  async function loadPhoto(id) {
+    photos[id] = "";
+    try {
+      const res = await fetch("/api/staff/photo", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ initData: G.initData, id }) });
+      if (res.ok) { photos[id] = URL.createObjectURL(await res.blob()); lastSig = ""; paint(); }
+    } catch (e) { /* no photo */ }
+  }
+
+  // ---------------- managers: reports ----------------
+  function reportsTab() {
+    if (!report || report.days !== reportDays) { loadReport(); }
+    const r = report && report.days === reportDays ? report : null;
+    const seg = '<div class="seg staff-tabs" style="margin-top:12px">' + [[1, "Today"], [7, "7 days"], [30, "30 days"]].map(([d, t]) => '<button data-days="' + d + '" class="' + (reportDays === d ? "on" : "") + '">' + t + "</button>").join("") + "</div>";
+    if (!r) return seg + '<div class="empty">Loading…</div>';
+    const max = Math.max(1, ...r.per_day.map((d) => d.sales));
+    return seg +
+      '<div class="stats"><div><small>ORDERS</small><b>' + r.orders + "</b></div><div><small>SALES</small><b>" + money(r.sales) + "</b></div><div><small>AVG ORDER</small><b>" + money(r.avg_order) + "</b></div></div>" +
+      '<div class="stats"><div><small>DELIVERY TIME</small><b>' + (r.avg_delivery_min != null ? r.avg_delivery_min + " min" : "–") + "</b></div><div><small>RATING</small><b>" + (r.rating != null ? r.rating + " ⭐" : "–") + "</b></div><div><small>REJECT · CANCEL</small><b>" + r.rejected + " · " + r.cancelled + "</b></div></div>" +
+      (r.per_day.length > 1 ? '<div class="card"><h3>Sales by day</h3><div class="bars">' + r.per_day.map((d) => '<div class="bar" title="' + esc(d.day) + '"><i style="height:' + Math.max(3, Math.round(d.sales / max * 100)) + '%"></i><small>' + esc(d.day.slice(8)) + "</small></div>").join("") + "</div></div>" : "") +
+      '<div class="sub-h">TOP DISHES</div><div class="card list">' + (r.top.length ? r.top.map((t, n) => '<div class="li"><span>' + (n + 1) + ". " + esc(t.name) + '</span><span class="muted">' + t.qty + " · " + money(t.sales) + "</span></div>").join("") : '<div class="li"><span class="muted">No orders yet</span></div>') + "</div>" +
+      '<div class="sub-h">RIDERS</div><div class="card list">' + (r.riders.length ? r.riders.map((x) => '<div class="li"><span><b>' + esc(x.name) + '</b><br><small class="muted">' + x.deliveries + " deliveries" + (x.avg_min != null ? " · " + x.avg_min + " min door to door" : "") + (x.rating != null ? " · " + x.rating + "⭐" : "") + '</small></span><span class="muted">💵 ' + money(x.cash) + "</span></div>").join("") : '<div class="li"><span class="muted">No deliveries yet</span></div>') + "</div>" +
+      (r.payments.length ? '<div class="sub-h">PAID WITH</div><div class="card list">' + r.payments.map((x) => '<div class="li"><span>' + esc({ cash: "💵 Cash", chapa: "✅ Online (Chapa)", card: "💳 Card" }[x.method] || "📱 " + x.method) + '</span><span class="muted">' + money(x.total) + "</span></div>").join("") + "</div>" : "") +
+      ((r.handovers || []).length ? '<div class="sub-h">CASH HANDED OVER</div><div class="card list">' + r.handovers.map((h) => '<div class="li"><span>' + esc(riderName(h.rider_id)) + '<br><small class="muted">' + esc(whenText(h.at)) + '</small></span><span class="muted">' + money(h.amount) + "</span></div>").join("") + "</div>" : "") +
+      (r.discounts ? '<p class="hint" style="margin:10px 18px">Promo codes and loyalty rewards gave ' + money(r.discounts) + " off.</p>" : "") +
+      '<div class="rj-btns" style="margin:14px 16px"><button class="btn block sm" data-csv>📄 SEND ME THE ORDERS (CSV) <i>→</i></button></div>' +
+      '<p class="hint" style="margin:0 18px">The file comes to your Telegram chat. It opens in Excel or Google Sheets. Owners also get a summary in the chat every night after closing.</p><div style="height:40px"></div>';
+  }
+  function riderName(id) { const r = (B.riders || []).find((x) => x.id === id); return r ? r.name : "Rider"; }
+  async function loadReport() {
+    const d = reportDays;
+    try { const r = await api("/api/staff/report", { days: d }); if (d === reportDays) { report = r; lastSig = ""; paint(); } } catch (e) { toast(e.message); }
+  }
+
+  // ---------------- managers: shop rules ----------------
+  const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  function shopTab() {
+    if (!shopRules) { loadRules(); return '<div class="empty">Loading…</div>'; }
+    const R = shopRules.rules, owner = role === "owner";
+    const dis = owner ? "" : " disabled";
+    const num = (id, v, unit, step) => '<label class="num"><input class="field" id="' + id + '" inputmode="decimal" value="' + esc(v == null ? "" : String(v)) + '"' + dis + (step ? ' step="' + step + '"' : "") + "><small>" + unit + "</small></label>";
+    const tog = (id, on) => '<button class="toggle' + (on ? " on" : "") + '" data-rtoggle="' + id + '"' + dis + "><i></i></button>";
+    const d = R.delivery, h = R.hours;
+    return (owner ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
+      '<div class="card"><div class="row-between"><div><h3 style="margin:0">Opening hours</h3><div class="hint">' + (h.enabled ? "The shop opens and closes by itself." : "Off: only the OPEN / CLOSED switch decides.") + "</div></div>" + tog("hours.enabled", h.enabled) + "</div>" +
+        '<div class="grid2"><label>Opens<input class="field" type="time" id="hours.open" value="' + esc(h.open) + '"' + dis + "></label><label>Closes<input class=\"field\" type=\"time\" id=\"hours.close\" value=\"" + esc(h.close) + '"' + dis + "></label></div>" +
+        '<div class="hint" style="margin-top:10px">Closed on</div><div class="inv-row">' + DAYS.map((n, i) => '<button class="chip' + (h.closed_days.includes(i) ? " on" : "") + '" data-day="' + i + '"' + dis + ">" + n + "</button>").join("") + "</div></div>" +
+      '<div class="card"><h3>Delivery fee and zone</h3><p class="hint" style="margin:0 0 8px">Needs the shop location (Map tab). Orders without a map pin pay the base fee.</p>' +
+        '<div class="grid2"><label>Base fee' + num("delivery.base_fee", d.base_fee == null ? birr(shopRules.restaurant_fee) : birr(d.base_fee), "birr") + "</label><label>Per extra km" + num("delivery.per_km", birr(d.per_km), "birr") + "</label>" +
+        "<label>First km free" + num("delivery.free_km", d.free_km, "km") + "</label><label>Furthest we go" + num("delivery.max_km", d.max_km || "", "km") + "</label></div>" +
+        '<p class="hint" style="margin:8px 0 0">Example: 3 km away = ' + money(exampleFee(d, 3)) + ". Leave “furthest” empty for no limit.</p></div>" +
+      '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div>" +
+        '<div class="grid2" style="margin-top:10px"><label>Open orders per customer' + num("limits.max_open", R.limits.max_open, "max") + "</label></div></div>" +
+      '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind admins after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
+        "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label></div></div>" +
+      '<div class="card"><div class="row-between"><div><h3 style="margin:0">Order for later</h3><div class="hint">Customers pick a time; the kitchen gets a reminder.</div></div>' + tog("schedule.enabled", R.schedule.enabled) + "</div>" +
+        '<div class="grid2" style="margin-top:10px"><label>At least ahead' + num("schedule.min_ahead", R.schedule.min_ahead, "min") + "</label><label>Up to" + num("schedule.max_days", R.schedule.max_days, "days") + "</label></div></div>" +
+      '<div class="card"><div class="row-between"><div><h3 style="margin:0">Loyalty reward</h3><div class="hint">After every N delivered orders, the next one is cheaper.</div></div>' + tog("loyalty.enabled", R.loyalty.enabled) + "</div>" +
+        '<div class="grid2" style="margin-top:10px"><label>Every' + num("loyalty.every", R.loyalty.every, "orders") + "</label><label>Reward" + num("loyalty.reward", birr(R.loyalty.reward), "birr off") + "</label></div></div>" +
+      (owner ? '<div style="margin:0 16px"><button class="btn block" data-saverules>SAVE SHOP RULES <i>✓</i></button></div>' : "") +
+      promosCard(owner) + '<div style="height:40px"></div>';
+  }
+  function exampleFee(d, km) {
+    const base = d.base_fee == null ? shopRules.restaurant_fee : d.base_fee;
+    return Math.round((base + Math.ceil(Math.max(0, km - (d.free_km || 0))) * (d.per_km || 0)) / 100) * 100;
+  }
+  function promosCard(owner) {
+    if (!promoList) { api("/api/staff/promos", {}).then((r) => { promoList = r.promos; lastSig = ""; paint(); }).catch(() => {}); return ""; }
+    return '<div class="sub-h">PROMO CODES</div><div class="card list">' + (promoList.length ? promoList.map((p) => '<div class="li"><span><b>' + esc(p.code) + "</b> " +
+        (p.kind === "percent" ? p.value + "% off" : money(p.value) + " off") + '<br><small class="muted">used ' + p.used + (p.max_uses ? " / " + p.max_uses : "") + (p.min_total ? " · min " + money(p.min_total) : "") + (p.once_per_customer ? " · once per customer" : "") +
+        (p.until ? " · until " + esc(new Date(p.until * 1000).toLocaleDateString()) : "") + (p.active ? "" : " · paused") + "</small></span>" +
+        (owner ? '<button class="mini danger" data-delpromo="' + esc(p.code) + '">Delete</button>' : "") + "</div>").join("") : '<div class="li"><span class="muted">No codes yet</span></div>') + "</div>" +
+      (owner ? '<div class="card"><h3>New code</h3><div class="grid2"><label>Code<input class="field" id="pr-code" placeholder="LUNCH10" autocapitalize="characters"></label>' +
+        '<label>Type<select class="field" id="pr-kind"><option value="percent">% off</option><option value="amount">birr off</option></select></label>' +
+        '<label>Value<input class="field" id="pr-value" inputmode="decimal" placeholder="10"></label><label>Min order (birr)<input class="field" id="pr-min" inputmode="decimal" placeholder="0"></label>' +
+        '<label>Max uses (all)<input class="field" id="pr-max" inputmode="numeric" placeholder="no limit"></label><label>Valid for (days)<input class="field" id="pr-days" inputmode="numeric" placeholder="no end"></label></div>' +
+        '<button class="btn block sm" style="margin-top:12px" data-addpromo>ADD CODE <i>＋</i></button></div>' : "");
+  }
+  async function loadRules() {
+    try { shopRules = await api("/api/staff/rules", {}); } catch (e) { toast(e.message); return; }
+    lastSig = ""; paint();
+  }
+  function readRules() {
+    const R = JSON.parse(JSON.stringify(shopRules.rules));
+    const val = (id) => (document.getElementById(id) || {}).value;
+    const n = (id) => { const v = val(id); return v === "" || v == null ? null : Number(v); };
+    R.hours.open = val("hours.open") || R.hours.open; R.hours.close = val("hours.close") || R.hours.close;
+    R.delivery.base_fee = val("delivery.base_fee") === "" ? null : cents(val("delivery.base_fee"));
+    R.delivery.per_km = cents(val("delivery.per_km") || 0); R.delivery.free_km = n("delivery.free_km") || 0; R.delivery.max_km = n("delivery.max_km") || 0;
+    R.limits.max_open = n("limits.max_open") || 2;
+    for (const k of ["new_min", "customer_min", "norider_min"]) R.alarms[k] = n("alarms." + k) || R.alarms[k];
+    R.schedule.min_ahead = n("schedule.min_ahead") || 30; R.schedule.max_days = n("schedule.max_days") || 2;
+    R.loyalty.every = n("loyalty.every") || 10; R.loyalty.reward = cents(val("loyalty.reward") || 0);
+    return R;
+  }
+
+  // ---------------- sheets: delivery code, dish editor ----------------
+  function deliverSheet(o) {
+    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">Delivered ' + esc(o.code) + "?</h3>" +
+      '<p class="hint" style="margin:0 0 12px">Ask the customer for the <b>4-digit code</b> in their app or chat.' + (o.payment === "cash" ? " Collect <b>" + money(o.total) + "</b> cash." : " It's paid: nothing to collect.") + "</p>" +
+      '<input class="field code-in" id="drop-code" inputmode="numeric" maxlength="4" placeholder="• • • •" autocomplete="one-time-code">' +
+      '<button class="btn block" style="margin-top:14px" data-confirmdrop="' + o.id + '">CONFIRM DELIVERED <i>✓</i></button>' +
+      '<p class="hint">No code? Call the admin: they can mark it delivered.</p>');
+    setTimeout(() => { const i = $("#drop-code"); if (i) i.focus(); }, 250);
+  }
+  function dishSheet(id) {
+    const x = ((edits && edits.items) || []).find((i) => i.id === id);
+    if (!x) return toast("Loading the menu… try again in a second.");
+    const prices = x.variants.length ? x.variants.map((v) => '<label>' + esc(v.name) + ' (website ' + money(v.price) + ')<input class="field" data-vprice="' + esc(v.id) + '" inputmode="decimal" placeholder="' + birr(v.price) + '" value="' + birr(v.new_price) + '"></label>').join("") :
+      '<label>' + (x.custom ? "Price" : "New price (website " + money(x.price) + ")") + '<input class="field" id="dish-price" inputmode="decimal" placeholder="' + birr(x.price) + '" value="' + birr(x.custom ? x.price : x.new_price) + '"></label>';
+    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">' + esc(x.name) + "</h3>" + '<div class="grid2">' + prices + "</div>" +
+      '<p class="hint">Leave empty to use the website price.</p>' +
+      '<button class="btn block" data-savedish="' + esc(id) + '">SAVE PRICE <i>✓</i></button>' +
+      '<div class="rj-btns"><button class="mini" data-hidedish="' + esc(id) + '">🙈 Hide from the menu</button>' + (x.custom ? '<button class="mini danger" data-deldish="' + esc(id) + '">Delete this dish</button>' : "") + "</div>");
+  }
+  function addDishSheet() {
+    const cats = (edits && edits.categories) || G.menu().categories;
+    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">Add a dish</h3>' +
+      '<input class="field" id="nd-name" placeholder="Name, e.g. Avocado Toast"><div class="grid2" style="margin-top:8px"><label>Price (birr)<input class="field" id="nd-price" inputmode="decimal"></label>' +
+      '<label>Category<select class="field" id="nd-cat">' + cats.map((c) => '<option value="' + esc(c.id) + '">' + esc(c.name) + "</option>").join("") + "</select></label></div>" +
+      '<textarea class="field" id="nd-desc" rows="2" placeholder="Description (optional)"></textarea><input class="field" id="nd-photo" placeholder="Photo link https://… (optional)">' +
+      '<button class="btn block" style="margin-top:12px" data-savenew>ADD TO THE MENU <i>＋</i></button><p class="hint">It shows in the app and the bot right away, on top of the website menu.</p>');
+  }
+  async function editDish(body, msg) {
+    try { edits = await api("/api/staff/menu-edit", body); toast(msg); G.closeSheet(); await G.refreshMenu(); } catch (err) { toast(err.message); }
+    lastSig = ""; paint();
   }
   async function loadTeam() {
     try { team = await api("/api/staff/team", {}); } catch (e) { toast(e.message); team = { members: [], can_invite: [] }; }
@@ -366,7 +537,7 @@
     if (!t) return;
     const d = t.dataset;
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
-    if (d.tab) { tab = d.tab; invite = null; if (tab === "team") team = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
+    if (d.tab) { tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
     if (d.filter) { filter = d.filter; lastSig = ""; paint(); haptic("light"); return; }
     if (d.act) {
       const go = () => act(Number(d.id), d.act, d.eta ? { eta: Number(d.eta) } : null);
@@ -390,7 +561,7 @@
       lastSig = ""; paint(); return;
     }
     if (d.share) {
-      const url = "https://t.me/share/url?url=" + encodeURIComponent(d.share) + "&text=" + encodeURIComponent("Join the GREEN HOUSE team 💚 Open this link and tap Start.");
+      const url = "https://t.me/share/url?url=" + encodeURIComponent(d.share) + "&text=" + encodeURIComponent(d.text || "Join the GREEN HOUSE team 💚 Open this link and tap Start.");
       if (tg && tg.openTelegramLink) tg.openTelegramLink(url); else window.open(url);
       return;
     }
@@ -401,6 +572,89 @@
       });
     }
     if (d.receipt) return showReceipt(Number(d.receipt));
+    if (d.duty !== undefined) {
+      try { B = await api("/api/staff/duty", { on: d.duty === "1" }); haptic("ok"); toast(B.on_duty ? "🟢 You're on duty" : "⚪️ Off duty"); } catch (err) { toast(err.message); }
+      lastSig = ""; paint(); return;
+    }
+    if (d.deliver) { const o = B.orders.find((x) => String(x.id) === d.deliver); if (o) deliverSheet(o); return; }
+    if (d.confirmdrop) {
+      const code = (($("#drop-code") || {}).value || "").trim();
+      if (!/^\d{4}$/.test(code)) { haptic("heavy"); toast("Type the 4 digits"); return; }
+      t.disabled = true;
+      busy = true;
+      try { const r = await api("/api/staff/action", { id: Number(d.confirmdrop), action: "done", code }); B = r.board; haptic("ok"); G.closeSheet(); toast("Delivered ✅"); }
+      catch (err) { haptic("heavy"); toast(err.message); t.disabled = false; }
+      finally { busy = false; }
+      lastSig = ""; paint(); return;
+    }
+    if (d.cash) {
+      return confirmThen("Got " + d.amount + " cash from " + d.name + "?", async () => {
+        try { const r = await api("/api/staff/cash", { rider: Number(d.cash) }); B = r.board; toast("Cash received ✅"); } catch (err) { toast(err.message); }
+        lastSig = ""; paint();
+      });
+    }
+    if (d.block) {
+      return confirmThen("Block " + (d.name || "this customer") + "? They won't be able to order. (Undo in Team.)", async () => {
+        try { team = Object.assign(team || {}, await api("/api/staff/block", { id: Number(d.block), block: true, name: d.name })); toast("Blocked"); } catch (err) { toast(err.message); }
+        refresh(true);
+      });
+    }
+    if (d.unblock) {
+      try { team = Object.assign(team || {}, await api("/api/staff/block", { id: Number(d.unblock), block: false })); toast("Unblocked"); } catch (err) { toast(err.message); }
+      lastSig = ""; paint(); return;
+    }
+    if (d.app) {
+      const ok = d.ok === "1";
+      const go = async () => {
+        try { const r = await api("/api/staff/application", { id: Number(d.app), approve: ok }); team.applications = r.applications; toast(ok ? "Approved: they got a message 🛵" : "Rejected"); team = null; } catch (err) { toast(err.message); }
+        refresh(true); lastSig = ""; paint();
+      };
+      return ok ? go() : confirmThen("Reject this rider?", go);
+    }
+    if (d.days) { reportDays = Number(d.days); lastSig = ""; paint(); return; }
+    if (t.hasAttribute("data-csv")) { try { await api("/api/staff/csv", { days: reportDays }); toast("Sent to your Telegram chat 📄"); } catch (err) { toast(err.message); } return; }
+    if (d.rtoggle) {
+      const [g, k] = d.rtoggle.split(".");
+      const R = readRules(); R[g][k] = !R[g][k]; shopRules.rules = R;
+      lastSig = ""; paint(); return;
+    }
+    if (d.day !== undefined) {
+      const R = readRules(); const i = Number(d.day);
+      R.hours.closed_days = R.hours.closed_days.includes(i) ? R.hours.closed_days.filter((x) => x !== i) : R.hours.closed_days.concat([i]);
+      shopRules.rules = R; lastSig = ""; paint(); return;
+    }
+    if (t.hasAttribute("data-saverules")) {
+      try { shopRules = await api("/api/staff/rules", { rules: readRules() }); haptic("ok"); toast("Saved ✅"); G.refreshMenu().catch(() => {}); } catch (err) { haptic("heavy"); toast(err.message); }
+      lastSig = ""; paint(); return;
+    }
+    if (t.hasAttribute("data-addpromo")) {
+      const v = (id) => ($("#" + id) || {}).value || "";
+      const kindV = v("pr-kind"), days = Number(v("pr-days") || 0);
+      const promo = { kind: kindV, value: kindV === "percent" ? Number(v("pr-value")) : cents(v("pr-value") || 0), min_total: cents(v("pr-min") || 0),
+        max_uses: Number(v("pr-max") || 0), once_per_customer: true, active: true, until: days ? Date.now() / 1000 + days * 86400 : 0 };
+      try { promoList = (await api("/api/staff/promos", { code: v("pr-code"), promo })).promos; toast("Code added ✅"); } catch (err) { toast(err.message); }
+      lastSig = ""; paint(); return;
+    }
+    if (d.delpromo) {
+      return confirmThen("Delete code " + d.delpromo + "?", async () => {
+        try { promoList = (await api("/api/staff/promos", { code: d.delpromo, delete: true })).promos; } catch (err) { toast(err.message); }
+        lastSig = ""; paint();
+      });
+    }
+    if (d.editdish) return dishSheet(d.editdish);
+    if (t.hasAttribute("data-adddish")) return addDishSheet();
+    if (d.savedish) {
+      const vs = document.querySelectorAll("[data-vprice]");
+      if (vs.length) { for (const i of vs) { try { edits = await api("/api/staff/menu-edit", { item: d.savedish, variant: i.dataset.vprice, price: i.value }); } catch (err) { toast(err.message); return; } } return editDish({ item: d.savedish }, "Saved ✅"); }
+      return editDish({ item: d.savedish, price: ($("#dish-price") || {}).value || "" }, "Saved ✅");
+    }
+    if (d.hidedish) return confirmThen("Hide this dish from the menu?", () => editDish({ item: d.hidedish, hidden: true }, "Hidden"));
+    if (d.unhide) return editDish({ item: d.unhide, hidden: false }, "Back on the menu ✅");
+    if (d.deldish) return confirmThen("Delete this dish?", () => editDish({ item: d.deldish, delete: true }, "Deleted"));
+    if (t.hasAttribute("data-savenew")) {
+      const v = (id) => ($("#" + id) || {}).value || "";
+      return editDish({ add: { name: v("nd-name"), price: v("nd-price"), category: v("nd-cat"), desc: v("nd-desc"), photo: v("nd-photo") } }, "Added ✅");
+    }
     if (d.gps) { if (d.gps === "on") { startGps(); localStorage.setItem("gh_gps_keep", "1"); } else { stopGps(); localStorage.removeItem("gh_gps_keep"); } lastSig = ""; paint(); return; }
     if (d.focus) {
       const r = (B.riders || []).find((x) => String(x.id) === d.focus);

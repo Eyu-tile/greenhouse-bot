@@ -12,12 +12,19 @@ menu with photos, order, pay and track delivery in Telegram. The kitchen gets ev
    (M / L sizes for pizzas), plus quantity buttons and an ➕ Extras shortcut.
 3. **Cart**, then a **drink suggestion** (Mango Juice, GH Shake, Bottle Soda). Customers can tap, or type
    things like "mango juice please, and no onions".
-4. **Delivery (free) or pickup**, then the address (with a "Same as last time" button) and phone number
-   (one tap to share).
+4. **Delivery or pickup**, then the address (with a "Same as last time" button) and phone number
+   (one tap to share). The delivery fee can grow with the distance, and spots too far away are refused.
 5. **Payment**: cash on delivery or pickup, telebirr / CBE transfer (the customer sends a receipt
    screenshot), or card if a provider is connected.
 6. **Live updates**: accepted with a ready time, ready, rider on the way, delivered.
 7. **Star rating**: 4–5 stars shows your social links. 1–3 stars tells the staff group and offers a chat.
+   Customers rate the rider too.
+
+In the Mini App customers also get: English, አማርኛ and Afaan Oromoo (the button at the top), a promo code
+field, loyalty stamps, **order for later** (a time inside opening hours), saved places (Home / Work),
+**past orders** with "Order again", a **Cancel** button until the restaurant accepts, and a 4-digit
+**delivery code** to give the rider. Order updates in the chat follow the customer's language.
+The Amharic and Oromo texts are a first draft: have a native speaker read `webapp/i18n.js` and `i18n.py`.
 
 Typed messages work in Amharic, Afaan Oromo and English when an Anthropic API key is set.
 
@@ -57,6 +64,43 @@ customers can follow their order live in the app.
 2. Open the app → STAFF → Team → "+ Rider" (or Kitchen, Admin) and send the link to that person. They
    open it, tap Start, and they're in. Each link works once, for 7 days. Only the owner can add admins.
 3. Riders put their phone number in once, in their screen, so customers can call them.
+
+## Running the shop day to day
+
+**Riders sign up themselves.** Share `https://t.me/<your bot>?start=rider` (Team tab → Find riders, or
+customers tap "Become a rider" in the app). The bot asks for their name, Telegram phone number (it must be
+their own), vehicle, plate and a photo. Owners and admins approve or reject in the Team tab or in the chat.
+Riders switch **on / off duty** in their screen or with `/duty`; only riders on duty get jobs.
+
+**Nothing gets forgotten.** Every minute the bot checks: a new order nobody accepted pings the admins
+again, a late order gets an apology to the customer and a warning to the admins, a ready delivery with no
+rider is flagged, and orders for later remind the kitchen when it's time to cook.
+
+**Shop tab** (owner): opening hours (the shop opens and closes by itself), delivery fee by distance and
+the furthest you deliver, fake-order protection (a first cash order needs the customer's Telegram phone
+number, and a limit of open orders per customer), alarm times, order-for-later, loyalty reward and
+**promo codes**. Admins can **block** a customer from an order card.
+
+**Delivery code.** Each delivery has a 4-digit code the customer sees. The rider types it to mark the
+order delivered (admins can mark it without one). The customer also gets "your rider is 2 minutes away".
+
+**Cash.** The Map tab shows each rider's cash in hand; tap **Received ✓** when they hand it over.
+
+**Stats tab**: today / 7 / 30 days, sales, average order, delivery time, ratings, top dishes, riders,
+payments, and a CSV file of the orders sent to your chat (opens in Excel or Google Sheets). Owners get a
+summary in the chat every night after closing.
+
+**Menu tab**: change prices (sizes too), hide a dish, or add your own dish with a photo link. These sit on
+top of the website menu and survive the sync.
+
+**Chapa (online payments).** Optional. Put your secret key in `CHAPA_SECRET_KEY` (Render → Environment;
+never in the chat) and customers get a "Pay online" option: telebirr, CBE Birr, M-Pesa or card. In the
+Chapa dashboard set the webhook URL to `<your site>/chapa/webhook` and copy its secret into
+`CHAPA_WEBHOOK_SECRET`. A test key (`CHASECK_TEST-…`) takes no real money. Every payment is checked with
+Chapa itself before the order is made.
+
+**Keep-awake.** Render's free plan sleeps after 15 minutes without visits. On Render the bot visits itself
+every few minutes so alarms and the nightly summary keep running (`KEEP_AWAKE=0` turns that off).
 
 ## What the staff group sees
 
