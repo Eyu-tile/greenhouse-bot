@@ -92,6 +92,8 @@ class FakeTelegram(BaseRequest):
             text = p.get("text") or p.get("caption") or ""
             return self._record(api, int(p["chat_id"]), next(self._ids), text, p.get("reply_markup"), p,
                                 photo=api == "sendPhoto")
+        if api == "sendDocument":
+            return self._record(api, int(p["chat_id"]), next(self._ids), p.get("caption", ""), None, p)
         if api == "sendInvoice":
             return self._record(api, int(p["chat_id"]), next(self._ids), p.get("title", ""), None, p)
         if api == "copyMessage":

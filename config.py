@@ -45,6 +45,10 @@ class Config:
     webapp_url: str = ""    # the Mini App page; by default <webhook_url>/app
     owner_ids: tuple[int, ...] = ()  # Telegram user ids of the owner(s): full access to the staff app
     tz_offset_hours: int = 3         # for "today" in the staff app (Ethiopia = UTC+3)
+    keep_awake: bool = False         # ping our own address every 10 min so a free server doesn't sleep
+    chapa_secret_key: str = ""       # online payments (chapa.py); empty = off
+    chapa_webhook_secret: str = ""
+    chapa_api_base: str = "https://api.chapa.co"
 
 
 def load_config() -> Config:
@@ -80,4 +84,9 @@ def _load() -> Config:
         owner_ids=tuple(int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",")
                         if x.lstrip("-").isdigit()),
         tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "3")),
+        # on by default on Render's free plan, which sleeps after 15 minutes without visitors
+        keep_awake=_flag("KEEP_AWAKE", bool(os.getenv("RENDER_EXTERNAL_URL"))),
+        chapa_secret_key=os.getenv("CHAPA_SECRET_KEY", "").strip(),
+        chapa_webhook_secret=os.getenv("CHAPA_WEBHOOK_SECRET", "").strip(),
+        chapa_api_base=os.getenv("CHAPA_API_BASE", "https://api.chapa.co").strip(),
     )

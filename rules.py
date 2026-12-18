@@ -1,0 +1,239 @@
+"""The shop's own rules, set by the owner in the staff app (no redeploy needed).
+
+All of them are kept as JSON in the `settings` table:
+  rules       delivery zone and fee by distance, opening hours, order limits, alarms, loyalty
+  promos      promo codes
+  menu_edits  price changes, hidden dishes and extra dishes on top of the website menu
+  blocked     customers who may not order
+
+Money is in cents, like everywhere else in the bot.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import time
+from dataclasses import replace
+
+from menu import Category, Item, Menu, slug
+
+DEFAULT_RULES = {
+    # base_fee None = the delivery_fee from restaurant.json
+    "delivery": {"max_km": 0, "base_fee": None, "per_km": 0, "free_km": 0},
+    "hours": {"enabled": False, "open": "08:00", "close": "22:00", "closed_days": []},  # 0 = Monday
+    "limits": {"max_open": 2, "verify_cash": True},
+    "alarms": {"new_min": 3, "customer_min": 10, "norider_min": 3},
+    "loyalty": {"enabled": False, "every": 10, "reward": 10000},
+    "schedule": {"enabled": True, "min_ahead": 30, "max_days": 2},
+}
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+_TIME = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
+
+def merge_rules(raw: str) -> dict:
+    """The saved rules on top of the defaults (unknown keys are dropped)."""
+    rules = copy.deepcopy(DEFAULT_RULES)
+    try:
+        saved = json.loads(raw or "{}")
+    except ValueError:
+        saved = {}
+    for group, values in (saved if isinstance(saved, dict) else {}).items():
+        if group in rules and isinstance(values, dict):
+            rules[group].update({k: v for k, v in values.items() if k in rules[group]})
+    return rules
+
+
+def clean_rules(new: dict, current: dict) -> dict:
+    """Check rules sent from the staff app. Raises ValueError with a message for the owner."""
+    out = copy.deepcopy(current)
+
+    def num(group, key, lo, hi, as_int=True):
+        if key not in new.get(group, {}):
+            return
+        v = new[group][key]
+        if v in (None, "") and key == "base_fee":
+            out[group][key] = None
+            return
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"{group} {key}: not a number")
+        if math.isnan(v) or not lo <= v <= hi:
+            raise ValueError(f"{group} {key} must be between {lo} and {hi}")
+        out[group][key] = int(round(v)) if as_int else round(v, 2)
+
+    num("delivery", "max_km", 0, 100, as_int=False)
+    num("delivery", "base_fee", 0, 10_000_00)
+    num("delivery", "per_km", 0, 10_000_00)
+    num("delivery", "free_km", 0, 100, as_int=False)
+    num("limits", "max_open", 1, 20)
+    num("alarms", "new_min", 1, 60)
+    num("alarms", "customer_min", 2, 120)
+    num("alarms", "norider_min", 1, 60)
+    num("loyalty", "every", 2, 100)
+    num("loyalty", "reward", 0, 10_000_00)
+    num("schedule", "min_ahead", 10, 24 * 60)
+    num("schedule", "max_days", 1, 14)
+    for group, key in (("limits", "verify_cash"), ("hours", "enabled"), ("loyalty", "enabled"),
+                       ("schedule", "enabled")):
+        if key in new.get(group, {}):
+            out[group][key] = bool(new[group][key])
+    for key in ("open", "close"):
+        if key in new.get("hours", {}):
+            v = str(new["hours"][key]).strip()
+            if not _TIME.match(v):
+                raise ValueError("Opening hours look like 08:00 or 22:30")
+            out["hours"][key] = f"{int(v.split(':')[0]):02d}:{v.split(':')[1]}"
+    if "closed_days" in new.get("hours", {}):
+        days = new["hours"]["closed_days"]
+        if not isinstance(days, list) or not all(isinstance(d, int) and 0 <= d <= 6 for d in days):
+            raise ValueError("Closed days must be weekdays")
+        out["hours"]["closed_days"] = sorted(set(days))
+    return out
+
+
+# ---- opening hours -------------------------------------------------------------
+def _minutes(hhmm: str) -> int:
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def local(ts: float, tz_hours: int) -> time.struct_time:
+    return time.gmtime(ts + tz_hours * 3600)
+
+
+def within_hours(hours: dict, ts: float, tz_hours: int) -> bool:
+    """Is the shop open by its timetable at `ts`? Closing after midnight (18:00–02:00) works too."""
+    if not hours.get("enabled"):
+        return True
+    t = local(ts, tz_hours)
+    now = t.tm_hour * 60 + t.tm_min
+    start, end = _minutes(hours["open"]), _minutes(hours["close"])
+    closed = set(hours.get("closed_days") or [])
+    if start == end:
+        return t.tm_wday not in closed
+    if start < end:
+        return t.tm_wday not in closed and start <= now < end
+    # past midnight: the evening belongs to today, the small hours to yesterday's opening
+    if now >= start:
+        return t.tm_wday not in closed
+    return now < end and (t.tm_wday - 1) % 7 not in closed
+
+
+def next_opening(hours: dict, ts: float, tz_hours: int) -> float | None:
+    """When the timetable opens next (searching a week ahead in 5-minute steps)."""
+    if not hours.get("enabled"):
+        return None
+    step = 300
+    t = ts - ts % step + step
+    for _ in range(7 * 24 * 12):
+        if within_hours(hours, t, tz_hours):
+            return t
+        t += step
+    return None
+
+
+def clock(ts: float, tz_hours: int) -> str:
+    t = local(ts, tz_hours)
+    return f"{t.tm_hour:02d}:{t.tm_min:02d}"
+
+
+def day_and_clock(ts: float, tz_hours: int, now: float | None = None) -> str:
+    now = now or time.time()
+    day = int((ts + tz_hours * 3600) // 86400) - int((now + tz_hours * 3600) // 86400)
+    when = "today" if day == 0 else "tomorrow" if day == 1 else DAY_NAMES[local(ts, tz_hours).tm_wday]
+    return f"{when} {clock(ts, tz_hours)}"
+
+
+# ---- delivery fee by distance ------------------------------------------------------
+def delivery_fee(delivery: dict, restaurant_fee: int, km: float | None) -> tuple[int, str]:
+    """(fee in cents, error) for a delivery `km` away (None = no map pin, so the base fee)."""
+    base = restaurant_fee if delivery.get("base_fee") is None else int(delivery["base_fee"])
+    if km is None:
+        return base, ""
+    max_km = float(delivery.get("max_km") or 0)
+    if max_km and km > max_km:
+        return 0, f"Sorry, we deliver up to {max_km:g} km from the shop, and that spot is {km:.1f} km away."
+    extra_km = max(0.0, km - float(delivery.get("free_km") or 0))
+    fee = base + int(math.ceil(extra_km)) * int(delivery.get("per_km") or 0)
+    return int(round(fee / 100.0)) * 100, ""  # whole birr
+
+
+# ---- promo codes ------------------------------------------------------------------
+def clean_code(code: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(code or "").upper())[:20]
+
+
+def clean_promo(p: dict) -> dict:
+    kind = p.get("kind")
+    if kind not in ("percent", "amount"):
+        raise ValueError("Choose a percent or an amount off.")
+    try:
+        value = int(round(float(p.get("value"))))
+        min_total = int(round(float(p.get("min_total") or 0)))
+        max_uses = int(p.get("max_uses") or 0)
+        until = float(p.get("until") or 0)
+    except (TypeError, ValueError):
+        raise ValueError("Check the numbers.")
+    if kind == "percent" and not 1 <= value <= 100:
+        raise ValueError("A percent off is between 1 and 100.")
+    if kind == "amount" and value <= 0:
+        raise ValueError("The amount off must be more than 0.")
+    return {"kind": kind, "value": value, "min_total": max(0, min_total), "max_uses": max(0, max_uses),
+            "once_per_customer": bool(p.get("once_per_customer", True)), "until": until,
+            "active": bool(p.get("active", True))}
+
+
+def promo_discount(promo: dict, subtotal: int, fee: int) -> int:
+    if promo["kind"] == "percent":
+        return int(round(subtotal * promo["value"] / 100 / 100.0)) * 100
+    return min(promo["value"], subtotal + fee)
+
+
+# ---- menu edits ------------------------------------------------------------------
+def apply_menu_edits(menu: Menu, edits: dict) -> Menu:
+    """The website menu with the owner's price changes, hidden dishes and extra dishes."""
+    items_edits = edits.get("items") or {}
+    custom = edits.get("custom") or []
+    if not items_edits and not custom:
+        return menu
+    cats = []
+    for c in menu.categories:
+        new_items = []
+        for i in c.items:
+            e = items_edits.get(i.id) or {}
+            if e.get("hidden"):
+                continue
+            if e.get("price") and not i.variants:
+                i = replace(i, price=int(e["price"]))
+            elif e.get("prices") and i.variants:
+                prices = e["prices"]
+                i = replace(i, variants=tuple(replace(v, price=int(prices.get(v.id) or v.price)) for v in i.variants))
+            new_items.append(i)
+        extra = [_custom_item(d, c.id) for d in custom if d.get("category") == c.id and not d.get("hidden")]
+        new_items += [x for x in extra if x]
+        if new_items:
+            cats.append(replace(c, items=tuple(new_items)))
+    known = {c.id for c in menu.categories}
+    loose = [_custom_item(d, "specials") for d in custom if d.get("category") not in known and not d.get("hidden")]
+    loose = [x for x in loose if x]
+    if loose:
+        cats.append(Category("specials", "Specials", "✨", loose[0].photo, tuple(loose)))
+    return Menu(menu.restaurant, cats)
+
+
+def _custom_item(d: dict, category_id: str) -> Item | None:
+    try:
+        price = int(d["price"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if price <= 0 or not d.get("name"):
+        return None
+    return Item(id=str(d["id"]), name=str(d["name"])[:60], desc=str(d.get("desc") or "")[:200],
+                category_id=category_id, price=price, photo=str(d.get("photo") or ""))
+
+
+def new_custom_id(name: str) -> str:
+    return f"x-{slug(name)[:24]}-{int(time.time()) % 100000}"

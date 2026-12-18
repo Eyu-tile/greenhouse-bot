@@ -66,7 +66,7 @@ async def test_live_rider_on_the_customers_map(tmp_path):
         assert job["km_from_me"] == 0.5
 
         # once delivered, the customer no longer sees where the rider is
-        await api.ok("/api/staff/action", RIDER, id=o.id, action="done")
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         mine = (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]
         assert "rider_pos" not in mine
 

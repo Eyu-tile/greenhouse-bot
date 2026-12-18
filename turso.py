@@ -49,6 +49,7 @@ class Result:
         self.rows = [dict(zip(names, (_value(v) for v in row))) for row in result.get("rows", [])]
         rowid = result.get("last_insert_rowid")
         self.lastrowid = int(rowid) if rowid is not None else None
+        self.rowcount = int(result.get("affected_row_count") or 0)
 
     def fetchone(self):
         return self.rows[0] if self.rows else None

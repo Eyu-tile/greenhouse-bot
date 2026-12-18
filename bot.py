@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
@@ -58,7 +59,10 @@ from db import Order, Session, Store
 from menu import Menu, load_restaurant
 from menu_source import MenuSource
 from screens import Screen
-from staff import StaffMixin, pin_from_address, valid_point
+from i18n import lang_of, tr
+from ops import NeedPhone, OpsMixin
+from rules import apply_menu_edits
+from staff import ActionError, StaffMixin, pin_from_address, valid_point
 
 log = logging.getLogger("greenhouse-bot")
 
@@ -66,7 +70,7 @@ Ctx = ContextTypes.DEFAULT_TYPE
 CAPTION_LIMIT = 1024
 
 
-class RestaurantBot(StaffMixin):
+class RestaurantBot(StaffMixin, OpsMixin):
     def __init__(self, cfg: Config, source: MenuSource, store: Store, waiter: Waiter) -> None:
         self.cfg = cfg
         self.source = source
@@ -74,10 +78,20 @@ class RestaurantBot(StaffMixin):
         self.waiter = waiter
         self._file_ids: dict[str, str] = {}  # local photo path -> Telegram file_id (upload once)
         self.cards = CardMaker(cfg.banner_path.parent, cfg.db_path.parent / "cards")
+        self._applying = {a["user_id"] for a in store.applications("draft")}  # filling in a rider application
+        self._menu_key: tuple | None = None
+        self._menu: Menu | None = None
+        screens.TZ_HOURS = cfg.tz_offset_hours
 
     @property
     def menu(self) -> Menu:
-        return self.source.menu
+        """The website menu, with the owner's edits from the staff app (prices, hidden dishes, extras)."""
+        base = self.source.menu
+        key = (id(base), self.store.get_setting("menu_edits", ""))
+        if key != self._menu_key:
+            self._menu = apply_menu_edits(base, self.menu_edits)
+            self._menu_key = key
+        return self._menu
 
     # =========================================================================
     # helpers
@@ -97,7 +111,14 @@ class RestaurantBot(StaffMixin):
 
     def session(self, update: Update) -> Session:
         u = update.effective_user
-        return self.store.get_session(u.id, update.effective_chat.id, u.full_name)
+        s = self.store.get_session(u.id, update.effective_chat.id, u.full_name)
+        if not s.lang:
+            s.lang = lang_of(u.language_code)
+            self.store.save_session(s)
+        return s
+
+    def session_quote(self, s: Session) -> dict:
+        return self.quote(s.cart, s.fulfillment, pin_from_address(s.address), s.user_id)
 
     def _photo_input(self, photo: str):
         """URL as-is; local files are uploaded once, then re-used by file_id."""
@@ -184,6 +205,11 @@ class RestaurantBot(StaffMixin):
             return await self.join_team(update, ctx, ctx.args[0][5:])
         if ctx.args and ctx.args[0] == "staff":
             return await self.cmd_staff(update, ctx)
+        if ctx.args and ctx.args[0] == "rider":  # t.me/<bot>?start=rider
+            return await self.start_application(update, ctx)
+        if ctx.args and ctx.args[0] == "paid":  # back from the Chapa payment page
+            return await update.effective_message.reply_text(
+                "🙏 Thanks! We're checking your payment; you'll get the confirmation here in a moment.")
         if ctx.args and ctx.args[0] == "menu":  # deep link: t.me/<bot>?start=menu
             return await self.render(update, ctx, screens.categories(self.menu, s.cart, self.banner))
         await self.render(update, ctx, self.welcome(update.effective_user.first_name))
@@ -211,7 +237,8 @@ class RestaurantBot(StaffMixin):
             lines.append("📞 " + " · ".join(escape(p) for p in r.phones))
         if r.delivery_note:
             lines.append(f"🛵 {escape(r.delivery_note)}")
-        lines.append("\n/menu – the menu\n/cart – your cart\n/track – track your order\n/team – talk to a person\n\n"
+        lines.append("\n/menu – the menu\n/cart – your cart\n/track – track your order\n/team – talk to a person\n"
+                     "/rider – become a GREEN HOUSE rider\n\n"
                      "Or just type what you'd like, e.g. “2 cheese burgers and a mango juice, no onions”.")
         await update.effective_message.reply_text("\n".join(lines))
 
@@ -321,6 +348,12 @@ class RestaurantBot(StaffMixin):
             return await self.end_human(ctx, s, by_staff=False, update=update)
         if data.startswith("rate:"):
             return await self.on_rating(update, ctx, s, data)
+        if data.startswith("cancel:") and data[7:].isdigit():
+            try:
+                await self.customer_cancel(s.user_id, int(data[7:]))
+            except ActionError as e:
+                return await self.send(ctx, s.chat_id, escape(str(e)))
+            return await self.cmd_track(update, ctx)
 
     # =========================================================================
     # checkout state machine
@@ -333,11 +366,11 @@ class RestaurantBot(StaffMixin):
             s.stage = "idle"
             self.store.save_session(s)
             return await self.render(update, ctx, screens.cart(m, s.cart))
-        if not self.shop_open:
+        if not self.accepting():
             s.stage = "idle"
             self.store.save_session(s)
             return await self.render(update, ctx, Screen(
-                "😴 We're not taking orders right now. Your cart is saved, please try again a bit later!",
+                self.closed_text() + "\nYour cart is saved. (In the app you can also order for later.)",
                 screens.cart(m, s.cart, s.notes)[1]))
         gone = self.unavailable_lines(s.cart)
         if gone:
@@ -372,17 +405,28 @@ class RestaurantBot(StaffMixin):
                     pass
             await self.send(ctx, s.chat_id, text, kb)  # reply keyboard needs a new message
             return
+        q = self.session_quote(s)
+        if q["error"]:  # outside the delivery zone
+            s.stage, s.address = "address", ""
+            self.store.save_session(s)
+            await self.send(ctx, s.chat_id, "📍 " + escape(q["error"]) + " Please send another address, or choose "
+                                                                          "pickup.")
+            return await self.render(_without_query(update), ctx, screens.fulfillment(m))
         s.stage = "payment"
         self.store.save_session(s)
         await self.render(update, ctx, screens.summary(m, s.cart, s.notes, s.fulfillment, s.address, s.phone,
-                                                       self.card_available))
+                                                       self.card_available, q))
 
     async def on_contact(self, update: Update, ctx: Ctx) -> None:
+        if await self.on_application_message(update, ctx):
+            return
         s = self.session(update)
         contact = update.effective_message.contact
         if s.human_mode:
             return await self.relay_to_staff(update, ctx, s)
         s.phone = contact.phone_number if contact.phone_number.startswith("+") else "+" + contact.phone_number
+        if contact.user_id == update.effective_user.id:
+            s.phone_verified = True
         self.store.save_session(s)
         await ctx.bot.send_message(s.chat_id, f"Thanks! 📱 {escape(s.phone)} saved.", reply_markup=ReplyKeyboardRemove())
         if s.stage == "phone":
@@ -393,7 +437,17 @@ class RestaurantBot(StaffMixin):
         if s.stage not in ("payment", "receipt") or not m.cart_lines(s.cart):
             return await self.render(update, ctx, Screen("This order was already placed or changed 🙂",
                                                          self.welcome()[1]))
-        total = m.total(s.cart, s.fulfillment == "delivery")
+        q = self.session_quote(s)
+        total = q["total"]
+        try:
+            self.order_guard(s, "cash" if method == "cash" else "transfer")
+        except NeedPhone as e:
+            s.stage = "phone"
+            self.store.save_session(s)
+            text, kb = screens.ask_phone()
+            return await self.send(ctx, s.chat_id, "📱 " + escape(str(e)), kb)
+        except ValueError as e:
+            return await self.send(ctx, s.chat_id, escape(str(e)))
         if method == "cash" and m.restaurant.cash:
             return await self.finalize(update, ctx, s, payment="cash", paid=False)
         if method.startswith("tr:"):
@@ -405,10 +459,12 @@ class RestaurantBot(StaffMixin):
                 self.store.save_session(s)
                 return await self.render(update, ctx, screens.transfer_instructions(m, accounts[n], total))
         if method == "card" and self.cfg.payment_provider_token:
-            prices = [LabeledPrice(f"{q} × {n}"[:32], t) for _, n, q, t in m.cart_lines(s.cart)]
-            if s.fulfillment == "delivery" and m.restaurant.delivery_fee:
-                prices.append(LabeledPrice("Delivery", m.restaurant.delivery_fee))
-            items = ", ".join(f"{q}× {n}" for _, n, q, _ in m.cart_lines(s.cart))
+            prices = [LabeledPrice(f"{n_} × {n}"[:32], t) for _, n, n_, t in m.cart_lines(s.cart)]
+            if s.fulfillment == "delivery" and q["fee"]:
+                prices.append(LabeledPrice("Delivery", q["fee"]))
+            if q["discount"]:
+                prices.append(LabeledPrice("Discount", -q["discount"]))
+            items = ", ".join(f"{n_}× {n}" for _, n, n_, _ in m.cart_lines(s.cart))
             await ctx.bot.send_invoice(
                 chat_id=s.chat_id,
                 title=f"{m.restaurant.name} order"[:32],
@@ -431,7 +487,7 @@ class RestaurantBot(StaffMixin):
         try:
             user_id, total, _ = q.invoice_payload.split(":")
             ok = (int(user_id) == s.user_id and s.stage == "payment"
-                  and int(total) == self.menu.total(s.cart, s.fulfillment == "delivery")
+                  and int(total) == self.session_quote(s)["total"]
                   and q.total_amount == int(total))
         except ValueError:
             ok = False
@@ -461,11 +517,16 @@ class RestaurantBot(StaffMixin):
 
     async def finalize(self, update: Update, ctx: Ctx, s: Session, payment: str, paid: bool,
                        receipt: Message | None = None) -> None:
-        delivery = s.fulfillment == "delivery"
-        subtotal = self.menu.subtotal(s.cart)
-        fee = self.menu.restaurant.delivery_fee if delivery else 0
-        order = self.store.create_order(s, self.menu.restaurant.order_prefix, subtotal, fee, payment, paid)
-        order = self.pin_order(order)
+        q, scheduled_for = self.session_quote(s), None
+        if payment.startswith("transfer"):  # a promo code or a later time chosen in the app
+            extra = self._json_setting(f"pending:{s.user_id}", {})
+            if extra and time.time() - extra.get("at", 0) < 3 * 3600:
+                code = extra.get("promo") if extra.get("promo") != "LOYALTY" else ""
+                q = self.quote(s.cart, s.fulfillment, pin_from_address(s.address), s.user_id, code or "")
+                scheduled_for = extra.get("scheduled_for")
+            if extra:
+                self.store.set_setting(f"pending:{s.user_id}", "")
+        order = await self.place_order_from(s, payment, paid, q, scheduled_for)
         if receipt is not None:
             file_id = (receipt.photo[-1].file_id if receipt.photo else
                        receipt.document.file_id if receipt.document else "")
@@ -485,8 +546,10 @@ class RestaurantBot(StaffMixin):
                 cart[str(key)] = qty
         if not m.cart_lines(cart):
             raise ValueError("Your cart is empty, or those dishes are no longer on the menu.")
-        if not self.shop_open:
-            raise ValueError("We're not taking orders right now. Please try again a bit later!")
+        scheduled_for = self.check_schedule(data.get("scheduled_for"))
+        if not self.shop_open or (scheduled_for is None and not self.accepting()):
+            raise ValueError(self.closed_text() + (" You can order for later instead." if self.shop_open and
+                                                   self.rules["schedule"]["enabled"] else ""))
         gone = self.unavailable_lines(cart)
         if gone:
             raise ValueError("Sorry, sold out today: " + ", ".join(gone) + ". Please remove it from your cart.")
@@ -509,38 +572,56 @@ class RestaurantBot(StaffMixin):
         if s.human_mode:
             await self.end_human(self.ctx, s, by_staff=False)
             s = self.store.get_session(user["id"], user["id"])
+        q = self.quote(cart, fulfillment, pin, s.user_id, str(data.get("promo") or ""))
+        self.check_quote(q)
+        if data.get("expect_total") not in (None, "") and int(data["expect_total"]) != q["total"]:
+            raise ValueError(f"The price changed to {m.money(q['total'])}. Please check your order and try again.")
+        self.order_guard(s, method if method == "cash" else "online")
         s.cart, s.fulfillment, s.upsell_done = cart, fulfillment, True
         s.notes = str(data.get("notes") or "").strip()[:300]
         s.address = address if fulfillment == "delivery" else ""
         if phone:
             s.phone = phone
-        total = m.total(cart, fulfillment == "delivery")
+        total = q["total"]
         ctx = self.ctx
 
         if method == "cash" and m.restaurant.cash:
-            order = self.pin_order(self.store.create_order(s, m.restaurant.order_prefix, m.subtotal(cart),
-                                                           total - m.subtotal(cart), "cash", False))
+            order = await self.place_order_from(s, "cash", False, q, scheduled_for)
             s.reset_order()
             self.store.save_session(s)
             await self.send(ctx, s.chat_id, screens.confirmed(m, order))
             await self.post_to_kitchen(ctx, order)
-            return {"ok": True, "next": "done", "code": order.code, "total": total}
+            return {"ok": True, "next": "done", "code": order.code, "total": total, "drop_code": order.drop_code}
+        if method == "chapa" and self.chapa:
+            self.store.save_session(s)
+            from chapa import ChapaError
+            try:
+                return await self.start_chapa(s, q, scheduled_for)
+            except ChapaError as e:
+                raise ValueError(str(e))
         accounts = m.restaurant.active_transfer_accounts
         if method.startswith("tr:") and method[3:].isdigit() and int(method[3:]) < len(accounts):
+            if scheduled_for or q["discount"]:
+                # the chat that takes the receipt can't carry these; keep them for when it arrives
+                self.store.set_setting(f"pending:{s.user_id}", json.dumps(
+                    {"scheduled_for": scheduled_for, "promo": q["promo"], "at": time.time()}))
             account = accounts[int(method[3:])]
             s.stage, s.pay_method = "receipt", account["name"]
             self.store.save_session(s)
             await self.send_screen(ctx, s.chat_id, screens.transfer_instructions(m, account, total))
             return {"ok": True, "next": "receipt", "total": total, "account": account}
         if method == "card" and self.cfg.payment_provider_token:
+            if scheduled_for or q["discount"]:
+                raise ValueError("Card payment can't be used with a promo code or a later time yet. "
+                                 "Please choose another way to pay.")
             s.stage = "payment"
             self.store.save_session(s)
-            prices = [LabeledPrice(f"{q} × {n}"[:32], t) for _, n, q, t in m.cart_lines(cart)]
-            if fulfillment == "delivery" and m.restaurant.delivery_fee:
-                prices.append(LabeledPrice("Delivery", m.restaurant.delivery_fee))
+            prices = [LabeledPrice(f"{n_} × {n}"[:32], t) for _, n, n_, t in m.cart_lines(cart)]
+            if q["fee"]:
+                prices.append(LabeledPrice("Delivery", q["fee"]))
             link = await ctx.bot.create_invoice_link(
                 title=f"{m.restaurant.name} order"[:32],
-                description=", ".join(f"{q}× {n}" for _, n, q, _ in m.cart_lines(cart))[:255],
+                description=", ".join(f"{n_}× {n}" for _, n, n_, _ in m.cart_lines(cart))[:255],
                 payload=f"{s.user_id}:{total}:{int(time.time())}",
                 provider_token=self.cfg.payment_provider_token,
                 currency=self.cfg.currency_code, prices=prices)
@@ -561,6 +642,8 @@ class RestaurantBot(StaffMixin):
     # customer: free text (the AI waiter)
     # =========================================================================
     async def on_text(self, update: Update, ctx: Ctx) -> None:
+        if await self.on_application_message(update, ctx):
+            return
         s = self.session(update)
         msg = update.effective_message
         if s.human_mode:
@@ -663,6 +746,8 @@ class RestaurantBot(StaffMixin):
         await self.send(ctx, s.chat_id, "Thanks! I'll use that when you check out 📍")
 
     async def on_other_message(self, update: Update, ctx: Ctx) -> None:
+        if await self.on_application_message(update, ctx):
+            return
         s = self.session(update)
         if s.human_mode:
             return await self.relay_to_staff(update, ctx, s)
@@ -707,31 +792,38 @@ class RestaurantBot(StaffMixin):
                 log.warning("could not update kitchen card: %s", e)
 
     async def notify_customer(self, ctx: Ctx, o: Order) -> None:
-        track = InlineKeyboardMarkup([[InlineKeyboardButton("📦 Track order", callback_data="track")]])
+        lang = self.lang_for(o.user_id)
+        track = InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "track"), callback_data="track")]])
         r = self.menu.restaurant
+        paid_before = o.paid or o.payment.startswith("transfer") or o.payment == "chapa"
         if o.status == db.ACCEPTED:
-            paid = "Payment confirmed ✅\n" if o.payment.startswith("transfer") else ""
-            await self.send(ctx, o.chat_id, f"{paid}👨‍🍳 The kitchen has your order <b>{o.code}</b>!\n"
-                                            f"Ready in about <b>{o.eta_min} min</b>.", track)
+            paid = tr(lang, "paid_ok") if o.payment.startswith("transfer") else ""
+            if o.scheduled_for and o.scheduled_for - time.time() > (o.eta_min or 0) * 60 + 15 * 60:
+                text = tr(lang, "accepted_later", paid=paid, code=o.code, when=screens.when(o.scheduled_for))
+            else:
+                text = tr(lang, "accepted", paid=paid, code=o.code, eta=o.eta_min)
+            await self.send(ctx, o.chat_id, text, track)
         elif o.status == db.READY:
             if o.is_delivery:
-                await self.send(ctx, o.chat_id, "🍔 Your order is ready! Handing it to the rider now.", track)
+                await self.send(ctx, o.chat_id, tr(lang, "ready_delivery"), track)
             else:
-                await self.send(ctx, o.chat_id, f"🍔 Your order <b>{o.code}</b> is ready! Come pick it up at "
-                                                f"{escape(r.name)}, {escape(r.address)}.", track)
+                await self.send(ctx, o.chat_id, tr(lang, "ready_pickup", code=o.code,
+                                                   place=f"{escape(r.name)}, {escape(r.address)}"), track)
         elif o.status == db.OUT_FOR_DELIVERY:
             rider = self.store.staff_member(o.rider_id) if o.rider_id else None
             who = f" <b>{escape(rider['name'])}</b>" if rider and rider.get("name") else ""
             call = f"\n📞 {escape(rider['phone'])}" if rider and rider.get("phone") else ""
-            await self.send(ctx, o.chat_id, f"🛵 Your rider{who} is on the way!{call}", track)
+            code = tr(lang, "code", code=o.drop_code) if o.drop_code else ""
+            await self.send(ctx, o.chat_id, tr(lang, "out", who=who, call=call) + code, track)
         elif o.status == db.DELIVERED:
-            done = "Delivered" if o.is_delivery else "Picked up"
-            await self.send(ctx, o.chat_id, f"✅ {done}. Enjoy your meal! 😋💚")
+            await self.send(ctx, o.chat_id, tr(lang, "delivered" if o.is_delivery else "picked_up"))
             self.schedule_rating(ctx, o)
+        elif o.status == db.CANCELLED:
+            await self.send(ctx, o.chat_id, tr(lang, "cancelled", code=o.code,
+                                               refund=tr(lang, "refund") if paid_before else ""))
         elif o.status == db.REJECTED:
-            extra = " Your payment will be refunded." if (o.paid or o.payment.startswith("transfer")) else ""
-            await self.send(ctx, o.chat_id, f"😔 Sorry, we can't take order <b>{o.code}</b> right now.{extra} "
-                                            f"Please call us at {escape(r.phone)}.")
+            extra = tr(lang, "refund") if paid_before else ""
+            await self.send(ctx, o.chat_id, tr(lang, "rejected", code=o.code, refund=extra, phone=escape(r.phone)))
             await self.notify_support(ctx, f"❌ Order {o.code} was rejected"
                                            f"{' — payment was sent, please refund' if extra else ''}. "
                                            f"Customer: {escape(o.customer_name)} {escape(o.phone)}")
@@ -767,6 +859,7 @@ class RestaurantBot(StaffMixin):
             return await self.render(update, ctx, screens.rating_thanks(self.menu, o.rating))
         o = self.store.update_order(o.id, rating=stars)
         await self.render(update, ctx, screens.rating_thanks(self.menu, stars))
+        await self.ask_rider_rating(ctx, o)
         flag = " ⚠️ please follow up" if stars <= 3 else ""
         await self.notify_support(ctx, f"{'⭐' * stars} {escape(o.customer_name)} rated order {o.code}{flag}",
                                   user_chat_id=o.chat_id if stars <= 3 else None)
@@ -916,6 +1009,9 @@ class RestaurantBot(StaffMixin):
 
         app.add_handler(CommandHandler("chatid", self.cmd_chatid))
         app.add_handler(CommandHandler("myid", self.cmd_myid))
+        app.add_handler(CommandHandler("rider", self.start_application, filters=private))
+        app.add_handler(CommandHandler("duty", self.cmd_duty, filters=private))
+        app.add_handler(CommandHandler("cancel", self.cmd_cancel, filters=private))
         app.add_handler(CommandHandler("staff", self.cmd_staff, filters=private))
         app.add_handler(CommandHandler("orders", self.cmd_orders, filters=~private))
         app.add_handler(CommandHandler("syncmenu", self.cmd_syncmenu, filters=~private))
@@ -927,6 +1023,8 @@ class RestaurantBot(StaffMixin):
         app.add_handler(CommandHandler("help", self.cmd_help, filters=private))
 
         app.add_handler(CallbackQueryHandler(self.on_staff_button, pattern=r"^(k|r):"))
+        app.add_handler(CallbackQueryHandler(self.on_application_button, pattern=r"^ap:"))
+        app.add_handler(CallbackQueryHandler(self.on_rider_rating, pattern=r"^rr:\d+:\d$"))
         app.add_handler(CallbackQueryHandler(self.on_support_button, pattern=r"^s:end:"))
         app.add_handler(CallbackQueryHandler(self.on_button))
 
@@ -947,6 +1045,7 @@ class RestaurantBot(StaffMixin):
             minutes = max(1, self.menu.restaurant.menu_refresh_minutes)
             app.job_queue.run_repeating(self.refresh_menu, interval=minutes * 60, first=1, name="menu-sync")
             app.job_queue.run_once(self.resume_ratings, when=3, name="resume-ratings")
+            app.job_queue.run_repeating(self.watchdog, interval=60, first=20, name="watchdog")
 
 
 def _without_query(update: Update) -> Update:

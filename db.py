@@ -12,9 +12,10 @@ import time
 from dataclasses import dataclass, field
 
 # Order statuses, in the order they normally happen.
-NEW, ACCEPTED, READY, OUT_FOR_DELIVERY, DELIVERED, REJECTED = (
-    "new", "accepted", "ready", "out_for_delivery", "delivered", "rejected",
+NEW, ACCEPTED, READY, OUT_FOR_DELIVERY, DELIVERED, REJECTED, CANCELLED = (
+    "new", "accepted", "ready", "out_for_delivery", "delivered", "rejected", "cancelled",
 )
+CLOSED_STATUSES = (DELIVERED, REJECTED, CANCELLED)
 ACTIVE_STATUSES = (NEW, ACCEPTED, READY, OUT_FOR_DELIVERY)
 
 SCHEMA = """
@@ -89,6 +90,37 @@ CREATE TABLE IF NOT EXISTS settings (
     key    TEXT PRIMARY KEY,
     value  TEXT
 );
+CREATE TABLE IF NOT EXISTS applications (
+    user_id     INTEGER PRIMARY KEY,
+    name        TEXT DEFAULT '',
+    username    TEXT DEFAULT '',
+    phone       TEXT DEFAULT '',
+    vehicle     TEXT DEFAULT '',
+    plate       TEXT DEFAULT '',
+    photo_file  TEXT DEFAULT '',
+    step        TEXT DEFAULT '',
+    status      TEXT DEFAULT 'draft',
+    created_at  REAL,
+    decided_by  INTEGER,
+    decided_at  REAL
+);
+CREATE TABLE IF NOT EXISTS cash_handovers (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    rider_id   INTEGER NOT NULL,
+    amount     INTEGER NOT NULL,
+    order_ids  TEXT DEFAULT '[]',
+    by_id      INTEGER,
+    at         REAL
+);
+CREATE TABLE IF NOT EXISTS payments (
+    tx_ref      TEXT PRIMARY KEY,
+    user_id     INTEGER NOT NULL,
+    amount      INTEGER NOT NULL,
+    data        TEXT DEFAULT '{}',
+    status      TEXT DEFAULT 'pending',
+    order_id    INTEGER,
+    created_at  REAL
+);
 """
 # Same tables for Postgres: Telegram ids need 64-bit columns.
 PG_SCHEMA = (SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
@@ -105,10 +137,36 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "done_at", "REAL"),
                  ("orders", "lat", "REAL"),
                  ("orders", "lon", "REAL"),
+                 ("orders", "alarms", "TEXT DEFAULT ''"),
+                 ("orders", "drop_code", "TEXT DEFAULT ''"),
+                 ("orders", "discount", "INTEGER DEFAULT 0"),
+                 ("orders", "promo", "TEXT DEFAULT ''"),
+                 ("orders", "scheduled_for", "REAL"),
+                 ("orders", "rider_rating", "INTEGER"),
+                 ("orders", "cash_handover", "INTEGER"),
                  ("staff", "phone", "TEXT DEFAULT ''"),
+                 ("staff", "on_duty", "INTEGER DEFAULT 1"),
+                 ("staff", "vehicle", "TEXT DEFAULT ''"),
+                 ("staff", "plate", "TEXT DEFAULT ''"),
+                 ("sessions", "phone_verified", "INTEGER DEFAULT 0"),
+                 ("sessions", "places", "TEXT DEFAULT '{}'"),
+                 ("sessions", "lang", "TEXT DEFAULT ''"),
                  ("sessions", "phone", "TEXT DEFAULT ''"),
                  ("sessions", "last_address", "TEXT DEFAULT ''"),
                  ("sessions", "pay_method", "TEXT DEFAULT ''"))
+
+
+ORDER_FIELDS = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id", "rider_name",
+                "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon", "alarms", "drop_code",
+                "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment"}
+
+
+def _json(raw, default):
+    try:
+        value = json.loads(raw or "")
+    except (TypeError, ValueError):
+        return default
+    return value if isinstance(value, type(default)) else default
 
 
 @dataclass
@@ -126,6 +184,9 @@ class Session:
     phone: str = ""          # kept between orders
     last_address: str = ""   # kept between orders
     pay_method: str = ""
+    phone_verified: bool = False  # shared their own Telegram contact
+    places: dict = field(default_factory=dict)  # saved spots: {"home": {"address", "lat", "lon"}}
+    lang: str = ""           # en / am / om
 
     def reset_order(self) -> None:
         self.stage = "idle"
@@ -171,6 +232,13 @@ class Order:
     done_at: float | None = None
     lat: float | None = None   # the customer's pinned spot, if they shared one
     lon: float | None = None
+    alarms: str = ""           # reminders already sent, comma separated
+    drop_code: str = ""        # 4 digits the customer gives the rider
+    discount: int = 0
+    promo: str = ""
+    scheduled_for: float | None = None
+    rider_rating: int | None = None
+    cash_handover: int | None = None
 
     @property
     def is_delivery(self) -> bool:
@@ -267,6 +335,9 @@ class Store:
             phone=row["phone"] or "",
             last_address=row["last_address"] or "",
             pay_method=row["pay_method"] or "",
+            phone_verified=bool(row["phone_verified"]),
+            places=_json(row["places"], {}),
+            lang=row["lang"] or "",
         )
         if name and s.name != name:
             s.name = name
@@ -275,17 +346,19 @@ class Store:
     def save_session(self, s: Session) -> None:
         self._q(
             """INSERT INTO sessions (user_id, chat_id, name, stage, cart, notes, fulfillment, address,
-                                     upsell_done, human_mode, phone, last_address, pay_method, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                     upsell_done, human_mode, phone, last_address, pay_method, phone_verified,
+                                     places, lang, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(user_id) DO UPDATE SET
                  chat_id=excluded.chat_id, name=excluded.name, stage=excluded.stage, cart=excluded.cart,
                  notes=excluded.notes, fulfillment=excluded.fulfillment, address=excluded.address,
                  upsell_done=excluded.upsell_done, human_mode=excluded.human_mode,
                  phone=excluded.phone, last_address=excluded.last_address, pay_method=excluded.pay_method,
+                 phone_verified=excluded.phone_verified, places=excluded.places, lang=excluded.lang,
                  updated_at=excluded.updated_at""",
             (s.user_id, s.chat_id, s.name, s.stage, json.dumps(s.cart), s.notes, s.fulfillment,
              s.address, int(s.upsell_done), int(s.human_mode), s.phone, s.last_address, s.pay_method,
-             time.time()),
+             int(s.phone_verified), json.dumps(s.places), s.lang, time.time()),
         )
         self._commit()
 
@@ -295,18 +368,27 @@ class Store:
 
     # ---- orders --------------------------------------------------------
     def create_order(self, s: Session, prefix: str, subtotal: int, delivery_fee: int, payment: str,
-                     paid: bool) -> Order:
+                     paid: bool, discount: int = 0, **extra) -> Order:
         now = time.time()
+        discount = max(0, min(discount, subtotal + delivery_fee))
         cur = self._q(
             """INSERT INTO orders (user_id, chat_id, customer_name, cart, notes, fulfillment, address, phone,
                                    subtotal, delivery_fee, total, payment, paid, status, created_at, updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""" + (" RETURNING id" if self.pg else ""),
             (s.user_id, s.chat_id, s.name, json.dumps(s.cart), s.notes, s.fulfillment, s.address, s.phone,
-             subtotal, delivery_fee, subtotal + delivery_fee, payment, int(paid), NEW, now, now),
+             subtotal, delivery_fee, subtotal + delivery_fee - discount, payment, int(paid), NEW, now, now),
         )
         order_id = cur.fetchone()["id"] if self.pg else cur.lastrowid
         code = f"#{prefix}-{200 + order_id}"
-        self._q("UPDATE orders SET code = ? WHERE id = ?", (code, order_id))
+        extra = {k: v for k, v in extra.items() if v not in (None, "")}
+        if discount:
+            extra["discount"] = discount
+        if s.fulfillment == "delivery":
+            import secrets
+            extra["drop_code"] = f"{secrets.randbelow(9000) + 1000}"
+        assert set(extra) <= ORDER_FIELDS, extra
+        sets = "".join(f", {k} = ?" for k in extra)
+        self._q(f"UPDATE orders SET code = ?{sets} WHERE id = ?", (code, *extra.values(), order_id))
         self._commit()
         return self.get_order(order_id)
 
@@ -325,9 +407,7 @@ class Store:
         return [self._order(r) for r in self._q(q, ACTIVE_STATUSES).fetchall()]
 
     def update_order(self, order_id: int, **fields) -> Order:
-        allowed = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id",
-                   "rider_name", "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon"}
-        assert set(fields) <= allowed, fields
+        assert set(fields) <= ORDER_FIELDS, fields
         sets = ", ".join(f"{k} = ?" for k in fields)
         self._q(
             f"UPDATE orders SET {sets}, updated_at = ? WHERE id = ?",
@@ -356,6 +436,9 @@ class Store:
             updated_at=row["updated_at"], rider_id=row["rider_id"], rider_name=row["rider_name"] or "",
             receipt_file=row["receipt_file"] or "", accepted_at=row["accepted_at"], ready_at=row["ready_at"],
             out_at=row["out_at"], done_at=row["done_at"], lat=row["lat"], lon=row["lon"],
+            alarms=row["alarms"] or "", drop_code=row["drop_code"] or "", discount=row["discount"] or 0,
+            promo=row["promo"] or "", scheduled_for=row["scheduled_for"], rider_rating=row["rider_rating"],
+            cash_handover=row["cash_handover"],
         )
 
     def board_orders(self, since: float) -> list[Order]:
@@ -424,12 +507,113 @@ class Store:
         return [dict(r) for r in self._q("SELECT * FROM rider_locations").fetchall()]
 
     def get_setting(self, key: str, default: str = "") -> str:
-        row = self._q("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row and row["value"] is not None else default
+        # Settings are read on almost every request, and only this process writes them: keep a copy.
+        cache = self.__dict__.setdefault("_settings", {})
+        if key not in cache:
+            row = self._q("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            cache[key] = row["value"] if row else None
+        return cache[key] if cache[key] is not None else default
 
     def set_setting(self, key: str, value: str) -> None:
         self._q("INSERT INTO settings (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+        self._commit()
+        self.__dict__.setdefault("_settings", {})[key] = value
+
+    # ---- reports and history ------------------------------------------------
+    def orders_between(self, start: float, end: float | None = None) -> list[Order]:
+        rows = self._q("SELECT * FROM orders WHERE created_at >= ? AND created_at < ? ORDER BY id",
+                       (start, end or time.time() + 60)).fetchall()
+        return [self._order(r) for r in rows]
+
+    def count_orders(self, user_id: int, statuses: tuple[str, ...]) -> int:
+        row = self._q(f"SELECT COUNT(*) AS n FROM orders WHERE user_id = ? AND status IN "
+                      f"({','.join('?' * len(statuses))})", (user_id, *statuses)).fetchone()
+        return int(row["n"] or 0)
+
+    def count_promo_uses(self, promo: str, user_id: int | None = None) -> int:
+        q = "SELECT COUNT(*) AS n FROM orders WHERE promo = ? AND status NOT IN (?, ?)"
+        args: tuple = (promo, REJECTED, CANCELLED)
+        if user_id is not None:
+            q += " AND user_id = ?"
+            args += (user_id,)
+        return int(self._q(q, args).fetchone()["n"] or 0)
+
+    # ---- rider sign-up ---------------------------------------------------------
+    def application(self, user_id: int) -> dict | None:
+        row = self._q("SELECT * FROM applications WHERE user_id = ?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+    def applications(self, status: str = "pending") -> list[dict]:
+        return [dict(r) for r in self._q("SELECT * FROM applications WHERE status = ? ORDER BY created_at",
+                                         (status,)).fetchall()]
+
+    def save_application(self, user_id: int, **fields) -> dict:
+        allowed = {"name", "username", "phone", "vehicle", "plate", "photo_file", "step", "status",
+                   "created_at", "decided_by", "decided_at"}
+        assert set(fields) <= allowed, fields
+        if self.application(user_id) is None:
+            self._q("INSERT INTO applications (user_id, created_at) VALUES (?, ?)", (user_id, time.time()))
+        if fields:
+            sets = ", ".join(f"{k} = ?" for k in fields)
+            self._q(f"UPDATE applications SET {sets} WHERE user_id = ?", (*fields.values(), user_id))
+        self._commit()
+        return self.application(user_id)
+
+    def update_staff(self, user_id: int, **fields) -> None:
+        assert set(fields) <= {"on_duty", "vehicle", "plate", "phone", "name"}, fields
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self._q(f"UPDATE staff SET {sets} WHERE user_id = ?", (*fields.values(), user_id))
+        self._commit()
+
+    # ---- cash the riders hand over --------------------------------------------
+    def unsettled_cash(self, rider_id: int) -> list[Order]:
+        rows = self._q("SELECT * FROM orders WHERE rider_id = ? AND status = ? AND payment = 'cash' "
+                       "AND cash_handover IS NULL ORDER BY id", (rider_id, DELIVERED)).fetchall()
+        return [self._order(r) for r in rows]
+
+    def settle_cash(self, rider_id: int, by_id: int) -> dict | None:
+        orders = self.unsettled_cash(rider_id)
+        if not orders:
+            return None
+        amount = sum(o.total for o in orders)
+        cur = self._q("INSERT INTO cash_handovers (rider_id, amount, order_ids, by_id, at) VALUES (?,?,?,?,?)"
+                      + (" RETURNING id" if self.pg else ""),
+                      (rider_id, amount, json.dumps([o.id for o in orders]), by_id, time.time()))
+        hid = cur.fetchone()["id"] if self.pg else cur.lastrowid
+        ids = [o.id for o in orders]
+        self._q(f"UPDATE orders SET cash_handover = ? WHERE id IN ({','.join('?' * len(ids))})", (hid, *ids))
+        self._commit()
+        return {"id": hid, "amount": amount, "orders": len(ids)}
+
+    def handovers_since(self, since: float) -> list[dict]:
+        return [dict(r) for r in self._q("SELECT * FROM cash_handovers WHERE at >= ? ORDER BY at DESC",
+                                         (since,)).fetchall()]
+
+    # ---- online payments (Chapa) -----------------------------------------------
+    def create_payment(self, tx_ref: str, user_id: int, amount: int, data: dict) -> None:
+        self._q("INSERT INTO payments (tx_ref, user_id, amount, data, status, created_at) VALUES (?,?,?,?,?,?)",
+                (tx_ref, user_id, amount, json.dumps(data), "pending", time.time()))
+        self._commit()
+
+    def payment(self, tx_ref: str) -> dict | None:
+        row = self._q("SELECT * FROM payments WHERE tx_ref = ?", (tx_ref,)).fetchone()
+        if not row:
+            return None
+        out = dict(row)
+        out["data"] = _json(out["data"], {})
+        return out
+
+    def claim_payment(self, tx_ref: str) -> bool:
+        """Mark a pending payment as being turned into an order; False if someone else got there first."""
+        cur = self._q("UPDATE payments SET status = 'paid' WHERE tx_ref = ? AND status = 'pending'", (tx_ref,))
+        self._commit()
+        return cur.rowcount == 1
+
+    def set_payment(self, tx_ref: str, **fields) -> None:
+        assert set(fields) <= {"status", "order_id"}, fields
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self._q(f"UPDATE payments SET {sets} WHERE tx_ref = ?", (*fields.values(), tx_ref))
         self._commit()
 
     # ---- human hand-off ------------------------------------------------

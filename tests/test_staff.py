@@ -144,7 +144,7 @@ async def test_one_order_through_the_whole_team(tmp_path):
         assert mine["orders"][0]["status"] == "out_for_delivery" and mine["orders"][0]["rider_phone"] == "0911222333"
 
         # 6. delivered: the rider's cash for the day adds up, the staff group log followed along
-        res = await api.ok("/api/staff/action", RIDER, id=o.id, action="done")
+        res = await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         assert res["board"]["stats"] == {"delivered": 1, "cash": o.total}
         assert "Delivered" in h.all_text()
         group = h.fake.messages[(STAFF_CHAT, store.get_order(o.id).kitchen_msg_id)]

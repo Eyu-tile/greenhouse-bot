@@ -36,7 +36,7 @@ async def test_menu_feed_and_page(tmp_path):
         pizza = next(i for i in m["items"] if i["id"] == "pizza-0")
         assert [v["id"] for v in pizza["variants"]] == ["m", "l"] and pizza["price"] is None
         assert m["upsell"]["items"] and "burger" in m["upsell"]["trigger"]
-        assert m["payments"] == {"cash": True, "transfers": [], "card": False}
+        assert m["payments"] == {"cash": True, "transfers": [], "card": False, "chapa": False}
 
 
 async def test_cash_order_from_the_app(tmp_path):

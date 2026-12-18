@@ -46,6 +46,7 @@ ACTIONS = {
     "take": ({db.ACCEPTED, db.READY}, None, (RIDER,)),
     "out": ({db.READY}, db.OUT_FOR_DELIVERY, (*MANAGERS, RIDER)),
     "done": ({db.READY, db.OUT_FOR_DELIVERY}, db.DELIVERED, (*MANAGERS, RIDER)),
+    "cancel": ({db.NEW}, db.CANCELLED, ("customer",)),
 }
 # the old staff-group button names
 GROUP_ACTIONS = {"acc": "accept", "rej": "reject", "ready": "ready", "out": "out", "done": "done"}
@@ -152,7 +153,7 @@ class StaffMixin:
     # the one place an order changes
     # =========================================================================
     async def change_order(self, order_id: int, action: str, actor: dict, *, eta: int | None = None,
-                           rider_id: int | None = None, from_group: bool = False) -> Order:
+                           rider_id: int | None = None, from_group: bool = False, code: str | None = None) -> Order:
         """Apply a staff action and tell everyone who needs to know. Raises ActionError."""
         if action not in ACTIONS:
             raise ActionError("Unknown action.")
@@ -163,12 +164,21 @@ class StaffMixin:
         role = actor.get("role")
         if not from_group and role not in roles:
             raise ActionError("Your role can't do that.")
+        if role == "customer" and o.user_id != actor["id"]:
+            raise ActionError("Order not found.")
         if o.status not in allowed_from:
+            if action == "cancel":
+                raise ActionError("The kitchen has already started on it, so it can't be cancelled here. "
+                                  f"Please call us at {self.menu.restaurant.phone}.")
             raise ActionError(f"Order {o.code} is already {screens.STATUS_LABEL[o.status].lower()}.")
         if action in ("assign", "take", "out") and not o.is_delivery:
             raise ActionError("That's a pickup order.")
         if role == RIDER and not from_group and action in ("out", "done") and o.rider_id != actor["id"]:
             raise ActionError("This delivery belongs to another rider.")
+        if action == "done" and role == RIDER and not from_group and o.is_delivery and o.drop_code \
+                and (code or "").strip() != o.drop_code:
+            raise ActionError("Ask the customer for the 4-digit code from their app or chat." if not code else
+                              "That code doesn't match. Ask the customer to check it, or call the admin.")
 
         now = time.time()
         fields: dict = {}
@@ -208,6 +218,16 @@ class StaffMixin:
             await self.notify_customer(ctx, o)
         await self.notify_team(ctx, o, action, actor, previous_rider)
         return o
+
+    async def offer_job(self, ctx, o: Order, head: str, skip: int | None = None) -> None:
+        """A delivery that needs a rider: to everyone on duty, or a warning to the admins if nobody is."""
+        riders = self.riders_on_duty()
+        if riders:
+            await self.dm(ctx, riders, f"{head}\n{self._brief(o)}", self.rider_job_buttons(o), skip=skip)
+        else:
+            await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                          f"⚠️ No rider is on duty for <b>{o.code}</b>. Assign one in the app, or deliver it yourself.",
+                          self.staff_app_button("📋 Assign a rider"), skip=skip)
 
     async def refresh_group_card(self, ctx, o: Order) -> None:
         if not (self.cfg.kitchen_chat_id and o.kitchen_msg_id):
@@ -263,16 +283,13 @@ class StaffMixin:
                           f"👨‍🍳 <b>New ticket</b> · ready in {o.eta_min} min\n{self._brief(o)}",
                           self.staff_app_button("🍳 Open kitchen tickets"), skip=me)
             if o.is_delivery and not o.rider_id:
-                await self.dm(ctx, self.ids_with_role(RIDER),
-                              f"🛵 <b>Delivery coming up</b> in about {o.eta_min} min\n{self._brief(o)}",
-                              self.rider_job_buttons(o), skip=me)
+                await self.offer_job(ctx, o, f"🛵 <b>Delivery coming up</b> in about {o.eta_min} min", skip=me)
         elif action == "ready" and o.is_delivery:
             if o.rider_id:
                 await self.dm(ctx, [o.rider_id], f"✅ <b>{o.code} is ready</b> — come pick it up!\n{self._brief(o)}",
                               self.staff_app_button("📋 Open my jobs"), skip=me)
             else:
-                await self.dm(ctx, self.ids_with_role(RIDER), f"🍔 <b>Ready, no rider yet!</b>\n{self._brief(o)}",
-                              self.rider_job_buttons(o), skip=me)
+                await self.offer_job(ctx, o, "🍔 <b>Ready, no rider yet!</b>", skip=me)
         elif action == "ready":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🍔 <b>{o.code}</b> is ready for pickup.", skip=me)
         if action == "out" and o.rider_id:
@@ -286,6 +303,11 @@ class StaffMixin:
         elif action == "take":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🛵 {escape(o.rider_name)} took <b>{o.code}</b>.",
                           skip=me)
+        elif action == "cancel":
+            paid = o.paid or o.payment.startswith("transfer")
+            await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                          f"🚫 The customer cancelled <b>{o.code}</b> ({self.menu.money(o.total)})."
+                          + (" ⚠️ They already paid: please refund." if paid else ""))
         elif action == "assign":
             if o.rider_id and o.rider_id != previous_rider:
                 await self.dm(ctx, [o.rider_id], f"🛵 <b>You have a delivery</b>\n{self._brief(o)}",
@@ -354,6 +376,8 @@ class StaffMixin:
         if point:
             self.store.set_rider_location(user.id, *point, accuracy=loc.horizontal_accuracy, heading=loc.heading,
                                           source="telegram" if loc.live_period else "telegram-once")
+        if point:
+            await self.check_near(user.id)
         if update.message:  # the first message, not the updates of a live location
             if loc.live_period:
                 await msg.reply_text("📍 Got it! Customers on your deliveries can follow you on the map until you "
@@ -450,12 +474,16 @@ class StaffMixin:
             "fulfillment": o.fulfillment, "eta": o.eta_min, "created": o.created_at,
             "accepted": o.accepted_at, "ready": o.ready_at, "out": o.out_at, "done": o.done_at,
             "rider_id": o.rider_id, "rider_name": o.rider_name, "rating": o.rating,
+            "scheduled_for": o.scheduled_for,
         }
         if role == KITCHEN:
             return out
         out.update(customer=o.customer_name, user_id=o.user_id, address=o.address, phone=o.phone,
                    total=o.total, delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid,
-                   has_receipt=bool(o.receipt_file), lat=o.lat, lon=o.lon)
+                   has_receipt=bool(o.receipt_file), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
+                   rider_rating=o.rider_rating, blocked=str(o.user_id) in self.blocked)
+        if role in MANAGERS:
+            out["drop_code"] = o.drop_code
         if o.lat is not None and self.shop_location:
             out["km_from_shop"] = round(distance_km(self.shop_location, (o.lat, o.lon)), 1)
         return out
@@ -488,15 +516,21 @@ class StaffMixin:
             data["riders"] = [{"id": m["user_id"], "name": m["name"] or "Rider", "phone": m.get("phone") or "",
                                "busy": sum(1 for o in orders if o.rider_id == m["user_id"]
                                            and o.status in db.ACTIVE_STATUSES),
-                               "pos": self.rider_position(m["user_id"], max_age=6 * 3600)}
+                               "pos": self.rider_position(m["user_id"], max_age=6 * 3600),
+                               "on_duty": bool(m.get("on_duty", 1)), "cash": self.cash_in_hand(m["user_id"]),
+                               "vehicle": m.get("vehicle") or "", "plate": m.get("plate") or ""}
                               for m in self.team() if m["role"] == RIDER]
             data["sold_out"] = sorted(self.sold_out)
+            data["applications"] = len(self.store.applications("pending"))
+            data["open_info"] = self.open_info()
         if role == RIDER:
             mine = [o for o in today if o.rider_id == user_id and o.status == db.DELIVERED]
             data["stats"] = {"delivered": len(mine),
                              "cash": sum(o.total for o in mine if o.payment == "cash")}
             member = self.store.staff_member(user_id)
             data["phone"] = (member or {}).get("phone", "")
+            data["on_duty"] = bool((member or {}).get("on_duty", 1))
+            data["cash"] = self.cash_in_hand(user_id)
             me = self.rider_position(user_id, max_age=6 * 3600)
             data["me"] = me
             if me:
@@ -509,16 +543,20 @@ class StaffMixin:
     def team_json(self, viewer_role: str) -> dict:
         return {"members": [{"id": m["user_id"], "role": m["role"], "name": m.get("name") or "",
                              "username": m.get("username") or "", "phone": m.get("phone") or "",
-                             "fixed": m["user_id"] in self.cfg.owner_ids} for m in self.team()],
-                "can_invite": [r for r in (ADMIN, KITCHEN, RIDER) if viewer_role == OWNER or r != ADMIN]}
+                             "fixed": m["user_id"] in self.cfg.owner_ids, "on_duty": bool(m.get("on_duty", 1)),
+                             "vehicle": m.get("vehicle") or "", "plate": m.get("plate") or ""} for m in self.team()],
+                "can_invite": [r for r in (ADMIN, KITCHEN, RIDER) if viewer_role == OWNER or r != ADMIN],
+                **self.team_extra()}
 
     def customer_orders(self, user_id: int) -> list[dict]:
         out = []
         for o in self.store.orders_for_user(user_id, limit=3):
-            if o.status in (db.DELIVERED, db.REJECTED) and time.time() - (o.updated_at or o.created_at) > 3 * 3600:
+            if o.status in db.CLOSED_STATUSES and time.time() - (o.updated_at or o.created_at) > 3 * 3600:
                 continue
             j = self.order_json(o, KITCHEN)
-            j.update(total=o.total, payment=o.payment, paid=o.paid, lat=o.lat, lon=o.lon)
+            j.update(total=o.total, payment=o.payment, paid=o.paid, lat=o.lat, lon=o.lon, discount=o.discount,
+                     delivery_fee=o.delivery_fee, rider_rating=o.rider_rating, can_cancel=o.status == db.NEW,
+                     drop_code=o.drop_code if o.status in db.ACTIVE_STATUSES else "")
             shop = self.shop_location
             j["shop"] = {"lat": shop[0], "lon": shop[1]} if shop else None
             if o.rider_id and o.status == db.OUT_FOR_DELIVERY:

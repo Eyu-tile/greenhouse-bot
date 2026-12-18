@@ -26,22 +26,26 @@ STAFF_CHAT = -100500
 # Set TEST_DATABASE_URL to a Turso (libsql://, http://) or Postgres (postgresql://) address
 # to run these flows against that database instead of a SQLite file.
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "")
+TABLES = ("sessions", "orders", "support_links", "staff", "invites", "settings", "rider_locations", "applications",
+          "cash_handovers", "payments")
+# most flows test other things than the anti-fake-order rules, which have their own tests
+EASY_RULES = {"limits": {"verify_cash": False, "max_open": 20}}
 
 
 def fresh_test_database() -> str:
     if TEST_DATABASE_URL.startswith(("libsql://", "http")):
         from turso import Turso
         Turso(TEST_DATABASE_URL, os.getenv("TEST_DATABASE_TOKEN", "")).execute_many(
-            [(f"DROP TABLE IF EXISTS {t}", ()) for t in ("sessions", "orders", "support_links", "staff", "invites", "settings", "rider_locations")])
+            [(f"DROP TABLE IF EXISTS {t}", ()) for t in TABLES])
     elif TEST_DATABASE_URL:
         import psycopg
         with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as c:
-            c.execute("DROP TABLE IF EXISTS sessions, orders, support_links, staff, invites, settings, rider_locations")
+            c.execute("DROP TABLE IF EXISTS " + ", ".join(TABLES))
     return TEST_DATABASE_URL
 
 
 class Harness:
-    def __init__(self, tmp_path, transfer: bool = False, **overrides):
+    def __init__(self, tmp_path, transfer: bool = False, rules: dict | None = EASY_RULES, **overrides):
         self.fake = FakeTelegram()
         restaurant = json.loads((ROOT / "restaurant.json").read_text(encoding="utf-8"))
         restaurant["payments"]["transfer_accounts"] = []  # tests use their own accounts
@@ -72,6 +76,9 @@ class Harness:
         self.cfg = replace(cfg, **overrides)
         self.app = build_app(self.cfg, request=self.fake, sync_menu=False)
         self.ids = itertools.count(1)
+        self.bot = self.app.bot_data["restaurant_bot"]
+        if rules:
+            self.bot.save_rules(rules)
 
     async def __aenter__(self):
         await self.app.initialize()

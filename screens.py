@@ -221,19 +221,24 @@ def ask_phone() -> tuple[str, ReplyKeyboardMarkup]:
     return "📞 What number can the rider call? Tap the button below, or type it.", kb
 
 
-def order_lines(menu: Menu, cart_: dict[str, int], delivery: bool) -> str:
+def order_lines(menu: Menu, cart_: dict[str, int], delivery: bool, quote: dict | None = None) -> str:
     body = "\n".join(f"{q} × {escape(n)} — {menu.money(t)}" for _, n, q, t in menu.cart_lines(cart_))
+    fee = quote["fee"] if quote else menu.restaurant.delivery_fee
     if delivery:
-        fee = menu.restaurant.delivery_fee
-        body += f"\nDelivery — {menu.money(fee) if fee else 'Free 🛵'}"
-    return body + f"\n<b>Total — {menu.money(menu.total(cart_, delivery))}</b>"
+        km = f" ({quote['km']:g} km)" if quote and quote.get("km") is not None else ""
+        body += f"\nDelivery{km} — {menu.money(fee) if fee else 'Free 🛵'}"
+    if quote and quote.get("discount"):
+        label = "🎁 Loyalty reward" if quote["promo"] == "LOYALTY" else f"🏷 {escape(quote['promo'])}"
+        body += f"\n{label} — −{menu.money(quote['discount'])}"
+    total = quote["total"] if quote else menu.total(cart_, delivery)
+    return body + f"\n<b>Total — {menu.money(total)}</b>"
 
 
 def summary(menu: Menu, cart_: dict[str, int], notes: str, fulfillment_: str, address: str, phone: str,
-            card_available: bool) -> Screen:
+            card_available: bool, quote: dict | None = None) -> Screen:
     r = menu.restaurant
     delivery = fulfillment_ == "delivery"
-    text = "🧾 <b>Order summary</b>\n\n" + order_lines(menu, cart_, delivery)
+    text = "🧾 <b>Order summary</b>\n\n" + order_lines(menu, cart_, delivery, quote)
     if notes:
         text += f"\n\n📝 {escape(notes)}"
     if delivery:
@@ -278,9 +283,11 @@ def confirmed(menu: Menu, o: Order) -> str:
     elif o.paid:
         head = f"✅ {menu.money(o.total)} received. Order <b>{o.code}</b> confirmed!"
     else:
-        when = "on delivery" if o.is_delivery else "at pickup"
-        head = f"✅ Order <b>{o.code}</b> placed! Please pay {menu.money(o.total)} {when}."
-    return head + "\n⏳ Sending it to the kitchen…"
+        at = "on delivery" if o.is_delivery else "at pickup"
+        head = f"✅ Order <b>{o.code}</b> placed! Please pay {menu.money(o.total)} {at}."
+    if o.scheduled_for:
+        head += f"\n🗓 For <b>{when(o.scheduled_for)}</b>"
+    return head + "\n⏳ Sending it to the team…"
 
 
 def human_started(menu: Menu) -> Screen:
@@ -309,6 +316,10 @@ def tracking(menu: Menu, o: Order | None) -> Screen:
     if o.status == db.REJECTED:
         phone = menu.restaurant.phone
         return Screen(text + f"❌ Sorry, this order couldn't be accepted. Please call us at {escape(phone)}.", kb)
+    if o.status == db.CANCELLED:
+        return Screen(text + "🚫 You cancelled this order.", kb)
+    if o.scheduled_for and o.status in (db.NEW, db.ACCEPTED):
+        text += f"🗓 For <b>{when(o.scheduled_for)}</b>\n"
     order_of = [s[0] for s in STATUS_STEPS]
     reached = order_of.index(o.status)
     for code, label in STATUS_STEPS:
@@ -326,6 +337,10 @@ def tracking(menu: Menu, o: Order | None) -> Screen:
         else:
             mark = "⚪️"
         text += f"{mark} {label}\n"
+    if o.drop_code and o.is_delivery and o.status in (db.NEW, db.ACCEPTED, db.READY, db.OUT_FOR_DELIVERY):
+        text += f"\n🔐 Code for the rider: <b>{o.drop_code}</b>"
+    if o.status == db.NEW:
+        kb = Kb(kb.inline_keyboard + ((Btn("🚫 Cancel order", callback_data=f"cancel:{o.id}"),),))
     return Screen(text, kb)
 
 
@@ -349,10 +364,19 @@ def rating_thanks(menu: Menu, stars: int) -> Screen:
                   Kb([[Btn("💬 Talk to our team", callback_data="human")]]))
 
 
+TZ_HOURS = 3  # set from the config by bot.py
+
+
+def when(ts: float) -> str:
+    from rules import day_and_clock
+    return day_and_clock(ts, TZ_HOURS)
+
+
 # ---- kitchen -------------------------------------------------------------------
 STATUS_LABEL = {
     db.NEW: "🆕 NEW", db.ACCEPTED: "👨‍🍳 COOKING", db.READY: "🍔 READY",
     db.OUT_FOR_DELIVERY: "🛵 OUT FOR DELIVERY", db.DELIVERED: "✅ DONE", db.REJECTED: "❌ REJECTED",
+    db.CANCELLED: "🚫 CANCELLED BY CUSTOMER",
 }
 
 
@@ -363,12 +387,18 @@ def kitchen_card(menu: Menu, o: Order) -> Screen:
         method = o.payment.partition(":")[2] or "transfer"
         pay = (f"📱 {escape(method)} — {menu.money(o.total)} ✅ verified" if o.paid else
                f"📱 {escape(method)} — {menu.money(o.total)} · ⚠️ CHECK RECEIPT BELOW before accepting")
+    elif o.payment == "chapa":
+        pay = f"✅ PAID ONLINE (Chapa) {menu.money(o.total)}"
     elif o.paid:
         pay = f"💳 PAID {menu.money(o.total)}"
     else:
         pay = f"💵 CASH — collect {menu.money(o.total)}"
     items = "\n".join(f"<b>{q} × {escape(n)}</b>" for _, n, q, _ in menu.cart_lines(o.cart))
+    if o.discount:
+        pay += f" (after {menu.money(o.discount)} off{' · ' + escape(o.promo) if o.promo else ''})"
     text = f"🔔 <b>Order {o.code}</b> · {STATUS_LABEL[o.status]}\n{pay}\n\n{items}\n"
+    if o.scheduled_for:
+        text = f"🗓 <b>FOR {when(o.scheduled_for).upper()}</b>\n" + text
     if o.notes:
         text += f"\n🔴🔴 <b>{escape(o.notes.upper())}</b> 🔴🔴\n"
     text += f"\n🛵 Delivery: {escape(o.address)}" if o.is_delivery else "\n🏃 Pickup"
@@ -378,7 +408,7 @@ def kitchen_card(menu: Menu, o: Order) -> Screen:
         text += f"  📞 {escape(o.phone)}"
     if o.rider_name and o.is_delivery:
         text += f"\n🛵 Rider: {escape(o.rider_name)}"
-    if o.eta_min and o.status not in (db.DELIVERED, db.REJECTED):
+    if o.eta_min and o.status not in db.CLOSED_STATUSES:
         text += f"\n⏱ Promised: {o.eta_min} min"
     if o.rating:
         text += f"\n{'⭐' * o.rating} customer rating"
