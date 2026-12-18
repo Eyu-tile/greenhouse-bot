@@ -1239,11 +1239,15 @@
     const gone = pruneCart(items);   // dishes that left the menu
     if (gone.length) toast(t("menu_changed", { list: gone.join(", ") }));
     if (offline) retryMenu();
-    const wantStaff = location.hash === "#staff";
+    // riders and kitchen staff aren't customers: they open straight into their own screen
+    // (🍔 still reaches the menu). The role is remembered so the menu doesn't flash first.
+    const crew = (r) => r === "rider" || r === "kitchen";
+    const wantStaff = location.hash === "#staff" || (crew(store.get("gh_role")) && location.hash !== "#menu");
     if (!wantStaff) renderMenu();
     if (!initData) { if (wantStaff) renderMenu(); return; }
     await refreshMe();
-    if (wantStaff && me.role) return go("staff");
+    if (crew(me.role)) store.set("gh_role", me.role); else store.remove("gh_role");
+    if (me.role && (wantStaff || crew(me.role)) && !pendingPay()) return go("staff");
     if (pendingPay()) go("chapa");   // back from the payment page
     else if (view === "menu") renderMenu();
     kickLive();
