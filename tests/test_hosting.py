@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from types import SimpleNamespace
 
@@ -62,7 +63,7 @@ def test_rating_requests_survive_a_restart(tmp_path):
 
 
 def test_store_keeps_big_telegram_ids(tmp_path):
-    store = Store(str(tmp_path / "t.db"), fresh_test_database())
+    store = Store(str(tmp_path / "t.db"), fresh_test_database(), os.getenv("TEST_DATABASE_TOKEN", ""))
     store.link_support_message(9_000_000_001, -1002345678901)
     store.link_support_message(9_000_000_001, -1002345678902)  # same message again: updated
     assert store.user_for_support_message(9_000_000_001) == -1002345678902

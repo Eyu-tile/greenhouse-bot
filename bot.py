@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 from html import escape
 from pathlib import Path
@@ -26,15 +27,18 @@ from telegram import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     LabeledPrice,
+    MenuButtonWebApp,
     Message,
     ReplyKeyboardRemove,
     Update,
+    WebAppInfo,
 )
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackContext,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -153,7 +157,11 @@ class RestaurantBot:
         return None
 
     def welcome(self, first_name: str = "") -> Screen:
-        return screens.welcome(self.menu, first_name, self.banner)
+        text, kb, photo = screens.welcome(self.menu, first_name, self.banner)
+        if self.cfg.webapp_url.startswith("https://"):
+            app_row = [InlineKeyboardButton("✨ Open the GREEN HOUSE app", web_app=WebAppInfo(self.cfg.webapp_url))]
+            kb = InlineKeyboardMarkup([app_row, *kb.inline_keyboard])
+        return Screen(text, kb, photo)
 
     # =========================================================================
     # menu sync
@@ -434,6 +442,74 @@ class RestaurantBot:
         self.store.save_session(s)
         await self.render(update, ctx, screens.confirmed(self.menu, order))
         await self.post_to_kitchen(ctx, order, receipt)
+
+    async def place_app_order(self, user: dict, data: dict) -> dict:
+        """An order from the Mini App. Raises ValueError with a message for the customer."""
+        m = self.menu
+        cart: dict[str, int] = {}
+        for key, qty in (data.get("cart") or {}).items() if isinstance(data.get("cart"), dict) else []:
+            if isinstance(qty, int) and 0 < qty <= 99 and m.is_valid_key(str(key)):
+                cart[str(key)] = qty
+        if not m.cart_lines(cart):
+            raise ValueError("Your cart is empty, or those dishes are no longer on the menu.")
+        fulfillment = data.get("fulfillment")
+        if fulfillment not in ("delivery", "pickup"):
+            raise ValueError("Please choose delivery or pickup.")
+        address = str(data.get("address") or "").strip()[:300]
+        phone = str(data.get("phone") or "").strip()[:30]
+        if fulfillment == "delivery" and not address:
+            raise ValueError("Please tell us where to deliver.")
+        if fulfillment == "delivery" and len(re.sub(r"\D", "", phone)) < 9:
+            raise ValueError("Please add a phone number the rider can call.")
+        method = str(data.get("payment") or "")
+
+        s = self.store.get_session(user["id"], user["id"], " ".join(
+            x for x in (user.get("first_name", ""), user.get("last_name", "")) if x))
+        if s.human_mode:
+            await self.end_human(self.ctx, s, by_staff=False)
+            s = self.store.get_session(user["id"], user["id"])
+        s.cart, s.fulfillment, s.upsell_done = cart, fulfillment, True
+        s.notes = str(data.get("notes") or "").strip()[:300]
+        s.address = address if fulfillment == "delivery" else ""
+        if phone:
+            s.phone = phone
+        total = m.total(cart, fulfillment == "delivery")
+        ctx = self.ctx
+
+        if method == "cash" and m.restaurant.cash:
+            order = self.store.create_order(s, m.restaurant.order_prefix, m.subtotal(cart),
+                                            total - m.subtotal(cart), "cash", False)
+            s.reset_order()
+            self.store.save_session(s)
+            await self.send(ctx, s.chat_id, screens.confirmed(m, order))
+            await self.post_to_kitchen(ctx, order)
+            return {"ok": True, "next": "done", "code": order.code, "total": total}
+        accounts = m.restaurant.active_transfer_accounts
+        if method.startswith("tr:") and method[3:].isdigit() and int(method[3:]) < len(accounts):
+            account = accounts[int(method[3:])]
+            s.stage, s.pay_method = "receipt", account["name"]
+            self.store.save_session(s)
+            await self.send_screen(ctx, s.chat_id, screens.transfer_instructions(m, account, total))
+            return {"ok": True, "next": "receipt", "total": total, "account": account}
+        if method == "card" and self.cfg.payment_provider_token:
+            s.stage = "payment"
+            self.store.save_session(s)
+            prices = [LabeledPrice(f"{q} × {n}"[:32], t) for _, n, q, t in m.cart_lines(cart)]
+            if fulfillment == "delivery" and m.restaurant.delivery_fee:
+                prices.append(LabeledPrice("Delivery", m.restaurant.delivery_fee))
+            link = await ctx.bot.create_invoice_link(
+                title=f"{m.restaurant.name} order"[:32],
+                description=", ".join(f"{q}× {n}" for _, n, q, _ in m.cart_lines(cart))[:255],
+                payload=f"{s.user_id}:{total}:{int(time.time())}",
+                provider_token=self.cfg.payment_provider_token,
+                currency=self.cfg.currency_code, prices=prices)
+            return {"ok": True, "next": "invoice", "invoice_url": link, "total": total}
+        raise ValueError("Please choose how you'd like to pay.")
+
+    @property
+    def ctx(self) -> Ctx:
+        """A handler context for work that doesn't start from a Telegram update (the Mini App)."""
+        return CallbackContext(self.app)
 
     # =========================================================================
     # customer: free text (the AI waiter)
@@ -809,6 +885,7 @@ class RestaurantBot:
     # wiring
     # =========================================================================
     def register(self, app: Application) -> None:
+        self.app = app
         private = filters.ChatType.PRIVATE
         staff_chats = [c for c in {self.cfg.kitchen_chat_id, self.cfg.support_chat_id} if c]
 
@@ -859,7 +936,7 @@ def build_app(cfg: Config | None = None, request=None, sync_menu: bool = True) -
     if not sync_menu:
         restaurant.menu_api = ""
     source = MenuSource(restaurant, cfg.menu_snapshot_path)
-    store = Store(str(cfg.db_path), cfg.database_url)
+    store = Store(str(cfg.db_path), cfg.database_url, cfg.database_token)
     waiter = Waiter(source.menu, use_claude=cfg.ai_enabled)
     bot = RestaurantBot(cfg, source, store, waiter)
 
@@ -898,9 +975,11 @@ def web_app(app: Application):
     async def health(_: Request) -> PlainTextResponse:
         return PlainTextResponse("ok")
 
+    import webapp
     return Starlette(routes=[Route("/telegram", telegram, methods=["POST"]),
                              Route("/", health, methods=["GET", "HEAD"]),
-                             Route("/health", health, methods=["GET", "HEAD"])])
+                             Route("/health", health, methods=["GET", "HEAD"]),
+                             *webapp.routes(app)])
 
 
 async def run_webhook(app: Application, cfg: Config) -> None:
@@ -912,6 +991,10 @@ async def run_webhook(app: Application, cfg: Config) -> None:
         url = cfg.webhook_url.rstrip("/") + "/telegram"
         await app.bot.set_webhook(url, allowed_updates=Update.ALL_TYPES, secret_token=webhook_secret(cfg.bot_token))
         log.info("Webhook mode: Telegram sends updates to %s (port %s)", url, cfg.port)
+        if cfg.webapp_url.startswith("https://"):
+            # the "Order" button next to the message box opens the Mini App
+            await app.bot.set_chat_menu_button(menu_button=MenuButtonWebApp("Order", WebAppInfo(cfg.webapp_url)))
+            log.info("Mini App: %s", cfg.webapp_url)
         await server.serve()  # until Render (or Ctrl+C) stops it
         await app.stop()
 
@@ -921,7 +1004,9 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config()
     app = build_app(cfg)
-    log.info("Storage: %s", "online Postgres database" if cfg.database_url else f"local file {cfg.db_path}")
+    store = app.bot_data["restaurant_bot"].store
+    log.info("Storage: %s", store.kind if store.kind != "SQLite file" else f"local file {cfg.db_path}"
+             " (wiped on restart on Render: set TURSO_DATABASE_URL)")
     if cfg.webhook_url:
         asyncio.run(run_webhook(app, cfg))
     else:

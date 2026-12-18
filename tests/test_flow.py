@@ -23,12 +23,17 @@ ROOT = Path(__file__).resolve().parent.parent
 CUSTOMER = {"id": 1001, "is_bot": False, "first_name": "Abel", "last_name": "T", "username": "abel"}
 STAFF = {"id": 2002, "is_bot": False, "first_name": "Hana"}
 STAFF_CHAT = -100500
-# Set TEST_DATABASE_URL=postgresql://... to run these flows against Postgres instead of SQLite.
+# Set TEST_DATABASE_URL to a Turso (libsql://, http://) or Postgres (postgresql://) address
+# to run these flows against that database instead of a SQLite file.
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "")
 
 
 def fresh_test_database() -> str:
-    if TEST_DATABASE_URL:
+    if TEST_DATABASE_URL.startswith(("libsql://", "http")):
+        from turso import Turso
+        Turso(TEST_DATABASE_URL, os.getenv("TEST_DATABASE_TOKEN", "")).execute_many(
+            [(f"DROP TABLE IF EXISTS {t}", ()) for t in ("sessions", "orders", "support_links")])
+    elif TEST_DATABASE_URL:
         import psycopg
         with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as c:
             c.execute("DROP TABLE IF EXISTS sessions, orders, support_links")
@@ -61,6 +66,7 @@ class Harness:
             ai_enabled=False,
             telegram_api_base="",
             database_url=fresh_test_database(),
+            database_token=os.getenv("TEST_DATABASE_TOKEN", ""),
             webhook_url="",
         )
         self.cfg = replace(cfg, **overrides)

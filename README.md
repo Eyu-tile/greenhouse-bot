@@ -84,22 +84,38 @@ team - Talk to a person
 help - Info & phone numbers
 ```
 
+## The Mini App
+
+On Render the bot also serves a Mini App: the whole menu as an app inside Telegram, opened
+from the **Order** button next to the message box (set up automatically) or the "✨ Open the
+GREEN HOUSE app" button on the welcome message. Customers browse dishes as cut-out cards,
+pick sizes, get drink suggestions, add notes for the kitchen, choose delivery or pickup and
+pay cash, telebirr/CBE transfer or card. Orders land in the staff group exactly like chat orders.
+
+- `webapp/`: the page (HTML, CSS, JS; no build step). `webapp.py`: its menu feed and order API.
+- Telegram signs each Mini App session with the bot token; the API checks that signature, so
+  nobody can order in someone else's name.
+- It needs the public https address, so it runs on Render, not in polling mode on a computer.
+- Optional: in @BotFather → your bot → Bot Settings → Configure Mini App, set the URL
+  `https://<your-service>.onrender.com/app` to also get an "Open app" button on the bot's profile.
+
 ## Hosting on Render (free)
 
 On your own computer the bot asks Telegram for new messages ("polling"). On Render it runs as a
 small website that Telegram calls ("webhook"), which it switches to by itself when Render's
 `RENDER_EXTERNAL_URL` (or `WEBHOOK_URL`) is set. Render's free disk is wiped on every restart,
-so orders and carts go in a free online Postgres database instead (`DATABASE_URL`).
+so orders and carts go in a free online database instead: Turso (`TURSO_DATABASE_URL` +
+`TURSO_AUTH_TOKEN`) or Postgres (`DATABASE_URL`).
 
-1. **Database:** create a free project at neon.tech (no card). Pick the Frankfurt region and copy
-   its connection string (`postgresql://...`).
+1. **Database:** create a free database at turso.tech (no card), in a European location. Copy its
+   URL (`libsql://...`) and create a token.
 2. **Code:** put this folder in a GitHub repository (without `.env`).
 3. **Render:** New → Web Service → pick the repository, then:
    - Language: Python 3. Region: Frankfurt. Instance type: Free.
    - Build command: `pip install -r requirements.txt`
    - Start command: `python bot.py`
    - Health check path (Advanced): `/health`
-   - Environment variables: `TELEGRAM_BOT_TOKEN`, `STAFF_CHAT_ID`, `DATABASE_URL`,
+   - Environment variables: `TELEGRAM_BOT_TOKEN`, `STAFF_CHAT_ID`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`,
      `PYTHON_VERSION` = `3.12.8`, and optionally `ANTHROPIC_API_KEY`.
 4. Stop the bot on your computer first. If both run, the one started last takes the messages:
    starting it on your computer turns the webhook off until Render restarts.
@@ -118,7 +134,8 @@ One service running all month fits in Render's 750 free hours.
 | `menu.py`, `menu_source.py` | Reads the website menu and keeps it in sync |
 | `restaurant.json` | Your details: phones, address, payments, drink suggestions |
 | `ai.py` | Understands typed messages (Claude, with a keyword fallback) |
-| `db.py` | Carts, orders, ratings (SQLite file, or Postgres with `DATABASE_URL`) |
+| `db.py`, `turso.py` | Carts, orders, ratings (SQLite file, Turso, or Postgres) |
+| `webapp.py`, `webapp/` | The Mini App and its API |
 | `cards.py` | Draws the designed dish cards |
 | `assets/` | Banner, covers, dish cut-outs, card template, fonts |
 

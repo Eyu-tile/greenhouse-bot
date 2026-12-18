@@ -38,12 +38,22 @@ class Config:
     review_delay_seconds: int
     ai_enabled: bool
     telegram_api_base: str  # only for tests against a fake Bot API server
-    database_url: str = ""  # postgresql://... ; empty = local SQLite file at db_path
+    database_url: str = ""  # libsql://... (Turso) or postgresql://... ; empty = local SQLite file
+    database_token: str = ""  # Turso auth token
     webhook_url: str = ""   # public https address; empty = polling (fine on your own computer)
     port: int = 10000       # where the webhook server listens
+    webapp_url: str = ""    # the Mini App page; by default <webhook_url>/app
 
 
 def load_config() -> Config:
+    cfg = _load()
+    if not cfg.webapp_url and cfg.webhook_url:
+        from dataclasses import replace
+        cfg = replace(cfg, webapp_url=cfg.webhook_url.rstrip("/") + "/app")
+    return cfg
+
+
+def _load() -> Config:
     staff = _int_or_none(os.getenv("STAFF_CHAT_ID"))
     return Config(
         bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
@@ -59,8 +69,10 @@ def load_config() -> Config:
         review_delay_seconds=int(os.getenv("REVIEW_DELAY_SECONDS", "600")),
         ai_enabled=_flag("AI_ENABLED", True),
         telegram_api_base=os.getenv("TELEGRAM_API_BASE", "").strip(),
-        database_url=os.getenv("DATABASE_URL", "").strip(),
+        database_url=(os.getenv("TURSO_DATABASE_URL") or os.getenv("DATABASE_URL") or "").strip(),
+        database_token=os.getenv("TURSO_AUTH_TOKEN", "").strip(),
         # Render sets RENDER_EXTERNAL_URL on every web service by itself
         webhook_url=(os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip(),
         port=int(os.getenv("PORT", "10000")),
+        webapp_url=os.getenv("WEBAPP_URL", "").strip(),
     )

@@ -1,8 +1,9 @@
 """Storage: customer sessions (cart + where they are in the flow), orders,
 and the map that lets staff replies in the team group reach the right customer.
 
-Uses a local SQLite file by default. Set DATABASE_URL (postgresql://...) to use an
-online Postgres database instead, for hosts like Render whose disk is wiped on restart."""
+Uses a local SQLite file by default. For hosts like Render, whose disk is wiped on restart,
+use an online database instead: Turso (TURSO_DATABASE_URL + TURSO_AUTH_TOKEN) or Postgres
+(DATABASE_URL=postgresql://...)."""
 from __future__ import annotations
 
 import json
@@ -131,12 +132,20 @@ class Order:
 
 
 class Store:
-    def __init__(self, path: str = "bot.db", url: str = "") -> None:
+    def __init__(self, path: str = "bot.db", url: str = "", token: str = "") -> None:
         self.path = path
         self.url = url.strip()
+        self.token = token
         self.pg = self.url.startswith(("postgres://", "postgresql://"))
+        self.turso = self.url.startswith(("libsql://", "https://", "http://"))
         self._connect()
-        if self.pg:
+        if self.turso:
+            self.conn.execute_many([(stmt, ()) for stmt in SCHEMA.split(";") if stmt.strip()])
+            for table, col, decl in LATER_COLUMNS:
+                cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+                if col not in cols:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        elif self.pg:
             for stmt in PG_SCHEMA.split(";"):
                 if stmt.strip():
                     self._q(stmt)
@@ -151,8 +160,15 @@ class Store:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
             self.conn.commit()
 
+    @property
+    def kind(self) -> str:
+        return "Turso" if self.turso else "Postgres" if self.pg else "SQLite file"
+
     def _connect(self) -> None:
-        if self.pg:
+        if self.turso:
+            from turso import Turso
+            self.conn = Turso(self.url, self.token)
+        elif self.pg:
             import psycopg
             from psycopg.rows import dict_row
             # autocommit: every statement is saved at once; no prepared statements, so
@@ -165,7 +181,7 @@ class Store:
 
     def _q(self, sql: str, params: tuple = ()):
         """Run one statement. SQL is written with ? placeholders; Postgres gets %s."""
-        if not self.pg:
+        if not self.pg:  # SQLite file or Turso
             return self.conn.execute(sql, params)
         import psycopg
         sql = sql.replace("?", "%s")
@@ -181,7 +197,7 @@ class Store:
             return self.conn.execute(sql, params)
 
     def _commit(self) -> None:
-        if not self.pg:
+        if not self.pg and not self.turso:
             self.conn.commit()
 
     # ---- sessions ------------------------------------------------------
