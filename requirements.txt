@@ -1,0 +1,9 @@
+python-telegram-bot[job-queue]>=22.0,<23
+anthropic>=2.22
+pydantic>=2.7
+python-dotenv>=1.0
+pillow>=10
+# for hosting (Render): webhook web server + online Postgres database
+starlette>=0.40
+uvicorn>=0.30
+psycopg[binary]>=3.2

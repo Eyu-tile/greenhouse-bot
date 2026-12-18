@@ -1,0 +1,66 @@
+"""Settings, read from environment variables (or a .env file next to this one)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+HERE = Path(__file__).resolve().parent
+load_dotenv(HERE / ".env")
+
+
+def _int_or_none(value: str | None) -> int | None:
+    value = (value or "").strip()
+    return int(value) if value.lstrip("-").isdigit() else None
+
+
+def _flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass(frozen=True)
+class Config:
+    bot_token: str
+    kitchen_chat_id: int | None
+    support_chat_id: int | None
+    payment_provider_token: str
+    currency_code: str
+    demo_payments: bool
+    restaurant_path: Path
+    menu_snapshot_path: Path
+    banner_path: Path
+    db_path: Path
+    review_delay_seconds: int
+    ai_enabled: bool
+    telegram_api_base: str  # only for tests against a fake Bot API server
+    database_url: str = ""  # postgresql://... ; empty = local SQLite file at db_path
+    webhook_url: str = ""   # public https address; empty = polling (fine on your own computer)
+    port: int = 10000       # where the webhook server listens
+
+
+def load_config() -> Config:
+    staff = _int_or_none(os.getenv("STAFF_CHAT_ID"))
+    return Config(
+        bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+        kitchen_chat_id=_int_or_none(os.getenv("KITCHEN_CHAT_ID")) or staff,
+        support_chat_id=_int_or_none(os.getenv("SUPPORT_CHAT_ID")) or staff,
+        payment_provider_token=os.getenv("PAYMENT_PROVIDER_TOKEN", "").strip(),
+        currency_code=os.getenv("CURRENCY_CODE", "ETB").strip().upper(),
+        demo_payments=_flag("DEMO_PAYMENTS", False),
+        restaurant_path=Path(os.getenv("RESTAURANT_PATH", HERE / "restaurant.json")),
+        menu_snapshot_path=Path(os.getenv("MENU_SNAPSHOT_PATH", HERE / "menu_snapshot.json")),
+        banner_path=Path(os.getenv("BANNER_PATH", HERE / "assets" / "banner.jpg")),
+        db_path=Path(os.getenv("DB_PATH", HERE / "bot.db")),
+        review_delay_seconds=int(os.getenv("REVIEW_DELAY_SECONDS", "600")),
+        ai_enabled=_flag("AI_ENABLED", True),
+        telegram_api_base=os.getenv("TELEGRAM_API_BASE", "").strip(),
+        database_url=os.getenv("DATABASE_URL", "").strip(),
+        # Render sets RENDER_EXTERNAL_URL on every web service by itself
+        webhook_url=(os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip(),
+        port=int(os.getenv("PORT", "10000")),
+    )

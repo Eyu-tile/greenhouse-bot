@@ -1,0 +1,76 @@
+{
+  "name": "GREEN HOUSE",
+  "tagline": "Refuel your sense",
+  "subtitle": "Made fresh, served with care",
+  "currency": "ETB",
+  "order_prefix": "GH",
+  "address": "Ferenj Arada, Jimma",
+  "hours": "",
+  "phones": [
+    "9599",
+    "+251917226655",
+    "+251917822550"
+  ],
+  "delivery_fee": 0,
+  "delivery_note": "Free home delivery",
+  "prep_times": [
+    15,
+    25,
+    40
+  ],
+  "menu_api": "https://green-house-menu.vercel.app/api/menu",
+  "menu_refresh_minutes": 10,
+  "website": "https://green-house-menu.vercel.app/",
+  "links": {
+    "instagram": "https://www.instagram.com/green_house_et",
+    "tiktok": "https://vm.tiktok.com/ZS95cemAQ2LvF-7wpuZ/",
+    "telegram": "https://t.me/greenhousejimma"
+  },
+  "review_url": "",
+  "upsell": {
+    "title": "Something to drink with that?",
+    "trigger_categories": [
+      "Burger",
+      "Sandwiches",
+      "Pizza",
+      "Snacks",
+      "Breakfast"
+    ],
+    "skip_if_cart_has_categories": [
+      "Juice",
+      "Shake",
+      "Beverage"
+    ],
+    "offer_items": [
+      "juice-0",
+      "shake-0",
+      "beverage-1"
+    ]
+  },
+  "payments": {
+    "cash": true,
+    "transfer_accounts": [
+      {
+        "name": "telebirr",
+        "account": "0932449010",
+        "holder": ""
+      },
+      {
+        "name": "CBE",
+        "account": "1000223990488",
+        "holder": ""
+      }
+    ]
+  },
+  "category_emoji": {
+    "Breakfast": "🍳",
+    "Sandwiches": "🥪",
+    "Burger": "🍔",
+    "Pizza": "🍕",
+    "Snacks": "🌯",
+    "Shake": "🥤",
+    "Juice": "🧃",
+    "Beverage": "🥫",
+    "Extra": "➕"
+  }
+}

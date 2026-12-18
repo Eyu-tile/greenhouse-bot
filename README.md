@@ -1,0 +1,125 @@
+# GREEN HOUSE · Telegram ordering bot
+
+*Refuel your sense.* An ordering assistant for GREEN HOUSE (Ferenj Arada, Jimma): customers browse the
+menu with photos, order, pay and track delivery in Telegram. The kitchen gets every order in a staff group.
+
+## What customers see
+
+1. **Welcome**: the GREEN HOUSE banner, with buttons for Order now · Best sellers · Track order · Photo menu
+   (opens the website inside Telegram) · Talk to us, plus Instagram / TikTok / channel links.
+2. **Menu**: the 9 categories from the website, each with a designed cover. Every dish opens a designed
+   card: the dish floating on the GREEN HOUSE frame, its name in giant type and its live price
+   (M / L sizes for pizzas), plus quantity buttons and an ➕ Extras shortcut.
+3. **Cart**, then a **drink suggestion** (Mango Juice, GH Shake, Bottle Soda). Customers can tap, or type
+   things like "mango juice please, and no onions".
+4. **Delivery (free) or pickup**, then the address (with a "Same as last time" button) and phone number
+   (one tap to share).
+5. **Payment**: cash on delivery or pickup, telebirr / CBE transfer (the customer sends a receipt
+   screenshot), or card if a provider is connected.
+6. **Live updates**: accepted with a ready time, ready, rider on the way, delivered.
+7. **Star rating**: 4–5 stars shows your social links. 1–3 stars tells the staff group and offers a chat.
+
+Typed messages work in Amharic, Afaan Oromo and English when an Anthropic API key is set.
+
+## What the staff group sees
+
+- An order card for each order: items, **kitchen notes in red**, address, phone, and how payment was made.
+  For transfers, the receipt screenshot is posted under the card.
+- Buttons: ✅ 15 / 25 / 40 min · ❌ Reject, then Mark ready, then Out for delivery, then Delivered. Each
+  tap messages the customer. Accepting a transfer order marks it as paid, so check the receipt first.
+- "Talk to us" chats: reply to a customer's message to answer them, and press **End chat** to hand them
+  back to the bot.
+- `/orders` re-posts every open order. `/syncmenu` reloads the menu from the website right away.
+
+## The menu comes from your website
+
+The bot reads `https://green-house-menu.vercel.app/api/menu` at start and every 10 minutes. To change
+prices, photos or dishes, or to hide a dish, edit them on the website and the bot follows. The last good
+copy is kept in `menu_snapshot.json`, so the bot keeps working if the website is down.
+
+## The look
+
+- `assets/banner.jpg` and `assets/covers/*.jpg`: the welcome banner and the category, best seller and drink
+  covers.
+- Dish cards are drawn by the bot (`cards.py`) from `assets/card_template.png`, the cut-out dish in
+  `assets/cutouts/` and the price from the website. A card is redrawn by itself when a price or
+  name changes. A dish added later on the website shows its normal photo until it gets a cut-out.
+  To make cut-outs for new dishes, run `pip install rembg onnxruntime` once, then
+  `python tools/make_cutouts.py`.
+- Fonts: Orbitron and DM Sans (`assets/fonts`, free under the SIL Open Font License).
+
+## Setup
+
+```bash
+pip install -r requirements.txt
+```
+
+```bash
+cp .env.example .env
+```
+
+Fill in `.env`:
+- `TELEGRAM_BOT_TOKEN`: from @BotFather.
+- `STAFF_CHAT_ID`: add the bot to your staff group, send `/chatid` there and paste the number.
+- `ANTHROPIC_API_KEY` (optional): lets the bot understand typed orders in Amharic, Afaan Oromo and English.
+
+Then edit **`restaurant.json`**:
+- `payments.transfer_accounts`: put your telebirr and CBE account numbers and holder names. A method
+  stays hidden until its account number is filled in.
+- `hours`: your opening hours (empty means they are not shown).
+- `review_url`: a Google review link, if you have one.
+- `delivery_fee` (0 = free) and `delivery_note`.
+- `upsell.offer_items`: which drinks to suggest (product ids from the website, e.g. `juice-0`).
+
+```bash
+python bot.py
+```
+
+In @BotFather, `/setcommands` can be given:
+```
+menu - See the menu
+cart - Your cart
+track - Track your order
+team - Talk to a person
+help - Info & phone numbers
+```
+
+## Hosting on Render (free)
+
+On your own computer the bot asks Telegram for new messages ("polling"). On Render it runs as a
+small website that Telegram calls ("webhook"), which it switches to by itself when Render's
+`RENDER_EXTERNAL_URL` (or `WEBHOOK_URL`) is set. Render's free disk is wiped on every restart,
+so orders and carts go in a free online Postgres database instead (`DATABASE_URL`).
+
+1. **Database:** create a free project at neon.tech (no card). Pick the Frankfurt region and copy
+   its connection string (`postgresql://...`).
+2. **Code:** put this folder in a GitHub repository (without `.env`).
+3. **Render:** New → Web Service → pick the repository, then:
+   - Language: Python 3. Region: Frankfurt. Instance type: Free.
+   - Build command: `pip install -r requirements.txt`
+   - Start command: `python bot.py`
+   - Health check path (Advanced): `/health`
+   - Environment variables: `TELEGRAM_BOT_TOKEN`, `STAFF_CHAT_ID`, `DATABASE_URL`,
+     `PYTHON_VERSION` = `3.12.8`, and optionally `ANTHROPIC_API_KEY`.
+4. Stop the bot on your computer first. If both run, the one started last takes the messages:
+   starting it on your computer turns the webhook off until Render restarts.
+
+Render's free service sleeps after 15 minutes without messages and takes about a minute to wake
+up. Telegram keeps the messages and delivers them once it's awake. To keep it awake, have a free
+pinger such as cron-job.org open `https://<your-service>.onrender.com/health` every 10 minutes.
+One service running all month fits in Render's 750 free hours.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `bot.py` | Telegram handlers: customer flow, kitchen buttons, human chat |
+| `screens.py` | Every message and button layout |
+| `menu.py`, `menu_source.py` | Reads the website menu and keeps it in sync |
+| `restaurant.json` | Your details: phones, address, payments, drink suggestions |
+| `ai.py` | Understands typed messages (Claude, with a keyword fallback) |
+| `db.py` | Carts, orders, ratings (SQLite file, or Postgres with `DATABASE_URL`) |
+| `cards.py` | Draws the designed dish cards |
+| `assets/` | Banner, covers, dish cut-outs, card template, fonts |
+
+Run the tests with `pip install -r requirements-dev.txt` and then `python -m pytest -q`.

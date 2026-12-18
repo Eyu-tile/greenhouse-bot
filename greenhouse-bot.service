@@ -1,0 +1,16 @@
+# For a Linux server (VPS): keeps the bot running 24/7 and restarts it if it crashes.
+# Copy the project to /opt/restaurant-bot, then:
+#   sudo cp greenhouse-bot.service /etc/systemd/system/
+#   sudo systemctl enable --now greenhouse-bot
+[Unit]
+Description=GREEN HOUSE Telegram bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/restaurant-bot
+ExecStart=/usr/bin/python3 bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
