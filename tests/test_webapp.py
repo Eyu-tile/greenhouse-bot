@@ -105,3 +105,13 @@ async def test_welcome_offers_the_app(tmp_path):
         # people who'd rather stay in the chat still can
         await h.press("Order here in the chat instead")
         assert h.last().markup  # the chat menu opened
+
+
+async def test_share_card_has_a_button_that_opens_the_app(tmp_path):
+    async with Harness(tmp_path, webapp_url="https://gh.example/app") as h:
+        await h.say("/share")
+        card = [m for m in h.fake.log if m.chat_id == CUSTOMER["id"]][-2]
+        button = card.markup["inline_keyboard"][0][0]
+        assert "Open the menu" in card.text
+        assert button["url"].endswith("?startapp") and button["url"].startswith("https://t.me/")
+        assert "Forward the message above" in h.last().text and "?startapp" in h.last().text

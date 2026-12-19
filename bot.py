@@ -1382,6 +1382,19 @@ class RestaurantBot(StaffMixin, OpsMixin):
     # =========================================================================
     # misc
     # =========================================================================
+    async def cmd_share(self, update: Update, ctx: Ctx) -> None:
+        """/share: a card with a real button that opens the app. Forward it to anyone: unlike a pasted link,
+        the button always works (a link copied with formatting can arrive as plain, unclickable text)."""
+        link = f"https://t.me/{ctx.bot.username}?startapp"
+        card = (f"🍔 <b>{escape(self.menu.restaurant.name)}</b>\nOrder from our menu with photos, right here in "
+                f"Telegram. Delivery in Jimma.\n\n👉 <a href=\"{link}\">Open the menu</a>")
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🍔 Order now", url=link)]])
+        await update.effective_message.reply_text(card, reply_markup=kb)
+        await update.effective_message.reply_text(
+            "☝️ <b>Forward the message above</b> to anyone, or to a group or channel: the button opens the "
+            f"menu app straight away.\n\nThe link on its own, for Instagram or a QR code:\n{link}",
+            disable_web_page_preview=True)
+
     async def cmd_chatid(self, update: Update, ctx: Ctx) -> None:
         await update.effective_message.reply_text(f"This chat's id is <code>{update.effective_chat.id}</code>")
 
@@ -1448,6 +1461,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         app.add_handler(CommandHandler("chatid", self.cmd_chatid))
         app.add_handler(CommandHandler("setgroup", self.cmd_setgroup))
         app.add_handler(CommandHandler("myid", self.cmd_myid))
+        app.add_handler(CommandHandler("share", self.cmd_share, filters=private))
         app.add_handler(CommandHandler("rider", self.start_application, filters=private))
         app.add_handler(CommandHandler("duty", self.cmd_duty, filters=private))
         app.add_handler(CommandHandler("cancel", self.cmd_cancel, filters=private))
