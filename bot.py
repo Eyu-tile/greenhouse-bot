@@ -1666,6 +1666,12 @@ async def _serve(app: Application, cfg: Config, server) -> None:
         await _with_retries("setChatMenuButton", lambda: app.bot.set_chat_menu_button(
             menu_button=MenuButtonWebApp("Order", WebAppInfo(cfg.webapp_url))))
         log.info("Mini App: %s", cfg.webapp_url)
+    # the "/" command list in the chat: kept in step with setup_telegram.COMMANDS on every start
+    from setup_telegram import COMMANDS
+    now = await _with_retries("getMyCommands", app.bot.get_my_commands)
+    if now is not None and [(c.command, c.description) for c in now] != [(c.command, c.description) for c in COMMANDS]:
+        if await _with_retries("setMyCommands", lambda: app.bot.set_my_commands(COMMANDS)):
+            log.info("Command list updated: %s", " ".join("/" + c.command for c in COMMANDS))
     await server.serve()  # until Render (or Ctrl+C) stops it
 
 
