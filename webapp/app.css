@@ -476,3 +476,35 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .rd-ph { width: 112px; height: 112px; border-radius: 50%; object-fit: cover; display: block; margin: 4px auto 0; box-shadow: 0 0 0 4px var(--tile); }
 .rd-photo .ghost { margin-top: 4px; }
 #rd-plate { text-transform: uppercase; letter-spacing: 1px; }
+
+/* ---- kitchen display ---- */
+.kbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 10px 16px 0; }
+.kstats { display: flex; gap: 8px; }
+.kstats span { background: var(--card); border-radius: 14px; padding: 6px 12px; box-shadow: 0 10px 22px -20px rgba(16,41,30,.6); }
+.kstats small { display: block; font: 700 10px Orbitron; letter-spacing: .5px; color: var(--muted); }
+.kstats b { font: 800 15px Orbitron; }
+.kbtns { display: flex; gap: 8px; }
+.kbtns .mini.on { background: var(--green); color: #fff; }
+.kds { display: flex; flex-direction: column; padding-bottom: 40px; }
+.k-cook { order: 1; } .k-coming { order: 2; } .k-ready { order: 3; }
+.kcol-h { display: flex; align-items: center; justify-content: space-between; margin: 18px 18px 0; font: 800 13px Orbitron; letter-spacing: 1.5px; color: var(--ink-2); }
+.kcol-h span { min-width: 28px; height: 28px; border-radius: 14px; padding: 0 8px; display: grid; place-items: center; background: var(--card); font: 800 14px Orbitron; }
+.k-coming .kcol-h span { background: #E0533F; color: #fff; }
+.k-cook .kcol-h span { background: #F3C24B; color: #4A3500; }
+.k-ready .kcol-h span { background: var(--green-2); color: #fff; }
+.kempty { margin: 10px 16px 0; padding: 22px 12px; text-align: center; color: var(--muted); border: 2px dashed rgba(16,41,30,.12); border-radius: 22px; }
+.kempty .em { display: block; font-size: 34px; margin-bottom: 4px; }
+.kwait { margin-top: 10px; font-size: 13px; font-weight: 700; color: var(--muted); }
+.kgone { margin: 12px 18px 0; font-size: 12px; color: var(--muted); }
+.ticket.faded-soft { opacity: .8; border: 2px dashed rgba(224,83,63,.45); box-shadow: none; }
+.k-cook .ticket { border-left: 8px solid #F3C24B; }
+.k-ready .ticket { border-left: 8px solid var(--green-2); }
+.ticket.fresh { animation: kflash 1s ease-in-out 4; }
+@keyframes kflash { 0%, 100% { box-shadow: 0 12px 24px -20px rgba(16,41,30,.7); } 50% { box-shadow: 0 0 0 5px #F3C24B, 0 12px 30px -10px rgba(243,194,75,.9); } }
+/* a tablet or TV on the kitchen wall: three columns side by side, each scrolling on its own */
+@media (min-width: 820px) {
+  .kds { display: grid; grid-template-columns: 1fr 1.35fr 1fr; gap: 6px; padding: 0 8px; height: calc(100vh - 150px); }
+  .kcol { order: 0 !important; overflow-y: auto; background: rgba(16,41,30,.035); border-radius: 26px; padding-bottom: 16px; }
+  .kcol .oc { margin: 10px 10px 0; }
+  .k-cook .oc-items.big { font-size: 22px; }
+}

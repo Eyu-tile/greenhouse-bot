@@ -112,7 +112,10 @@ async def test_one_order_through_the_whole_team(tmp_path):
         # the kitchen can't accept; the admin does, from the app
         assert (await api.act(COOK, o.id, "accept", eta=25)).status_code == 409
         r = await api.ok("/api/staff/board", COOK)
-        assert r["orders"] == []  # nothing to cook until it's accepted
+        # the kitchen sees it coming (a heads-up to start), without the customer's details
+        assert [(x["status"], x["notes"]) for x in r["orders"]] == [("new", "extra hot")]
+        assert "phone" not in r["orders"][0] and "address" not in r["orders"][0]
+        assert r["stats"] == {"cooked": 0, "later": 0, "typical_minutes": None}
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=25)
         assert "Ready in about <b>25 min</b>" in h.all_text()
 

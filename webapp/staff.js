@@ -1,6 +1,6 @@
 /* GREEN HOUSE team screens, inside the same Mini App:
      owner / admin  order board (accept, reject, receipts, riders), sold-out dishes, shop open/closed, team
-     kitchen        tickets to cook with a timer, and a big READY button
+     kitchen        a kitchen display: coming in, cooking (timer, big READY button), ready; sound on new tickets
      rider          open delivery jobs (first tap wins) and my deliveries: call, map, picked up, delivered
    Uses the helpers app.js shares as window.GH. */
 (() => {
@@ -138,7 +138,7 @@
       if (G._view !== "staff") return;
       if (!document.hidden) await refresh(false);
       if (G._view === "staff") schedule();
-    }, offline ? 5000 : 8000);
+    }, offline ? 5000 : role === "kitchen" ? 5000 : 8000);
   }
   // lock every button of one order card while its request runs (no double taps)
   function lockCard(el) {
@@ -183,6 +183,7 @@
     if (MANAGER() && tab === "menu") filterStaffMenu();
     if (MANAGER() && tab === "map") drawFleet().catch(() => {});
     if (role === "rider" && document.getElementById("rider-slot")) drawRider().catch(() => {});
+    if (role === "kitchen") keepAwake();
   }
   function body() {
     if (role === "kitchen") return kitchen();
@@ -252,17 +253,77 @@
   }
 
   // ---------------- kitchen ----------------
+  // A kitchen display: COMING IN (the cashier hasn't accepted yet: a heads-up, no button) → COOKING
+  // (with the timer and a big READY button) → READY (waiting for the rider or the customer).
+  // Three columns on a tablet or TV, one list on a phone. A sound and a flash when a ticket arrives.
   function kitchen() {
-    const cooking = B.orders.filter((o) => o.status === "accepted").sort((a, b) => (a.accepted + a.eta * 60) - (b.accepted + b.eta * 60));
-    const done = B.orders.filter((o) => o.status !== "accepted");
-    return '<div class="stats"><div><small>TO COOK</small><b>' + cooking.length + "</b></div><div><small>READY · LAST HOUR</small><b>" + done.length + "</b></div></div>" +
-      (cooking.length ? cooking.map((o) => '<div class="oc ticket">' +
-        '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + kind(o) + timerHtml(o) + "</div>" + schedTag(o) + itemsHtml(o, true) +
-        '<div class="oc-act"><button class="btn block" data-act="ready" data-id="' + o.id + '">READY <i>✓</i></button></div></div>').join("") :
-        '<div class="empty big-empty"><span class="em">🍳</span>Nothing to cook right now.<br><small>Accepted orders appear here, and you get a message.</small></div>') +
-      (done.length ? '<div class="sub-h">DONE</div>' + done.map((o) => '<div class="oc faded"><div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + "</div>" +
-        '<div class="oc-items">' + o.lines.map((l) => l.qty + "× " + esc(l.name)).join(", ") + "</div></div>").join("") : "") + '<div style="height:40px"></div>';
+    kitchenAlerts();
+    const due = (o) => (o.accepted || o.created) + (o.eta || 0) * 60;
+    const coming = B.orders.filter((o) => o.status === "new").sort((a, b) => a.created - b.created);
+    const cooking = B.orders.filter((o) => o.status === "accepted").sort((a, b) => due(a) - due(b));
+    const ready = B.orders.filter((o) => o.status === "ready").sort((a, b) => (a.ready || 0) - (b.ready || 0));
+    const gone = B.orders.filter((o) => o.status === "out_for_delivery" || o.status === "delivered");
+    const s = B.stats || {};
+    const col = (cls, title, n, inner, empty) => '<section class="kcol ' + cls + '"><div class="kcol-h"><b>' + title + "</b><span>" + n + "</span></div>" +
+      (inner || '<div class="kempty">' + empty + "</div>") + "</section>";
+    const tick = (o, extra, act) => '<div class="oc ticket' + extra + (kFresh[o.id] && B.now - kFresh[o.id] < 25 ? " fresh" : "") + '">' +
+      '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + kind(o) + (o.status === "accepted" ? timerHtml(o) : '<span class="ago">' + ago(o.created) + "</span>") + "</div>" +
+      schedTag(o) + itemsHtml(o, o.status === "accepted") + act + "</div>";
+    return '<div class="kbar"><div class="kstats">' +
+        "<span><small>COOKED TODAY</small><b>" + (s.cooked || 0) + "</b></span>" +
+        (s.typical_minutes != null ? "<span><small>TYPICAL</small><b>" + s.typical_minutes + " min</b></span>" : "") +
+        (s.later ? "<span><small>FOR LATER</small><b>" + s.later + "</b></span>" : "") + "</div>" +
+        '<div class="kbtns"><button class="mini' + (kSoundOn() ? " on" : "") + '" data-ksound>' + (kSoundOn() ? (kAudioReady() ? "🔔 Sound on" : "🔔 Tap to allow sound") : "🔕 Sound off") + "</button>" +
+        (canFull() ? '<button class="mini" data-kfull>⛶ Full screen</button>' : "") + "</div></div>" +
+      '<div class="kds">' +
+        col("k-coming", "COMING IN", coming.length, coming.map((o) => tick(o, " faded-soft", '<div class="kwait">Waiting for the cashier to accept</div>')).join(""), "No new orders") +
+        col("k-cook", "COOKING", cooking.length, cooking.map((o) => tick(o, "", '<div class="oc-act"><button class="btn block" data-act="ready" data-id="' + o.id + '">READY <i>✓</i></button></div>')).join(""),
+          '<span class="em">🍳</span>Nothing to cook right now.<br><small>Orders appear here once the cashier accepts them.</small>') +
+        col("k-ready", "READY", ready.length, ready.map((o) => tick(o, "", '<div class="kwait">' + (o.fulfillment === "delivery" ? (o.rider_name ? "🛵 " + esc(o.rider_name) + " is coming" : "🛵 Waiting for a rider") : "🏃 Waiting for the customer") + "</div>")).join("") +
+          (gone.length ? '<div class="kgone">Sent out in the last hour: ' + gone.map((o) => esc(o.code)).join(", ") + "</div>" : ""), "Nothing waiting") +
+      "</div>";
   }
+  // new tickets: sound + vibration + a flash (not on the first look, so opening the screen is quiet)
+  const kFresh = {};
+  let kSeen = null;
+  function kitchenAlerts() {
+    const now = B.now, cook = B.orders.filter((o) => o.status === "accepted"), coming = B.orders.filter((o) => o.status === "new");
+    const ids = new Set(B.orders.map((o) => o.status + ":" + o.id));
+    if (kSeen) {
+      const newCook = cook.filter((o) => !kSeen.has("accepted:" + o.id)), newComing = coming.filter((o) => !kSeen.has("new:" + o.id));
+      newCook.concat(newComing).forEach((o) => { kFresh[o.id] = now; });
+      if (newCook.length) { beep([880, 660, 880], 0.18); haptic("ok"); if (navigator.vibrate) navigator.vibrate([200, 100, 200]); toast("🔔 New ticket: " + newCook.map((o) => o.code).join(", ")); }
+      else if (newComing.length) beep([660], 0.12);
+    }
+    kSeen = ids;
+  }
+  let kAudio = null;
+  const kSoundOn = () => store.get("gh_ksound") !== "0";
+  const kAudioReady = () => !!kAudio && kAudio.state === "running";
+  function unlockAudio() {   // browsers only allow sound after a tap
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!kAudio) kAudio = new AC();
+      if (kAudio.state !== "running") kAudio.resume().then(() => { lastSig = ""; paint(); }).catch(() => {});
+    } catch (e) { /* no sound on this device */ }
+  }
+  function beep(notes, len) {
+    if (!kSoundOn() || !kAudioReady()) return;
+    notes.forEach((f, i) => {
+      const t0 = kAudio.currentTime + i * (len + 0.06), osc = kAudio.createOscillator(), g = kAudio.createGain();
+      osc.type = "sine"; osc.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.6, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + len);
+      osc.connect(g); g.connect(kAudio.destination); osc.start(t0); osc.stop(t0 + len + 0.02);
+    });
+  }
+  // keep a kitchen tablet's screen on while the board is open
+  let kLock = null;
+  async function keepAwake() {
+    if (role !== "kitchen" || G._view !== "staff" || document.hidden || kLock) return;
+    try { kLock = await navigator.wakeLock.request("screen"); kLock.addEventListener("release", () => { kLock = null; }); } catch (e) { kLock = null; }
+  }
+  const canFull = () => !!(tg && tg.requestFullscreen && tg.isVersionAtLeast && tg.isVersionAtLeast("8.0") && !tg.isFullscreen);
 
   // ---------------- rider ----------------
   function rider() {
@@ -595,9 +656,15 @@
   // ---------------- clicks ----------------
   document.addEventListener("click", async (e) => {
     if (G._view !== "staff") return;
+    if (role === "kitchen" && kSoundOn()) unlockAudio();
     const t = e.target.closest("button, a");
     if (!t) return;
     const d = t.dataset;
+    if (t.hasAttribute("data-ksound")) {
+      if (kSoundOn() && kAudioReady()) store.set("gh_ksound", "0"); else { store.remove("gh_ksound"); unlockAudio(); beep([880], 0.15); }
+      lastSig = ""; paint(); return;
+    }
+    if (t.hasAttribute("data-kfull")) { try { tg.requestFullscreen(); } catch (err) { /* not offered here */ } setTimeout(() => { lastSig = ""; paint(); }, 600); return; }
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
     if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
     if (d.filter) { filter = d.filter; lastSig = ""; paint(); haptic("light"); return; }
@@ -782,6 +849,7 @@
   // back from the background: one fresh look right away
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || G._view !== "staff") return;
+    keepAwake();
     refresh(false).finally(schedule);
   });
 
@@ -790,11 +858,11 @@
     open(r) {
       role = r; G._view = "staff"; G.setView("staff");
       window.onscroll = null;
-      lastSig = ""; lastNew = -1;
+      lastSig = ""; lastNew = -1; kSeen = null;
       paint(); refresh(true).finally(schedule);
       window.scrollTo(0, 0);
     },
-    stop() { clearTimeout(timer); timer = null; G._view = null; stopGps(); dropPhotos(); },
+    stop() { clearTimeout(timer); timer = null; G._view = null; stopGps(); dropPhotos(); if (kLock) { kLock.release().catch(() => {}); kLock = null; } },
     canGoBack() { return MANAGER() && tab !== "orders"; },
     back() { if (MANAGER() && tab !== "orders") { tab = "orders"; lastSig = ""; paint(); return true; } return false; },
   };

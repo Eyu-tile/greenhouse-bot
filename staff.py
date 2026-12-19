@@ -738,7 +738,9 @@ class StaffMixin:
                 o.rider_id == user_id or (on_duty and o.rider_id is None and o.status in (db.ACCEPTED, db.READY)
                                           and not self.waiting_to_cook(o, now)))]
         elif role == KITCHEN:
-            orders = [o for o in orders if (o.status in (db.ACCEPTED, db.READY) and not self.waiting_to_cook(o, now))
+            # coming in (not accepted yet: a heads-up, no button), to cook, ready, and the last hour's
+            later = [o for o in orders if o.status in (db.NEW, db.ACCEPTED) and self.waiting_to_cook(o, now)]
+            orders = [o for o in orders if (o.status in (db.NEW, db.ACCEPTED, db.READY) and not self.waiting_to_cook(o, now))
                       or (o.status in (db.OUT_FOR_DELIVERY, db.DELIVERED) and o.ready_at
                           and now - o.ready_at < 3600)]
         shop = self.shop_location
@@ -756,6 +758,11 @@ class StaffMixin:
             data["sold_out"] = sorted(self.sold_out)
             data["applications"] = len(self.store.applications("pending"))
             data["open_info"] = self.open_info()
+        if role == KITCHEN:
+            cooked = [o for o in today if o.ready_at and o.accepted_at and o.ready_at >= o.accepted_at]
+            minutes = sorted((o.ready_at - o.accepted_at) / 60 for o in cooked)
+            data["stats"] = {"cooked": len(cooked), "later": len(later),
+                             "typical_minutes": round(minutes[len(minutes) // 2]) if minutes else None}
         if role == RIDER:
             mine = [o for o in today if o.rider_id == user_id and o.status == db.DELIVERED]
             data["stats"] = {"delivered": len(mine),
