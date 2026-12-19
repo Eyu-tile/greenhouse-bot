@@ -1623,6 +1623,9 @@ async def run_webhook(app: Application, cfg: Config) -> None:
         signal.signal(sig, lambda *_: log.info("stopping: sending what's left first"))
     async with app:
         await app.start()
+        me = app.bot.bot  # from getMe: which bot this is, and whether BotFather's "Main Mini App" is on
+        log.info("bot @%s; main Mini App (t.me/%s?startapp) is %s", me.username, me.username,
+                 "ON" if me.has_main_web_app else "OFF: turn it on in BotFather, Bot Settings, Configure Mini App")
         try:
             await _serve(app, cfg, server)
         finally:
