@@ -635,15 +635,14 @@
   }
 
   // ---------------- the shop's pop-up: holiday offers, new dishes, news ----------------
-  // In the middle of the screen, once per announcement (the 🎉 pill on the menu brings it back).
-  // mode: undefined = on opening the app (once), "again" = from the pill, "preview" = the staff checking it
+  // In the middle of the screen every time the app is opened (the 🎉 pill on the menu brings it back).
+  // mode: undefined = on opening the app, "again" = from the pill, "preview" = the staff checking it
   function showAnnouncement(a, mode) {
     a = a || (M && M.announcement);
     const preview = mode === "preview";
     if (!a || $("#ann")) return;
     if (!mode) {
-      if (view !== "menu" || sheetItem || store.get("gh_ann_seen") === String(a.id)) return;
-      store.set("gh_ann_seen", String(a.id));
+      if (view !== "menu" || sheetItem) return;
     }
     const cat = a.action && a.action.indexOf("cat:") === 0 ? (M.categories || []).find((c) => c.id === a.action.slice(4)) : null;
     const cta = a.action === "code" && a.code ? T("ann_use") : cat ? T("ann_see", { name: esc(cat.emoji + " " + cat.name) }) : T("ann_order");
