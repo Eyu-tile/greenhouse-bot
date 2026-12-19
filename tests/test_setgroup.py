@@ -43,3 +43,47 @@ async def test_group_commands_are_logged_without_what_people_write(tmp_path, cap
     lines = [r.getMessage() for r in caplog.records if r.name == "greenhouse-bot"]
     assert f"command /setgroup@greenhouse_test_bot in supergroup {GROUP}" in lines
     assert not any("0911" in line or "please" in line for line in lines)
+
+
+async def test_staff_group_is_followed_when_it_becomes_a_supergroup(tmp_path):
+    """Telegram gives a group a new id when it is upgraded (for example when an admin is added)."""
+    basic, upgraded = -5550001, -1005550001
+    async with Harness(tmp_path, kitchen_chat_id=None, support_chat_id=None) as h:
+        await h.say("/setgroup", user=STAFF, chat_id=basic)
+        n, msg = h._msg(basic, STAFF, migrate_to_chat_id=upgraded)
+        await h._process({"update_id": n, "message": msg})
+        assert h.bot.cfg.kitchen_chat_id == upgraded == h.bot.cfg.support_chat_id
+        assert h.bot.store.get_setting(STAFF_GROUP_KEY) == str(upgraded)
+        # an upgrade notice from some other group changes nothing
+        n, msg = h._msg(OTHER_GROUP, STAFF, migrate_to_chat_id=-1007770001)
+        await h._process({"update_id": n, "message": msg})
+        assert h.bot.cfg.kitchen_chat_id == upgraded
+
+        # customer hand-off goes to the new id, and staff there can still answer
+        await h.say("/start")
+        await h.press("Talk to us")
+        await h.say("Are you open late?")
+        relayed = h.last(upgraded)
+        assert "open late" in relayed.text
+        await h.say("Until 11", user=STAFF, chat_id=upgraded, reply_to=relayed.message_id)
+        assert "Until 11" in h.last().text
+
+
+async def test_send_follows_a_moved_staff_group(tmp_path):
+    from telegram.error import ChatMigrated
+    async with Harness(tmp_path, kitchen_chat_id=GROUP, support_chat_id=GROUP) as h:
+        real = h.app.bot.send_message
+        calls = []
+
+        async def moved(chat_id, *a, **kw):
+            calls.append(chat_id)
+            if chat_id == GROUP:
+                raise ChatMigrated(OTHER_GROUP)
+            return await real(chat_id, *a, **kw)
+
+        bot = type("Bot", (), {"send_message": staticmethod(moved)})()
+        ctx = type("Ctx", (), {"bot": bot})()
+        assert await h.bot.send(ctx, GROUP, "New order") is not None
+        assert calls == [GROUP, OTHER_GROUP]
+        assert h.bot.cfg.kitchen_chat_id == OTHER_GROUP
+        assert h.bot.store.get_setting(STAFF_GROUP_KEY) == str(OTHER_GROUP)

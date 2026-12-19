@@ -40,7 +40,7 @@ from telegram import (
     WebAppInfo,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.error import BadRequest, ChatMigrated, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -299,6 +299,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
         network hiccups are retried once, then the failure is logged and None returned."""
         try:
             return await tg_retry(ctx.bot.send_message, chat_id, text, reply_markup=kb)
+        except ChatMigrated as e:  # the group became a supergroup and has a new id
+            if self._follow_staff_group(chat_id, e.new_chat_id):
+                return await self.send(ctx, e.new_chat_id, text, kb)
+            log.warning("chat %s moved to %s", chat_id, e.new_chat_id)
         except Forbidden:
             log.warning("chat %s blocked the bot", chat_id)
         except BadRequest as e:
@@ -1381,6 +1385,22 @@ class RestaurantBot(StaffMixin, OpsMixin):
     async def cmd_chatid(self, update: Update, ctx: Ctx) -> None:
         await update.effective_message.reply_text(f"This chat's id is <code>{update.effective_chat.id}</code>")
 
+    def _use_staff_group(self, chat_id: int) -> None:
+        old = {c for c in (self.cfg.kitchen_chat_id, self.cfg.support_chat_id) if c}
+        self.store.set_setting(STAFF_GROUP_KEY, str(chat_id))
+        self.cfg = replace(self.cfg, kitchen_chat_id=chat_id, support_chat_id=chat_id)
+        self._staff_chats.remove_chat_ids(list(old))
+        self._staff_chats.add_chat_ids(chat_id)
+
+    def _follow_staff_group(self, old_id: int, new_id: int | None) -> bool:
+        """Telegram gives a group a new id when it becomes a supergroup (an admin added, history made visible,
+        and so on). If that group is the staff group, keep using it under its new id."""
+        if not new_id or old_id not in (self.cfg.kitchen_chat_id, self.cfg.support_chat_id):
+            return False
+        self._use_staff_group(new_id)
+        log.info("Staff group %s became a supergroup; now using %s", old_id, new_id)
+        return True
+
     async def cmd_setgroup(self, update: Update, ctx: Ctx) -> None:
         """/setgroup in a group, by an owner: new orders, alarms and customer hand-offs go to this group."""
         chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
@@ -1390,11 +1410,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if not user or self.role_of(user.id) != OWNER:
             await msg.reply_text("Only the owner can choose the staff group.")
             return
-        old = {c for c in (self.cfg.kitchen_chat_id, self.cfg.support_chat_id) if c}
-        self.store.set_setting(STAFF_GROUP_KEY, str(chat.id))
-        self.cfg = replace(self.cfg, kitchen_chat_id=chat.id, support_chat_id=chat.id)
-        self._staff_chats.remove_chat_ids(list(old))
-        self._staff_chats.add_chat_ids(chat.id)
+        self._use_staff_group(chat.id)
         log.info("Staff group set to %s by an owner", chat.id)
         await msg.reply_text("✅ This is now the <b>GREEN HOUSE staff group</b>. New orders, alarms and customer "
                              "messages come here. Team members can use the order buttons; others can't.")
@@ -1408,6 +1424,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
                      change.chat.id, "the staff group" if change.chat.id == self.cfg.kitchen_chat_id else "not the staff group")
             return
         msg, chat = update.effective_message, update.effective_chat
+        if msg and chat and msg.migrate_to_chat_id:
+            self._follow_staff_group(chat.id, msg.migrate_to_chat_id)
+            return
         if msg and chat and chat.type != "private" and (msg.text or "").startswith("/"):
             log.info("command %s in %s %s", msg.text.split()[0][:40], chat.type, chat.id)
 
