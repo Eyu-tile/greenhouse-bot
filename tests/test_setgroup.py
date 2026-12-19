@@ -33,3 +33,13 @@ async def test_owner_sets_the_staff_group_and_it_works_at_once(tmp_path):
         # after a restart the saved group wins over the (wrong) STAFF_CHAT_ID setting
         again = build_app(h.cfg, request=h.fake, sync_menu=False)
         assert again.bot_data["restaurant_bot"].cfg.kitchen_chat_id == GROUP
+
+
+async def test_group_commands_are_logged_without_what_people_write(tmp_path, caplog):
+    caplog.set_level("INFO", logger="greenhouse-bot")
+    async with Harness(tmp_path, kitchen_chat_id=None, support_chat_id=None) as h:
+        await h.say("/setgroup@greenhouse_test_bot please", user=STAFF, chat_id=GROUP)
+        await h.say("hello team, call 0911", user=STAFF, chat_id=GROUP)
+    lines = [r.getMessage() for r in caplog.records if r.name == "greenhouse-bot"]
+    assert f"command /setgroup@greenhouse_test_bot in supergroup {GROUP}" in lines
+    assert not any("0911" in line or "please" in line for line in lines)

@@ -48,6 +48,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    TypeHandler,
     Defaults,
     MessageHandler,
     PreCheckoutQueryHandler,
@@ -1406,6 +1407,18 @@ class RestaurantBot(StaffMixin, OpsMixin):
         await msg.reply_text("✅ This is now the <b>GREEN HOUSE staff group</b>. New orders, alarms and customer "
                              "messages come here. Team members can use the order buttons; others can't.")
 
+    async def note_group_update(self, update: Update, ctx: Ctx) -> None:
+        """Log commands sent in groups, and the bot joining or leaving a group (the group's number and the
+        command only, never what people write), so "the bot didn't answer in the group" can be traced."""
+        change = update.my_chat_member
+        if change and change.chat.type != "private":
+            log.info("bot is now %s in %s %s (%s)", change.new_chat_member.status, change.chat.type,
+                     change.chat.id, "the staff group" if change.chat.id == self.cfg.kitchen_chat_id else "not the staff group")
+            return
+        msg, chat = update.effective_message, update.effective_chat
+        if msg and chat and chat.type != "private" and (msg.text or "").startswith("/"):
+            log.info("command %s in %s %s", msg.text.split()[0][:40], chat.type, chat.id)
+
     async def on_error(self, update: object, ctx: Ctx) -> None:
         # the update id only: the update itself holds customers' messages, phones and addresses
         uid = update.update_id if isinstance(update, Update) else None
@@ -1420,6 +1433,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
     def register(self, app: Application) -> None:
         self.app = app
         private = filters.ChatType.PRIVATE
+        app.add_handler(TypeHandler(Update, self.note_group_update), group=-1)   # before everything else
         app.add_handler(CommandHandler("chatid", self.cmd_chatid))
         app.add_handler(CommandHandler("setgroup", self.cmd_setgroup))
         app.add_handler(CommandHandler("myid", self.cmd_myid))
