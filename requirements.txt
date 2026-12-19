@@ -4,8 +4,9 @@ anthropic>=2.22,<3
 httpx>=0.27,<1
 pydantic>=2.7,<3
 python-dotenv>=1.0,<2
-pillow>=10,<14
+pillow>=10.3,<14   # 10.3+: fixes CVE-2024-28219
 # for hosting (Render): webhook web server + online Postgres database
-starlette>=0.40,<2
+starlette>=0.49.1,<2   # 0.49.1+: fixes CVE-2025-62727 and CVE-2025-54121 (file serving)
 uvicorn>=0.30,<1
+h11>=0.16   # uvicorn's HTTP parser: 0.16+ fixes CVE-2025-43859 (request smuggling)
 psycopg[binary]>=3.2,<4

@@ -72,6 +72,7 @@ class NeedPhone(ValueError):
 FEEDBACK_TAGS = {"on_time": "On time", "friendly": "Friendly", "careful": "Careful with the food",
                  "late": "Late", "rude": "Not polite", "cold": "Food arrived cold", "lost": "Hard to find me"}
 FEEDBACK_MAX = 500
+RIDER_REAPPLY = 7 * 86400   # a rejected rider can apply again after a week
 BROADCAST_GAP = 20 * 3600   # one offer message a day at most: more and people block the bot
 
 
@@ -644,6 +645,10 @@ class OpsMixin:
         a = self.store.application(uid)
         if a and a["status"] == "pending":
             raise ValueError(t(lang, "rider_pending"))
+        if a and a["status"] == "rejected" and time.time() - (a.get("decided_at") or 0) < RIDER_REAPPLY:
+            # a week before trying again: each application sends a photo to every manager
+            again = time.strftime("%d %b", R.local((a.get("decided_at") or 0) + RIDER_REAPPLY, self.cfg.tz_offset_hours))
+            raise ValueError(t(lang, "rider_wait", date=again))
         s = self.store.get_session(uid, uid)
         if not (s.phone and s.phone_verified):
             raise NeedPhone(t(lang, "rider_phone"))
@@ -1256,6 +1261,9 @@ class OpsMixin:
         snap = Session(user_id=s.user_id, chat_id=d.get("chat_id") or s.chat_id, name=d.get("name") or s.name,
                        cart=d["cart"], notes=d.get("notes", ""), fulfillment=d["fulfillment"],
                        address=d.get("address", ""), phone=d.get("phone") or s.phone, lang=s.lang)
+        if self.chapa and self.chapa.test_mode:   # a test key: Chapa says "paid" but no money moved
+            snap.notes = ("⚠️ TEST PAYMENT (Chapa test key): no real money. " + snap.notes).strip()
+            log.warning("order paid with a Chapa TEST key: switch to the live key before real customers pay")
         o = self.store.create_order(snap, self.menu.restaurant.order_prefix, d["subtotal"], d["fee"], "chapa", True,
                                     discount=d.get("discount", 0), promo=d.get("promo", ""),
                                     scheduled_for=d.get("scheduled_for"), order_key="chapa:" + tx_ref,

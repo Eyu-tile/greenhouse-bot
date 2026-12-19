@@ -171,7 +171,7 @@
     if (fromPoll && active && (active.tagName === "SELECT" || active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && active.closest("#staff-body")))) return; // don't yank it while someone types or picks
     const tabs = MANAGER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] : [];
     $("#app").innerHTML =
-      '<div class="top staff-top"><div class="brand"><img src="/assets/logo.png" alt="">STAFF</div><div class="top-r">' +
+      '<div class="top staff-top"><div class="brand"><img src="/assets/logo-192.webp" alt="">STAFF</div><div class="top-r">' +
       '<span class="role-pill">' + esc(ROLE_LABEL[role] || role) + "</span>" +
       (B && MANAGER() ? '<button class="shop-switch' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '" aria-pressed="' + !!B.shop_open + '"><i></i>' + (B.shop_open ? "OPEN" : "CLOSED") + "</button>" : "") +
       '<button class="cart-pill" data-go="menu" title="Customer menu" aria-label="Customer menu">🍔</button></div></div>' +
@@ -391,7 +391,7 @@
     const m = await G.mountMap("fleet-slot", "fleet", B.shop ? [B.shop.lat, B.shop.lon] : G.JIMMA, 14);
     if (!m) return;
     const pts = [];
-    if (B.shop) { G.mark(m, "shop", [B.shop.lat, B.shop.lon], "shop", '<img src="/assets/logo.png" alt="">'); pts.push([B.shop.lat, B.shop.lon]); }
+    if (B.shop) { G.mark(m, "shop", [B.shop.lat, B.shop.lon], "shop", '<img src="/assets/logo-192.webp" alt="">'); pts.push([B.shop.lat, B.shop.lon]); }
     for (const o of B.orders) {
       if (o.fulfillment !== "delivery" || o.lat == null || !["accepted", "ready", "out_for_delivery"].includes(o.status)) continue;
       G.mark(m, "o" + o.id, [o.lat, o.lon], o.status === "out_for_delivery" ? "dest-out" : "dest", "🏠", o.code.replace(/^#\w+-/, "#"));
@@ -454,7 +454,7 @@
     const m = await G.mountMap("rider-slot", "rider", B.me ? [B.me.lat, B.me.lon] : B.shop ? [B.shop.lat, B.shop.lon] : G.JIMMA, 14);
     if (!m) return;
     const pts = [];
-    if (B.shop) { G.mark(m, "shop", [B.shop.lat, B.shop.lon], "shop", '<img src="/assets/logo.png" alt="">'); pts.push([B.shop.lat, B.shop.lon]); }
+    if (B.shop) { G.mark(m, "shop", [B.shop.lat, B.shop.lon], "shop", '<img src="/assets/logo-192.webp" alt="">'); pts.push([B.shop.lat, B.shop.lon]); }
     for (const o of mine) { G.mark(m, "o" + o.id, [o.lat, o.lon], o.status === "out_for_delivery" ? "dest-out" : "dest", "🏠", (o.customer || "").split(" ")[0]); pts.push([o.lat, o.lon]); }
     const me = lastFix || B.me;
     if (me) { G.mark(m, "me", [me.lat, me.lon], "rider", "🛵", "Me"); pts.push([me.lat, me.lon]); }

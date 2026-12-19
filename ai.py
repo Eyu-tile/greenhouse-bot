@@ -147,9 +147,10 @@ class Waiter:
             delivery=delivery, currency=r.currency, catalog=menu.catalog_for_ai(),
         )
 
-    async def interpret(self, text: str, stage: str, cart: dict[str, int], notes: str) -> Interpretation:
+    async def interpret(self, text: str, stage: str, cart: dict[str, int], notes: str,
+                        use_ai: bool = True) -> Interpretation:
         result = None
-        if self.client is not None:
+        if self.client is not None and use_ai:
             result = await self._ask_claude(text, stage, cart, notes)
         if result is None:
             result = rule_based(text, stage, self.menu, notes)

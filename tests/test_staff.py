@@ -32,7 +32,8 @@ class Api:
         await self.c.aclose()
 
     async def post(self, path: str, user: dict, **body) -> httpx.Response:
-        return await self.c.post(path, json={"initData": sign_init_data(user, TOKEN), **body})
+        init = sign_init_data(user, TOKEN)   # like the app: in the body and in the X-Init-Data header
+        return await self.c.post(path, json={"initData": init, **body}, headers={"X-Init-Data": init})
 
     async def ok(self, path: str, user: dict, **body) -> dict:
         r = await self.post(path, user, **body)

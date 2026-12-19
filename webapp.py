@@ -19,6 +19,7 @@ knows which Telegram user is ordering and nobody can order in someone else's nam
 """
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import hmac
@@ -42,6 +43,7 @@ ASSETS_DIR = HERE / "assets"   # the only other folder served (never the project
 MAX_AGE = 24 * 3600  # how long a Mini App session stays valid
 STAFF_MAX_AGE = 12 * 3600  # staff sessions last one shift; reopen the app after that
 MAX_JSON = 1 << 20    # 1 MB is plenty for any request the apps send
+PRE_AUTH_JSON = 64 << 10   # read before knowing who sent it (no sign-in header): small requests only
 MAX_FILE = 5 << 20    # a receipt or rider photo uploaded in the app
 MAX_UPLOAD_JSON = MAX_FILE * 4 // 3 + (64 << 10)   # that file as base64, plus the rest of the request
 SLOW_REQUEST = 1.0    # seconds; slower requests are logged
@@ -109,10 +111,26 @@ def sign_init_data(user: dict, bot_token: str, auth_date: int | None = None) -> 
     return urlencode(fields)
 
 
+_IMAGES: dict[tuple[str, str], tuple[str, str, str]] = {}   # the files only change with a deploy
+
+
+def _images(assets: Path, photo: str) -> tuple[str, str, str]:
+    """(full, tile, hero) pictures for a dish: our cut-out in three sizes, or the website photo."""
+    key = (str(assets), photo or "")
+    got = _IMAGES.get(key)
+    if got is None:
+        got = (photo or "",) * 3
+        if photo and (assets / "cutouts" / f"{photo_key(photo)}.webp").exists():
+            name = f"{photo_key(photo)}.webp"
+            pick = lambda d: f"/assets/cutouts/{d}/{name}" if (assets / "cutouts" / d / name).exists() \
+                else f"/assets/cutouts/{name}"
+            got = (f"/assets/cutouts/{name}", pick("s"), pick("m"))
+        _IMAGES[key] = got
+    return got
+
+
 def _image(assets: Path, photo: str) -> str:
-    if photo and (assets / "cutouts" / f"{photo_key(photo)}.webp").exists():
-        return f"/assets/cutouts/{photo_key(photo)}.webp"
-    return photo or ""
+    return _images(assets, photo)[0]
 
 
 def menu_payload(bot) -> dict:
@@ -124,12 +142,12 @@ def menu_payload(bot) -> dict:
     for c in m.categories:
         cats.append({"id": c.id, "name": c.name, "emoji": c.emoji})
         for i in c.items:
-            img = _image(assets, i.photo)
+            img, thumb, hero = _images(assets, i.photo)
             items.append({
                 "id": i.id, "name": i.name, "desc": i.desc, "category": c.id,
                 "price": i.price, "variants": [{"id": v.id, "name": v.name, "price": v.price} for v in i.variants],
                 "best_seller": i.best_seller, "chef_special": i.chef_special,
-                "image": img, "cutout": img.startswith("/assets/"),
+                "image": img, "thumb": thumb, "hero": hero, "cutout": img.startswith("/assets/"),
                 "sold_out": i.id in sold_out,
             })
     rules = bot.rules
@@ -311,7 +329,8 @@ class Guard:
                 headers = [(k, v) for k, v in message.get("headers", [])
                            if not (self.cache and k.lower() == b"cache-control")]
                 headers += [(b"x-content-type-options", b"nosniff"),
-                            (b"referrer-policy", b"strict-origin-when-cross-origin")]
+                            (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                            (b"strict-transport-security", b"max-age=31536000; includeSubDomains")]
                 if self.page:
                     headers.append((b"content-security-policy", CSP.encode()))
                 if self.cache == "static":  # app files carry ?v=<version>: a new version is a new URL
@@ -359,7 +378,15 @@ def routes(app) -> list:
             return "en"
 
     async def page(_: Request):
-        return HTMLResponse(index, headers={"Cache-Control": "no-cache"})
+        # the menu comes inside the page: the app can draw it without waiting for a second request
+        try:
+            data = json.dumps(menu_payload(bot), separators=(",", ":"), ensure_ascii=False)
+            data = data.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+            html = index.replace("<!--MENU-->", f'<script type="application/json" id="menu-data">{data}</script>', 1)
+        except Exception:   # noqa: BLE001 - the app fetches /api/menu itself
+            log.exception("menu for the page")
+            html = index
+        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
     async def menu(request: Request):
         body = json.dumps(menu_payload(bot), separators=(",", ":"), ensure_ascii=False).encode()
@@ -369,14 +396,33 @@ def routes(app) -> list:
             return Response(status_code=304, headers=headers)
         return Response(body, media_type="application/json", headers=headers)
 
+    uploads = asyncio.Semaphore(4)   # big bodies (photos) read at once: memory stays small on a small server
+
     async def _user(request: Request, max_age: int = MAX_AGE, limit: int = MAX_JSON) -> tuple[dict | None, dict]:
+        # The app sends its Telegram sign-in in a header too: checked before the body is read, so a stranger
+        # can't make the server read and parse megabytes. Without it (an app page opened before this
+        # version) only a small body is accepted.
+        head = request.headers.get("x-init-data", "")
+        user = None
+        if head:
+            user = verify_init_data(head, token, max_age)
+            if not user:
+                return None, {}
+        else:
+            limit = min(limit, PRE_AUTH_JSON)
         try:
-            body = json.loads(await read_body(request, limit) or b"null")
-        except ValueError:
+            if limit > MAX_JSON:
+                async with uploads:
+                    raw = await read_body(request, limit)
+            else:
+                raw = await read_body(request, limit)
+            body = json.loads(raw or b"null")
+        except (ValueError, RecursionError):
             return None, {}
         if not isinstance(body, dict):
             return None, {}
-        user = verify_init_data(str(body.get("initData", "")), token, max_age)
+        if user is None:
+            user = verify_init_data(str(body.get("initData", "")), token, max_age)
         if user and not limiter.allow(user["id"], _kind(request.url.path)):
             raise HttpError(429, t(lang_of_user(user), "slow_down"))
         return user, body
@@ -785,11 +831,19 @@ def routes(app) -> list:
                              "codes": sorted(bot.promos), "categories": [{"id": c.id, "name": c.name, "emoji": c.emoji}
                                                                         for c in bot.menu.categories]})
 
+    shown = {}   # the pop-up's picture, decoded once per announcement (not on every request)
+
     async def banner(request: Request):
-        data = bot.announcement_image()
-        if not data:
+        key = bot.announcement.get("id")
+        if shown.get("key") != key:
+            data = bot.announcement_image()
+            kind = ("image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else
+                    "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else "image/jpeg")
+            shown.update(key=key, data=data, kind=kind)
+        if not shown["data"]:
             return Response(status_code=404)
-        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800, immutable"})
+        return Response(shown["data"], media_type=shown["kind"],
+                        headers={"Cache-Control": "public, max-age=604800, immutable"})
 
     async def rules_(request: Request):
         _, role, body, err = await _staff(request, OWNER, ADMIN)
@@ -965,11 +1019,14 @@ def routes(app) -> list:
     return [
         r("/app", page, ["GET", "HEAD"], page=True),
         Route("/app/", lambda _: RedirectResponse("/app"), methods=["GET"]),
-        Route("/app/banner.jpg", banner, methods=["GET", "HEAD"]),
+        Route("/app/banner.jpg", guarded(banner), methods=["GET", "HEAD"], middleware=[Middleware(Guard)]),
         Mount("/app/static", StaticFiles(directory=WEBAPP_DIR), name="webapp",
               middleware=[Middleware(Guard, cache="static"), Middleware(GZipMiddleware, minimum_size=1000)]),
+        # a dish's cut-out is named after its photo: a new photo is a new name, so phones keep them a month
+        Mount("/assets/cutouts", StaticFiles(directory=ASSETS_DIR / "cutouts", check_dir=False), name="cutouts",
+              middleware=[Middleware(Guard, cache="public, max-age=2592000, immutable")]),
         Mount("/assets", StaticFiles(directory=ASSETS_DIR), name="assets",
-              middleware=[Middleware(Guard, cache="public, max-age=86400")]),
+              middleware=[Middleware(Guard, cache="public, max-age=604800, stale-while-revalidate=2592000")]),
         r("/api/menu", menu, ["GET"]),
         r("/api/me", me, post),
         r("/api/order", order, post),

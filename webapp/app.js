@@ -131,10 +131,26 @@
   function laterOnly() { return !me.open && !!M.schedule && !!M.open_info && M.open_info.manual !== false; }
 
   // ---------------- images ----------------
-  function img(it, cls = "") {
+  // size: "thumb" (menu tiles, cart lines: the light 320 px file) or "full" (the dish sheet)
+  function img(it, cls = "", size = "thumb") {
     if (!it.image) return '<span style="font-size:40px">' + esc(catOf(it).emoji || "🍽") + "</span>";
-    return '<img loading="lazy" class="' + (it.cutout ? "" : "photo ") + cls + '" src="' + esc(it.image) + '" alt="">';
+    const src = size === "full" ? it.image : (it.thumb || it.image);
+    // menu pictures load just before they scroll into view (phones on mobile data pay for every byte)
+    const at = size === "full" || !lazyIO ? ' loading="lazy" src="' : ' data-src="';
+    return '<img decoding="async" class="' + (it.cutout ? "" : "photo ") + cls + '"' + at + esc(src) + '" alt="">';
   }
+  const lazyIO = "IntersectionObserver" in window ? new IntersectionObserver((seen) => seen.forEach((e) => {
+    if (!e.isIntersecting) return;
+    lazyIO.unobserve(e.target);
+    e.target.src = e.target.getAttribute("data-src");
+  }), { rootMargin: "400px 0px" }) : null;
+  let lazyQueued = false;
+  function lazyScan() {
+    lazyQueued = false;
+    document.querySelectorAll("img[data-src]:not([src]):not([data-watch])").forEach((im) => { im.setAttribute("data-watch", ""); lazyIO.observe(im); });
+  }
+  if (lazyIO) new MutationObserver(() => { if (!lazyQueued) { lazyQueued = true; requestAnimationFrame(lazyScan); } })
+    .observe(document.body, { childList: true, subtree: true });
   function catOf(it) { return M.categories.find((c) => c.id === it.category) || {}; }
   function fromPrice(it) { return it.variants.length ? Math.min(...it.variants.map((v) => v.price)) : it.price; }
 
@@ -235,7 +251,7 @@
     const timer = ctl && setTimeout(() => ctl.abort(), ms || (path === "/api/order" ? 30000 : 15000));
     let res, data;
     try {
-      const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ initData }, body)) } : {};
+      const opts = body ? { method: "POST", headers: { "Content-Type": "application/json", "X-Init-Data": initData }, body: JSON.stringify(Object.assign({ initData }, body)) } : {};
       if (ctl) opts.signal = ctl.signal;
       res = await fetch(path, opts);
       data = await res.json().catch(() => null);
@@ -251,7 +267,7 @@
     const ctl = window.AbortController ? new AbortController() : null;
     const timer = ctl && setTimeout(() => ctl.abort(), ms || 20000);
     try {
-      const opts = { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ initData }, body)) };
+      const opts = { method: "POST", headers: { "Content-Type": "application/json", "X-Init-Data": initData }, body: JSON.stringify(Object.assign({ initData }, body)) };
       if (ctl) opts.signal = ctl.signal;
       const res = await fetch(path, opts);
       if (!res.ok) throw Object.assign(new Error((await res.json().catch(() => ({}))).error || t("err_generic")), { status: res.status });
@@ -327,7 +343,7 @@
   // ---------------- render: menu ----------------
   function topBar() {
     const r = M.restaurant;
-    return '<div class="top"><div class="brand"><img src="/assets/logo.png" alt="">' + esc(r.name) + '</div>' +
+    return '<div class="top"><div class="brand"><img src="/assets/logo-192.webp" alt="">' + esc(r.name) + '</div>' +
       '<div class="top-r"><button class="lang-pill" data-langs="1" aria-label="' + T("language") + '">' + esc(I.SHORT[lang]) + "</button>" +
       (me.role ? '<button class="staff-pill" data-go="staff">' + (me.role === "rider" ? "🛵" : me.role === "kitchen" ? "🍳" : "📋") + " " + T("staff") + "</button>" : "") +
       (initData ? '<button class="cart-pill hist-pill" data-go="history" aria-label="' + T("history") + '">' + ICON_CLOCK + "</button>" : "") +
@@ -381,7 +397,8 @@
       '<div class="slide" data-item="' + esc(i.id) + '"><div class="kicker">' + (i.best_seller ? T("best_seller") : i.chef_special ? T("chef_special") : esc(catOf(i).name)) +
       " · " + String(n + 1).padStart(2, "0") + '</div><div class="name display">' + esc(i.name) + '</div><div class="from">' +
       (i.variants.length ? T("from") : T("price")) + '</div><div class="price">' + money(fromPrice(i)) + '</div><div class="glow"></div>' +
-      '<img class="dish"' + (n ? ' loading="lazy"' : "") + ' src="' + esc(i.image) + '" alt=""><button class="btn add" data-item="' + esc(i.id) + '">' + T("order_btn") + " <i>→</i></button></div>").join("");
+      // the first two slides at once, the rest as the customer swipes toward them
+      '<img class="dish"' + (n === 0 ? ' fetchpriority="high" src="' : n === 1 ? ' decoding="async" src="' : ' decoding="async" data-hero="') + esc(i.hero || i.image) + '" alt=""><button class="btn add" data-item="' + esc(i.id) + '">' + T("order_btn") + " <i>→</i></button></div>").join("");
     const dots = best.length > 1 ? best.map((_, n) => "<i" + (n ? "" : ' class="on"') + "></i>").join("") : "";
     const f = baseFee();
     return '<div class="hero"><div class="hero-track" id="hero">' + slides + '</div><div class="dots" id="dots">' + dots + "</div>" +
@@ -508,7 +525,7 @@
     if (!m) return;
     const pts = [];
     const shop = o.shop ? [o.shop.lat, o.shop.lon] : null;
-    if (shop) { mark(m, "shop", shop, "shop", '<img src="/assets/logo.png" alt="">'); pts.push(shop); }
+    if (shop) { mark(m, "shop", shop, "shop", '<img src="/assets/logo-192.webp" alt="">'); pts.push(shop); }
     if (o.lat != null) { mark(m, "home", [o.lat, o.lon], "home", "🏠", t("you")); pts.push([o.lat, o.lon]); }
     if (o.rider_pos) { mark(m, "rider", [o.rider_pos.lat, o.rider_pos.lon], "rider", "🛵", (o.rider_name || t("rider_m")).split(" ")[0]); pts.push([o.rider_pos.lat, o.rider_pos.lon]); }
     sweep(m);
@@ -602,6 +619,10 @@
     if (heroEl) heroEl.addEventListener("scroll", () => {
       const n = Math.round(heroEl.scrollLeft / heroEl.clientWidth);
       document.querySelectorAll("#dots i").forEach((d, k) => d.classList.toggle("on", k === n));
+      heroEl.querySelectorAll(".slide").forEach((sl, k) => {
+        const im = k <= n + 2 && sl.querySelector("img[data-hero]");
+        if (im) { im.src = im.getAttribute("data-hero"); im.removeAttribute("data-hero"); }
+      });
     }, { passive: true });
     // highlight the chip of the section on screen
     const chips = $("#chips");
@@ -738,7 +759,7 @@
     const c = catOf(it);
     const same = M.items.filter((i) => i.category === it.category);
     const tags = [it.best_seller && t("best_seller").toUpperCase(), it.chef_special && t("chef_special").toUpperCase(), (c.name || "").toUpperCase()].filter(Boolean);
-    $("#sheet").innerHTML = '<div class="grab"></div><div class="stage"><div class="g"></div>' + img(it) +
+    $("#sheet").innerHTML = '<div class="grab"></div><div class="stage"><div class="g"></div>' + img(it, "", "full") +
       '<div class="idx">[ ' + String(same.indexOf(it) + 1).padStart(2, "0") + " / " + String(same.length).padStart(2, "0") + ' ]</div></div>' +
       '<div class="tags">' + tags.map((x) => "<span>" + esc(x) + "</span>").join("") + "</div>" +
       '<h1 class="display">' + esc(it.name) + "</h1>" + (it.desc ? '<p class="desc">' + esc(it.desc) + "</p>" : "") +
@@ -1263,7 +1284,25 @@
   }
 
   // ---------------- navigation ----------------
+  // the staff screens' code is only downloaded by staff, the first time they open them
+  let staffJs = null;
+  function loadStaff() {
+    if (window.GHStaff) return Promise.resolve();
+    if (!staffJs) staffJs = new Promise((ok, fail) => {
+      const js = document.createElement("script");
+      js.src = "/app/static/staff.js?v=" + VER;
+      js.onload = () => (window.GHStaff ? ok() : fail(new Error("staff")));
+      js.onerror = () => { staffJs = null; fail(new Error("staff")); };
+      document.body.appendChild(js);
+    });
+    return staffJs;
+  }
   function go(v) {
+    if (v === "staff" && !window.GHStaff) {
+      $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("loading") + "</div>";
+      view = "staff";
+      return loadStaff().then(() => { if (view === "staff") go("staff"); }, () => { toast(T("menu_fail")); go("menu"); });
+    }
     const was = view;
     view = v;
     window.onscroll = null;
@@ -1438,6 +1477,11 @@
   }
   // the menu: from the server, or (no connection) the copy from the last visit
   async function loadMenu() {
+    const inline = document.getElementById("menu-data");   // sent inside the page: no second request
+    if (inline) {
+      inline.remove();
+      try { const m = JSON.parse(inline.textContent); if (m && m.items) { setMenu(m); offline = false; cacheMenu(m); return true; } } catch (e) {}
+    }
     try {
       const m = await api("/api/menu");
       setMenu(m); offline = false; cacheMenu(m);
@@ -1475,6 +1519,7 @@
   async function start() {
     document.documentElement.lang = lang;
     initTelegram();
+    const meNow = initData ? refreshMe() : null;   // asked for at once, alongside drawing the menu
     if (!(await loadMenu())) return;
     const gone = pruneCart(items);   // dishes that left the menu
     if (gone.length) toast(t("menu_changed", { list: gone.join(", ") }));
@@ -1491,7 +1536,7 @@
     const wantStaff = route === "staff" || (crew(store.get("gh_role")) && route !== "menu");
     if (!wantStaff) renderMenu();
     if (!initData) { if (wantStaff) renderMenu(); return; }
-    await refreshMe();
+    await meNow;
     if (route === "rider") return go("rider");
     if (crew(me.role)) store.set("gh_role", me.role); else store.remove("gh_role");
     if (me.role && (wantStaff || crew(me.role)) && !pendingPay()) return go("staff");

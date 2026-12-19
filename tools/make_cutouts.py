@@ -58,6 +58,8 @@ def main() -> None:
         cut.thumbnail((720, 720), Image.LANCZOS)
         cut.save(out / f"{photo_key(item.photo)}.webp", "WEBP", quality=88, method=4)
         print(f"✅ {item.name}")
+    import make_small_images   # the light copies the Mini App loads
+    make_small_images.main()
     print("Done. Restart the bot (or just open the dish again) to see the new cards.")
 
 

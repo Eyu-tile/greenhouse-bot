@@ -68,6 +68,7 @@ from menu import Menu, load_restaurant
 from menu_source import MenuSource
 from screens import Screen
 from i18n import lang_of, tr
+from i18n_extra import t
 from ops import NeedPhone, OpsMixin, ask_rating_at
 from rules import apply_menu_edits
 from staff import MANAGERS, OWNER, ActionError, StaffMixin, order_lines, pin_from_address, valid_point
@@ -154,6 +155,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
         self._waiter_key: tuple | None = None
         # per customer: their updates and app orders, one at a time (a lock nobody holds or waits for is dropped)
         self._locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+        from webapp import RateLimiter
+        # per customer: messages passed to the team, and messages read by the AI (each one costs money)
+        self.chat_limits = RateLimiter({"support": (8, 8 / 60), "support_ping": (1, 1 / 600), "support_warn": (1, 1 / 600),
+                                        "ai": (12, 12 / 60), "ai_day": (200, 200 / 86400), "default": (60, 6.0)})
         self.text_block = True  # build_app turns this off in production (see register)
         screens.TZ_HOURS = cfg.tz_offset_hours
         self._sync_waiter()
@@ -697,7 +702,22 @@ class RestaurantBot(StaffMixin, OpsMixin):
             if not await self.notify_support(ctx, alert):  # no team chat (or it failed): tell the managers
                 await self._safely("payment alert", self.dm(ctx, self.ids_with_role(*MANAGERS), alert))
             return
+        pay = update.effective_message.successful_payment
+        try:
+            expected = self.session_quote(s)["total"]
+        except Exception:   # noqa: BLE001 - the order still goes through: the money is taken
+            expected = None
+        currency = self.cfg.currency_code or pay.currency
         await self.finalize(update, ctx, s, payment="card", paid=True)
+        # checked before payment too (pre-checkout); the cart could still change in the seconds between
+        if expected is not None and (pay.total_amount != expected or pay.currency != currency):
+            log.error("card payment from user %s: paid %s %s, order total %s %s", s.user_id, pay.total_amount,
+                      pay.currency, expected, currency)
+            alert = (f"⚠️ Check this card payment: {escape(s.name or 'a customer')} paid "
+                     f"{pay.total_amount / 100:.2f} {escape(pay.currency)} but the order came to "
+                     f"{self.menu.money(expected)}. Charge {escape(pay.telegram_payment_charge_id)}.")
+            if not await self.notify_support(ctx, alert):
+                await self._safely("payment alert", self.dm(ctx, self.ids_with_role(*MANAGERS), alert))
 
     async def on_receipt(self, update: Update, ctx: Ctx, s: Session) -> None:
         """A screenshot sent while we wait for a telebirr / bank transfer receipt."""
@@ -1021,7 +1041,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
         except TelegramError:
             pass
         self._sync_waiter()
-        it = await self.waiter.interpret(text, s.stage, dict(s.cart), s.notes)
+        # past the limits the AI rests and the simple word-matching waiter answers (no cost)
+        use_ai = self.chat_limits.allow(s.user_id, "ai") and self.chat_limits.allow(s.user_id, "ai_day")
+        it = await self.waiter.interpret(text, s.stage, dict(s.cart), s.notes, use_ai=use_ai)
         log.debug("user %s stage=%s text of %d chars -> %s via %s", s.user_id, s.stage, len(text), it.action,
                   it.source)
         # the app, a payment or a team member may have changed the session while the AI was thinking
@@ -1299,9 +1321,14 @@ class RestaurantBot(StaffMixin, OpsMixin):
             phones = " · ".join(escape(p) for p in self.menu.restaurant.phones)
             return await self.render(update, ctx, Screen(f"Our team is happy to help! Call us: {phones} 📞",
                                                          self.welcome()[1]))
+        already = s.human_mode
         s.human_mode = True
         self.store.save_session(s)
         await self.render(update, ctx, screens.human_started(self.menu))
+        # one "wants to talk" note per chat (and at most one per 10 minutes): /team over and over can't
+        # bury the kitchen's order tickets, which go to the same group
+        if already or not self.chat_limits.allow(s.user_id, "support_ping"):
+            return
         u = update.effective_user
         who = f'<a href="tg://user?id={u.id}">{escape(u.full_name)}</a>' + (f" (@{u.username})" if u.username else "")
         context = ""
@@ -1321,6 +1348,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
     async def relay_to_staff(self, update: Update, ctx: Ctx, s: Session) -> None:
         msg = update.effective_message
         if not self.cfg.support_chat_id:
+            return
+        if not self.chat_limits.allow(s.user_id, "support"):   # a flood would delay the kitchen's tickets
+            if self.chat_limits.allow(s.user_id, "support_warn"):
+                await self.send(ctx, s.chat_id, t(s.lang, "slow_down"))
             return
         if msg.text:
             await self.notify_support(ctx, f"💬 <b>{escape(s.name)}</b>: {escape(msg.text)}", user_chat_id=s.chat_id)
@@ -1604,13 +1635,24 @@ def web_app(app: Application):
     async def health(_: Request) -> PlainTextResponse:
         """ok while the database answers (checked at most every 30 s)."""
         now = time.time()
-        if now - checked["at"] > 30:
-            ping = getattr(store, "ping", None)
-            try:
-                checked["ok"] = bool(await asyncio.to_thread(ping)) if ping else True
-            except Exception:
-                checked["ok"] = False
-            checked["at"] = now
+        if now - checked["at"] > 30 and not checked.get("busy"):
+            # ask the database in the background: Turso can take seconds to answer, and the uptime check
+            # shouldn't wait for it (the last answer is used meanwhile)
+            checked["at"], checked["busy"] = now, True
+
+            async def look():
+                ping = getattr(store, "ping", None)
+                try:
+                    checked["ok"] = bool(await asyncio.to_thread(ping)) if ping else True
+                except Exception:
+                    checked["ok"] = False
+                finally:
+                    checked["busy"] = False
+            task = asyncio.get_running_loop().create_task(look())
+            checked["task"] = task   # keep a reference until it's done
+            if checked.get("first", True):   # the very first check waits, so a broken start shows at once
+                checked["first"] = False
+                await task
         if checked["ok"]:
             return PlainTextResponse("ok")
         waiting, age = store.backlog() if hasattr(store, "backlog") else (0, 0)

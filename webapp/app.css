@@ -1,7 +1,7 @@
 /* GREEN HOUSE Mini App — same look as the bot's banner and dish cards:
    light grey-green surfaces, deep green ink, squared Orbitron display type, soft green glow. */
-@font-face { font-family: "Orbitron"; src: url("/assets/fonts/Orbitron.ttf") format("truetype"); font-weight: 400 900; font-display: swap; }
-@font-face { font-family: "DM Sans"; src: url("/assets/fonts/DMSans.ttf") format("truetype"); font-weight: 100 1000; font-display: swap; }
+@font-face { font-family: "Orbitron"; src: url("/assets/fonts/Orbitron.woff2") format("woff2"), url("/assets/fonts/Orbitron.ttf") format("truetype"); font-weight: 400 900; font-display: swap; }
+@font-face { font-family: "DM Sans"; src: url("/assets/fonts/DMSans.woff2") format("woff2"), url("/assets/fonts/DMSans.ttf") format("truetype"); font-weight: 400 900; font-display: swap; }
 
 :root {
   --ink: #0F2A1F;

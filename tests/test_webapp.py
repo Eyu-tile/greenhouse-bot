@@ -115,3 +115,26 @@ async def test_share_card_has_a_button_that_opens_the_app(tmp_path):
         assert "Open the menu" in card.text
         assert button["url"].endswith("?startapp") and button["url"].startswith("https://t.me/")
         assert "Forward the message above" in h.last().text and "?startapp" in h.last().text
+
+
+async def test_page_carries_the_menu_and_light_pictures(tmp_path):
+    """The app page brings the menu with it (no second request), safely escaped, pointing at small pictures."""
+    import json
+    import re
+    async with Harness(tmp_path) as h, await _client(h) as c:
+        bot = h.app.bot_data["restaurant_bot"]
+        bot.save_announcement({"title": "</script><script>alert(1)</script> & more"}, 1)
+        page = (await c.get("/app")).text
+        found = re.search(r'<script type="application/json" id="menu-data">(.*?)</script>', page, re.S)
+        assert found and "<!--MENU-->" not in page
+        assert "<script>alert" not in found.group(1) and "</" not in found.group(1)
+        m = json.loads(found.group(1))
+        assert m["announcement"]["title"].startswith("</script>") and len(m["items"]) == 93
+        burger = next(i for i in m["items"] if i["id"] == "burger-3")
+        assert burger["thumb"].startswith("/assets/cutouts/s/") and burger["hero"].startswith("/assets/cutouts/m/")
+        small, full = await c.get(burger["thumb"]), await c.get(burger["image"])
+        assert small.status_code == 200 and len(small.content) * 2 < len(full.content)
+        assert "immutable" in small.headers["cache-control"]
+        assert (await c.get("/assets/logo-192.webp")).status_code == 200
+        assert (await c.get("/assets/fonts/DMSans.woff2")).status_code == 200
+        assert "defer" in page and "/assets/logo-192.webp" in page
