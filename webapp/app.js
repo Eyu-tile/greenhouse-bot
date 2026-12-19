@@ -334,7 +334,7 @@
       '<button class="cart-pill" data-go="cart" aria-label="' + T("cart_aria") + '">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button></div></div>";
   }
   function closedBanner() {
-    const notes = (offline ? '<div class="closed">' + T("offline_note") + "</div>" : "") + (initData ? "" : '<div class="closed">' + T("open_from_bot") + "</div>");
+    const notes = (offline ? '<div class="closed">' + T("offline_note") + "</div>" : "") + (initData ? "" : '<div class="closed">' + T("open_from_bot") + (tgLink() ? ' <a href="' + esc(tgLink()) + '">' + T("open_in_telegram") + "</a>" : "") + "</div>");
     if (me.open) return notes;
     const info = M.open_info || {};
     const msg = info.opens_at ? t("closed_until", { when: info.opens_at }) : t("closed");
@@ -1361,6 +1361,12 @@
   function retryMenu() {
     setTimeout(async () => { if (!offline) return; if (document.hidden || !(await reloadMenu(true))) retryMenu(); }, 20000);
   }
+  // t.me/<bot>?startapp opens the bot's main Mini App inside Telegram (set up in BotFather)
+  function tgLink(route) {
+    if (!M || !M.bot_username) return "";
+    const r = /^[A-Za-z0-9_-]{1,64}$/.test(route || "") && route !== "menu" ? "=" + route : "";
+    return "https://t.me/" + M.bot_username + "?startapp" + r;
+  }
   async function start() {
     document.documentElement.lang = lang;
     initTelegram();
@@ -1374,6 +1380,9 @@
     // which screen to open: the bot's buttons add #track, #rider…; Telegram adds its own data after it
     // (#track&tgWebAppData=…), and a t.me/<bot>?startapp=track link passes it as the start parameter
     const route = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || location.hash.slice(1).split("&")[0];
+    // opened in an ordinary browser (a shared link, Instagram…): go to the same screen inside Telegram.
+    // #web keeps the plain web page, for looking at the menu on a computer.
+    if (!initData && route !== "web" && tgLink()) return location.replace(tgLink(route));
     const wantStaff = route === "staff" || (crew(store.get("gh_role")) && route !== "menu");
     if (!wantStaff) renderMenu();
     if (!initData) { if (wantStaff) renderMenu(); return; }
