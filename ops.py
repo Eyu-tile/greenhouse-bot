@@ -68,6 +68,48 @@ class NeedPhone(ValueError):
     """The first cash order needs the customer's own phone number, shared from Telegram."""
 
 
+# quick tags a customer can tap about the rider (the app shows the good ones after 4-5 stars, the others below)
+FEEDBACK_TAGS = {"on_time": "On time", "friendly": "Friendly", "careful": "Careful with the food",
+                 "late": "Late", "rude": "Not polite", "cold": "Food arrived cold", "lost": "Hard to find me"}
+FEEDBACK_MAX = 500
+
+
+def clean_feedback(text, tags) -> str:
+    """'Tag, Tag: their words' from the app's free text and tag keys (unknown tags dropped)."""
+    words = re.sub(r"\s+", " ", text if isinstance(text, str) else "").strip()[:FEEDBACK_MAX]
+    keys = [k for k in (tags if isinstance(tags, list) else []) if isinstance(k, str) and k in FEEDBACK_TAGS]
+    labels = ", ".join(FEEDBACK_TAGS[k] for k in dict.fromkeys(keys))
+    return f"{labels}: {words}" if labels and words else labels or words
+
+
+DRINKS = ("shake", "juice", "beverage", "drink", "coffee", "tea", "smoothie", "soda")
+
+
+def eating_minutes(menu, o: Order) -> int:
+    """A guess at when the customer has finished eating, counted from the hand-over: drinks only go
+    quickly, one meal takes about 20 minutes, a big family order longer; pickups add the trip home."""
+    food = drink = 0
+    for key, name, qty, _ in order_lines(menu, o):
+        item = menu.item(key.partition(":")[0])
+        what = f"{item.category_id if item else ''} {name}".lower()
+        if any(d in what for d in DRINKS):
+            drink += qty
+        else:
+            food += qty
+    minutes = 20 + min(25, 3 * max(0, food - 1)) if food else 10 if drink else 20
+    return minutes + (0 if o.is_delivery else 10)
+
+
+def ask_rating_at(menu, o: Order, tz_hours: int, now: float | None = None) -> float:
+    """When to ask "how was it?": after the meal, but not at night (then 9:00 the next morning)."""
+    at = (o.done_at or now or time.time()) + eating_minutes(menu, o) * 60
+    hour = R.local(at, tz_hours).tm_hour
+    if hour >= 22 or hour < 7:
+        day = (at + tz_hours * 3600) // 86400 + (1 if hour >= 22 else 0)
+        at = day * 86400 + 9 * 3600 - tz_hours * 3600
+    return at
+
+
 def _stars(value) -> int | None:
     """1-5 stars from the app or a button, None for nothing or nonsense."""
     try:
@@ -729,7 +771,7 @@ class OpsMixin:
         w = csv.writer(out)
         w.writerow(["code", "date", "time", "status", "customer", "phone", "type", "address", "items", "subtotal",
                     "delivery_fee", "discount", "promo", "total", "payment", "paid", "rider", "scheduled_for",
-                    "minutes_to_deliver", "rating", "rider_rating"])
+                    "minutes_to_deliver", "rating", "rider_rating", "feedback"])
         m = self.menu
         for o in self.store.orders_between(start):
             t_ = R.local(o.created_at, self.cfg.tz_offset_hours)
@@ -740,7 +782,7 @@ class OpsMixin:
                    o.payment, "yes" if o.paid else "no", o.rider_name,
                    self.when_text(o.scheduled_for) if o.scheduled_for else "",
                    round((o.done_at - o.created_at) / 60) if o.done_at else "", o.rating or "",
-                   o.rider_rating or ""]
+                   o.rider_rating or "", o.feedback]
             w.writerow([csv_safe(x) for x in row])
         return ("\ufeff" + out.getvalue()).encode("utf-8")  # the BOM makes Excel read Amharic names right
 
@@ -854,7 +896,22 @@ class OpsMixin:
             raise ActionError(t(self.lang_for(user_id), "order_not_found"))
         return await self.change_order(order_id, "cancel", {"id": user_id, "role": "customer", "name": o.customer_name})
 
-    async def rate(self, user_id: int, order_id: int, food: int | None, rider: int | None) -> Order:
+    def to_rate(self, user_id: int) -> dict | None:
+        """The customer's last delivered order, while they can still say how it was (a day and a half),
+        for the app's "how was it?" pop-up. `due`: they've likely finished eating, so it may pop up."""
+        now = time.time()
+        for o in self.store.orders_for_user(user_id, limit=3):
+            if o.status != db.DELIVERED or not o.done_at or now - o.done_at > 36 * 3600 or o.feedback:
+                continue
+            lines = order_lines(self.menu, o, self.source.menu)
+            return {"id": o.id, "code": o.code, "fulfillment": o.fulfillment, "rating": o.rating,
+                    "rider_rating": o.rider_rating, "rider_name": o.rider_name if o.rider_id else "",
+                    "lines": [{"name": n, "qty": q} for _, n, q, _ in lines],
+                    "due": now >= o.done_at + eating_minutes(self.menu, o) * 60}
+        return None
+
+    async def rate(self, user_id: int, order_id: int, food: int | None, rider: int | None,
+                   feedback: str | None = None, tags: list | None = None) -> Order:
         o = self.store.get_order(order_id)
         if not o or o.user_id != user_id or o.status != db.DELIVERED:
             raise ValueError(t(self.lang_for(user_id), "rate_later"))
@@ -864,10 +921,19 @@ class OpsMixin:
             fields["rating"] = max(1, min(5, int(food)))
         if rider and o.rider_id and not o.rider_rating:
             fields["rider_rating"] = max(1, min(5, int(rider)))
+        words = clean_feedback(feedback, tags)
+        if words and not o.feedback:   # once per order: it goes to the team as it is
+            fields["feedback"] = words
         if fields:
             o = self.store.update_order(o.id, **fields)
             self.forget_board()
-            if fields.get("rating", 5) <= 3 or fields.get("rider_rating", 5) <= 2:
+            if "feedback" in fields:
+                rider_part = f", rider {escape(o.rider_name)} {o.rider_rating or '-'}⭐" if o.rider_id else ""
+                await self.notify_support(self.ctx, f"💬 <b>{escape(o.customer_name)}</b> on {o.code} (food "
+                                                    f"{o.rating or '-'}⭐{rider_part}):\n<i>{escape(words)}</i>"
+                                                    "\n\nReply to this message to answer them.",
+                                          user_chat_id=o.chat_id)
+            elif fields.get("rating", 5) <= 3 or fields.get("rider_rating", 5) <= 2:
                 await self.notify_support(self.ctx, f"⚠️ {escape(o.customer_name)} rated {o.code}: food "
                                                     f"{o.rating or '-'}⭐, rider {o.rider_rating or '-'}⭐. Please follow up.",
                                           user_chat_id=o.chat_id)
@@ -881,8 +947,11 @@ class OpsMixin:
             await self.rate(q.from_user.id, int(order_id), None, int(stars))
         except ValueError:
             return
+        lang = self.lang_for(q.from_user.id)
+        url = self.cfg.webapp_url
+        kb = Kb([[Btn(tr(lang, "write_feedback"), web_app=WebAppInfo(url + "#rate"))]]) if url.startswith("https://") else None
         try:
-            await q.message.edit_text(f"{'⭐' * max(1, min(5, int(stars)))} " + tr(self.lang_for(q.from_user.id), "thanks"))
+            await q.message.edit_text(f"{'⭐' * max(1, min(5, int(stars)))} " + tr(lang, "thanks"), reply_markup=kb)
         except TelegramError:
             pass
 

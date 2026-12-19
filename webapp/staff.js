@@ -247,6 +247,7 @@
       riderPicker(o) +
       (actions ? '<div class="oc-act">' + actions + "</div>" : "") +
       (o.rating || o.rider_rating ? '<div class="oc-meta">' + (o.rating ? "Food " + "⭐".repeat(o.rating) : "") + (o.rider_rating ? " · Rider " + "⭐".repeat(o.rider_rating) : "") + "</div>" : "") +
+      (o.feedback ? '<div class="oc-feedback">💬 “' + esc(o.feedback) + "”</div>" : "") +
       '<div class="oc-foot">' + (o.drop_code && live && o.fulfillment === "delivery" ? '<span class="muted">🔐 Code ' + esc(o.drop_code) + "</span>" : "<span></span>") +
       (o.blocked ? '<span class="pay-tag warn">🚫 Blocked</span>' : '<button class="mini danger" data-block="' + o.user_id + '" data-name="' + esc(o.customer || "") + '">🚫 Block</button>') + "</div>" +
       "</div>";

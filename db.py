@@ -151,6 +151,7 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "items", "TEXT"),            # what was ordered, frozen at order time (JSON)
                  ("orders", "order_key", "TEXT"),        # the app's retry key: one order per key
                  ("orders", "code_fails", "INTEGER DEFAULT 0"),
+                 ("orders", "feedback", "TEXT DEFAULT ''"),     # the customer's words after the order
                  ("staff", "phone", "TEXT DEFAULT ''"),
                  ("staff", "on_duty", "INTEGER DEFAULT 1"),
                  ("staff", "vehicle", "TEXT DEFAULT ''"),
@@ -180,7 +181,7 @@ _UNSET = object()
 ORDER_FIELDS = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id", "rider_name",
                 "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon", "alarms", "drop_code",
                 "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment", "items",
-                "code_fails"}
+                "code_fails", "feedback"}
 
 
 def _check(fields, allowed, what: str) -> None:
@@ -295,6 +296,7 @@ class Order:
     items: list = field(default_factory=list)  # [{"key","name","qty","unit","total","note"?}], cents
     order_key: str = ""
     code_fails: int = 0
+    feedback: str = ""         # what the customer wrote after the order (quick tags, then their words)
 
     @property
     def is_delivery(self) -> bool:
@@ -664,7 +666,7 @@ class Store:
             alarms=row["alarms"] or "", drop_code=row["drop_code"] or "", discount=row["discount"] or 0,
             promo=row["promo"] or "", scheduled_for=row["scheduled_for"], rider_rating=row["rider_rating"],
             cash_handover=row["cash_handover"], items=_json(row["items"], []), order_key=row["order_key"] or "",
-            code_fails=row["code_fails"] or 0,
+            code_fails=row["code_fails"] or 0, feedback=row["feedback"] or "",
         )
 
     def board_orders(self, since: float) -> list[Order]:

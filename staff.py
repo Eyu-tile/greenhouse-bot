@@ -716,7 +716,7 @@ class StaffMixin:
         out.update(customer=o.customer_name, user_id=o.user_id, address=o.address, phone=o.phone,
                    total=o.total, delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid,
                    has_receipt=bool(o.receipt_file), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
-                   rider_rating=o.rider_rating, blocked=str(o.user_id) in self.blocked)
+                   rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked)
         if role in MANAGERS:
             out["drop_code"] = o.drop_code
         return out
@@ -822,7 +822,8 @@ class StaffMixin:
                 continue
             j = self.order_json(o, KITCHEN)
             j.update(total=o.total, payment=o.payment, paid=o.paid, lat=o.lat, lon=o.lon, discount=o.discount,
-                     delivery_fee=o.delivery_fee, rider_rating=o.rider_rating, can_cancel=o.status == db.NEW,
+                     delivery_fee=o.delivery_fee, rider_rating=o.rider_rating, feedback=o.feedback,
+                     can_cancel=o.status == db.NEW,
                      drop_code=o.drop_code if o.status in db.ACTIVE_STATUSES else "")
             shop = self.shop_location
             j["shop"] = {"lat": shop[0], "lon": shop[1]} if shop else None

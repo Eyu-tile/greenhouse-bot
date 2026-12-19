@@ -508,3 +508,20 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
   .kcol .oc { margin: 10px 10px 0; }
   .k-cook .oc-items.big { font-size: 22px; }
 }
+
+/* "how was it?" pop-up */
+.rs { padding: 8px 2px 4px; }
+.rs .kicker { font: 700 11px Orbitron; letter-spacing: 2px; color: var(--muted); margin-top: 6px; }
+.rs h2 { margin: 6px 0 4px; font-size: 24px; line-height: 1.05; }
+.rs h3 { margin: 16px 0 6px; font: 700 11px Orbitron; letter-spacing: 1.5px; color: var(--muted); text-transform: uppercase; }
+.rs-dishes { margin: 0; color: var(--ink-2); font-size: 14px; }
+.rs-stars button { font-size: 34px; }
+.rs-tags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.rs-tags .chip { height: 36px; }
+.rs-tags .chip.on { background: var(--green); color: #fff; }
+.rs-text { margin: 14px 0 12px; width: 100%; resize: none; }
+.rs-skip { display: block; margin: 10px auto 0; color: var(--muted); }
+.rs-done { font-size: 54px; text-align: center; margin-top: 10px; }
+.rs-said { margin: 12px 0 0; color: var(--ink-2); font-style: italic; }
+.oc-feedback { margin-top: 8px; padding: 8px 10px; border-radius: 12px; background: var(--tile); font-size: 13px; color: var(--ink-2); font-style: italic; }
+.rs h2 + .btn { margin-top: 22px; } .rs-done + h2 { text-align: center; }

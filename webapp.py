@@ -407,6 +407,7 @@ def routes(app) -> list:
                              "lang": s.lang, "loyalty": bot.loyalty(user["id"]),
                              "awaiting_receipt": bot.awaiting_receipt(user["id"]),
                              "rider_app": bot.application_status(user["id"]),
+                             "to_rate": bot.to_rate(user["id"]),
                              "trusted": bool(s.phone_verified or bot.store.count_orders(user["id"], ("delivered",)))})
 
     async def order(request: Request):
@@ -657,10 +658,10 @@ def routes(app) -> list:
             return err
         try:
             o = await bot.rate(user["id"], as_int(body.get("id") or 0, lang_of_user(user)), body.get("food"),
-                               body.get("rider"))
+                               body.get("rider"), body.get("feedback"), body.get("tags"))
         except (TypeError, ValueError) as e:
             return JSONResponse({"error": str(e)}, 400)
-        return JSONResponse({"rating": o.rating, "rider_rating": o.rider_rating})
+        return JSONResponse({"rating": o.rating, "rider_rating": o.rider_rating, "feedback": o.feedback})
 
     async def verify_phone(request: Request):
         """The contact a customer shared with Telegram.WebApp.requestContact, signed by Telegram."""

@@ -235,7 +235,7 @@ async def test_full_delivery_flow_with_drink_and_note(tmp_path):
         assert "Delivered. Enjoy your meal" in h.all_text()
 
         # Rating request (delay 0 in tests) -> 5 stars -> social links; staff see it
-        await wait_for(h, "How was your meal")
+        await wait_for(h, "Hope you enjoyed it")
         await h.press("5⭐")
         thanks = h.last()
         assert "Thank you! 💚" in thanks.text
@@ -260,7 +260,7 @@ async def test_low_rating_routes_to_team(tmp_path):
         await h.press("15 min", chat_id=STAFF_CHAT, user=STAFF)
         await h.press("Mark ready", chat_id=STAFF_CHAT, user=STAFF)
         await h.press("Picked up", chat_id=STAFF_CHAT, user=STAFF)
-        await wait_for(h, "How was your meal")
+        await wait_for(h, "Hope you enjoyed it")
         sent, data = h.fake.find_button(CUSTOMER["id"], "2⭐")
         await h.press("2⭐")
         assert "sorry it wasn't great" in h.last().text

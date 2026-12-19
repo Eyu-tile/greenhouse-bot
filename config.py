@@ -116,7 +116,7 @@ def _load() -> Config:
         menu_snapshot_path=Path(os.getenv("MENU_SNAPSHOT_PATH", HERE / "menu_snapshot.json")),
         banner_path=Path(os.getenv("BANNER_PATH", HERE / "assets" / "banner.jpg")),
         db_path=Path(os.getenv("DB_PATH", HERE / "bot.db")),
-        review_delay_seconds=_int("REVIEW_DELAY_SECONDS", 600),
+        review_delay_seconds=_int("REVIEW_DELAY_SECONDS", -1),   # -1: guess when they've finished eating
         ai_enabled=_flag("AI_ENABLED", True),
         telegram_api_base=os.getenv("TELEGRAM_API_BASE", "").strip(),
         database_url=_database_url(),

@@ -356,9 +356,13 @@ def tracking(menu: Menu, o: Order | None) -> Screen:
     return Screen(text, kb)
 
 
-def rating_request(menu: Menu, o: Order, lang: str = "en") -> Screen:
-    text = tr(lang, "rate_meal", name=escape(menu.restaurant.name), code=o.code)
-    return Screen(text, Kb([[Btn(f"{n}⭐", callback_data=f"rate:{o.id}:{n}") for n in range(1, 6)]]))
+def rating_request(menu: Menu, o: Order, lang: str = "en", app_url: str = "", dish: str = "") -> Screen:
+    """"How was it?" with star buttons, and (with the app) a button to rate the rider and write a few words."""
+    text = tr(lang, "rate_meal", name=escape(menu.restaurant.name), code=o.code, dish=escape(dish or o.code))
+    rows = [[Btn(f"{n}⭐", callback_data=f"rate:{o.id}:{n}") for n in range(1, 6)]]
+    if app_url.startswith("https://"):
+        rows.append([Btn(tr(lang, "write_feedback"), web_app=WebAppInfo(app_url + "#rate"))])
+    return Screen(text, Kb(rows))
 
 
 def rating_thanks(menu: Menu, stars: int, lang: str = "en") -> Screen:

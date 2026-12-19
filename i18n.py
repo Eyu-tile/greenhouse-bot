@@ -128,10 +128,11 @@ T = {
 
     # ---- ratings (screens.rating_request / rating_thanks) ----
     "rate_meal": {
-        "en": "How was your meal from <b>{name}</b>? 😋\nTap to rate order {code}:",
-        "am": "ከ<b>{name}</b> ያዘዙት ምግብ እንዴት ነበር? 😋\nትዕዛዝ {code}ን ለመገምገም ይንኩ:",
-        "om": "Nyaanni <b>{name}</b> irraa akkam ture? 😋\nAjaja {code} madaaluuf tuqaa:",
+        "en": "Hope you enjoyed it! 😋 How was your <b>{dish}</b> from <b>{name}</b>?\nTap the stars for order {code}:",
+        "am": "እንደወደዱት ተስፋ እናደርጋለን! 😋 ከ<b>{name}</b> ያዘዙት <b>{dish}</b> እንዴት ነበር?\nለትዕዛዝ {code} ኮከቦቹን ይንኩ:",
+        "om": "Akka isin gammachiise abdanna! 😋 <b>{dish}</b> <b>{name}</b> irraa akkam ture?\nAjaja {code}f urjii tuqaa:",
     },
+    "write_feedback": {"en": "✍️ Tell us more", "am": "✍️ ተጨማሪ ይንገሩን", "om": "✍️ Dabalataan nutti himaa"},
     "rate_good": {
         "en": "{stars} Thank you! 💚\nIf you enjoyed it, share the love and follow us:",
         "am": "{stars} እናመሰግናለን! 💚\nከወደዱት ለሌሎች ያጋሩ፣ ይከተሉን:",

@@ -68,9 +68,9 @@ from menu import Menu, load_restaurant
 from menu_source import MenuSource
 from screens import Screen
 from i18n import lang_of, tr
-from ops import NeedPhone, OpsMixin
+from ops import NeedPhone, OpsMixin, ask_rating_at
 from rules import apply_menu_edits
-from staff import MANAGERS, OWNER, ActionError, StaffMixin, pin_from_address, valid_point
+from staff import MANAGERS, OWNER, ActionError, StaffMixin, order_lines, pin_from_address, valid_point
 
 log = logging.getLogger("greenhouse-bot")
 
@@ -1212,21 +1212,33 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if ctx.job_queue is None:
             log.warning("job queue unavailable; rating request not scheduled")
             return
-        ctx.job_queue.run_once(self.send_rating_request, when=max(0, self.cfg.review_delay_seconds),
-                               data={"order_id": o.id}, name=f"rating-{o.id}")
+        wait = self.rating_wait(o)
+        ctx.job_queue.run_once(self.send_rating_request, when=wait, data={"order_id": o.id}, name=f"rating-{o.id}")
+        log.info("asking how %s was in %d min", o.code, round(wait / 60))
+
+    def rating_wait(self, o: Order) -> float:
+        """Seconds until "how was it?": REVIEW_DELAY_SECONDS after the hand-over when it is set, else a
+        guess at when they've finished eating (see ops.ask_rating_at)."""
+        if self.cfg.review_delay_seconds >= 0:
+            due = (o.done_at or time.time()) + self.cfg.review_delay_seconds
+        else:
+            due = ask_rating_at(self.menu, o, self.cfg.tz_offset_hours)
+        return max(0.0, due - time.time())
 
     async def send_rating_request(self, ctx: Ctx) -> None:
         o = self.store.get_order(ctx.job.data["order_id"])
         if o and o.rating is None:
             self.store.update_order(o.id, rating_asked=1)
-            text, kb, _ = screens.rating_request(self.menu, o, self.lang_for(o.user_id))
+            lines = order_lines(self.menu, o, self.source.menu)
+            top = max(lines, key=lambda line: line[3], default=None)   # the dish they paid most for
+            dish = top[1] if top else ""
+            text, kb, _ = screens.rating_request(self.menu, o, self.lang_for(o.user_id), self.cfg.webapp_url, dish)
             await self.send(ctx, o.chat_id, text, kb)
 
     async def resume_ratings(self, ctx: Ctx) -> None:
         """After a restart (deploy, server sleep), re-plan rating requests that never went out."""
         for o in self.store.ratings_to_send(since=time.time() - 24 * 3600):
-            wait = self.cfg.review_delay_seconds - (time.time() - (o.updated_at or 0))
-            ctx.job_queue.run_once(self.send_rating_request, when=max(5, wait),
+            ctx.job_queue.run_once(self.send_rating_request, when=max(5, self.rating_wait(o)),
                                    data={"order_id": o.id}, name=f"rating-{o.id}")
 
     async def on_rating(self, update: Update, ctx: Ctx, s: Session, data: str) -> None:

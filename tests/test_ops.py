@@ -401,9 +401,23 @@ async def test_history_order_again_places_and_rider_rating(tmp_path):
         assert (await api.ok("/api/me", CUSTOMER))["places"]["home"]["address"] == "Hermata"
         await api.ok("/api/places", CUSTOMER, key="home", delete=True)
         assert (await api.ok("/api/me", CUSTOMER))["places"] == {}
+        # the app knows there's an order to rate, but doesn't pop up while they're still eating
+        to_rate = (await api.ok("/api/me", CUSTOMER))["to_rate"]
+        assert to_rate["id"] == o.id and to_rate["due"] is False and to_rate["rider_name"]
         # food and rider stars from the app
         res = await api.ok("/api/rate", CUSTOMER, id=o.id, food=5, rider=4)
-        assert res == {"rating": 5, "rider_rating": 4}
+        assert res == {"rating": 5, "rider_rating": 4, "feedback": ""}
+        # then a few words, with quick tags about the rider: saved once and sent to the team
+        res = await api.ok("/api/rate", CUSTOMER, id=o.id, feedback="  Very   tasty, thank you <3 ",
+                           tags=["on_time", "friendly", "hacked", "on_time"])
+        assert res["feedback"] == "On time, Friendly: Very tasty, thank you <3"
+        assert "Very tasty, thank you &lt;3" in h.all_text(STAFF_CHAT)
+        again = await api.ok("/api/rate", CUSTOMER, id=o.id, feedback="changed my mind")
+        assert again["feedback"] == res["feedback"]
+        assert (await api.ok("/api/me", CUSTOMER))["to_rate"] is None   # said and done: no more pop-ups
+        board = await api.ok("/api/staff/board", ADMIN)
+        assert any(x.get("feedback") == res["feedback"] for x in board["orders"])
+        assert "Very tasty" in bot_of(h).csv_bytes(1).decode("utf-8")
         rep = await api.ok("/api/staff/report", ADMIN, days=1)
         assert rep["riders"][0]["rating"] == 4.0 and rep["rating"] == 5.0
 
@@ -418,7 +432,7 @@ async def test_rider_rating_in_the_chat(tmp_path):
             await api.ok("/api/staff/action", who, id=o.id, action=action, eta=15)
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         from tests.test_flow import wait_for
-        await wait_for(h, "How was your meal")
+        await wait_for(h, "Hope you enjoyed it")
         await h.press("5⭐")
         assert "how was your rider" in h.last().text.lower()
         await h.press("2⭐")
@@ -541,3 +555,30 @@ def test_chapa_amount_check():
     assert not paid_enough({"status": "pending", "amount": "250", "currency": "ETB"}, 25000, "ETB")
     assert not paid_enough({"status": "success", "amount": "250", "currency": "USD"}, 25000, "ETB")
     assert not paid_enough(None, 1, "ETB")
+
+
+def test_asking_how_it_was_waits_for_the_meal():
+    """The "how was it?" message comes when they've likely finished eating, and never at night."""
+    from types import SimpleNamespace as NS
+
+    from db import Order
+    from ops import ask_rating_at, eating_minutes
+    menu = NS(item=lambda key: NS(category_id={"burger": "burger", "juice": "juice"}.get(key.split("-")[0], "")))
+    def order(items, kind="delivery", done=0.0):
+        return Order(id=1, code="#GH-1", user_id=1, chat_id=1, customer_name="A", cart={}, notes="",
+                     fulfillment=kind, address="", phone="", subtotal=0, delivery_fee=0, total=0, payment="cash",
+                     paid=False, status="delivered", eta_min=None, kitchen_msg_id=None, created_at=0,
+                     done_at=done, items=[{"key": k, "name": n, "qty": q, "total": 100} for k, n, q in items])
+    juice = [("juice-1", "Mango Juice", 2)]
+    meal = [("burger-1", "Cheese Burger", 1), ("juice-1", "Mango Juice", 1)]
+    family = [("burger-1", "Cheese Burger", 6)]
+    assert eating_minutes(menu, order(juice)) == 10
+    assert eating_minutes(menu, order(meal)) == 20
+    assert eating_minutes(menu, order(family)) == 35
+    assert eating_minutes(menu, order(meal, "pickup")) == 30
+    noon = 1_766_000_000 // 86400 * 86400 + 9 * 3600     # 12:00 in Jimma (UTC+3)
+    assert ask_rating_at(menu, order(meal, done=noon), 3) == noon + 20 * 60
+    late = noon + 10 * 3600 + 30 * 60                      # delivered 22:30: ask at 9:00 the next morning
+    assert ask_rating_at(menu, order(meal, done=late), 3) == noon + 21 * 3600
+    early = noon - 6 * 3600                                 # 06:00 (+20 min): ask at 9:00 the same morning
+    assert ask_rating_at(menu, order(meal, done=early), 3) == noon - 3 * 3600

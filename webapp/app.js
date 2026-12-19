@@ -489,7 +489,8 @@
     let rate = "";
     if (o.status === "delivered") {
       rate = '<div class="card rate-card"><h3>' + T("rate_food") + "</h3>" + stars("food", o.id, o.rating) +
-        (o.fulfillment === "delivery" && o.rider_name ? "<h3>" + T("rate_rider", { name: o.rider_name.split(" ")[0] }) + "</h3>" + stars("rider", o.id, o.rider_rating) : "") + "</div>";
+        (o.fulfillment === "delivery" && o.rider_name ? "<h3>" + T("rate_rider", { name: o.rider_name.split(" ")[0] }) + "</h3>" + stars("rider", o.id, o.rider_rating) : "") +
+        (o.feedback ? '<p class="rs-said">“' + esc(o.feedback) + "”</p>" : '<button class="linkbtn" data-rsopen="1">' + T("rs_more") + "</button>") + "</div>";
     }
     const cancel = o.can_cancel ? '<button class="linkbtn danger" data-cancel="' + o.id + '">' + T("cancel_order") + "</button>" : "";
     const disc = o.discount ? '<div class="sum disc"><span>' + T("discount") + "</span><span>−" + money(o.discount) + "</span></div>" : "";
@@ -619,6 +620,60 @@
     onScroll();
   }
 
+  // ---------------- "how was it?" pop-up ----------------
+  // Comes up once they've likely finished eating (the server says when: `due`), or when they arrive from the
+  // "Tell us more" button. Stars for the food and the rider, quick tags about the rider, a few words.
+  const GOOD_TAGS = ["on_time", "friendly", "careful"], BAD_TAGS = ["late", "rude", "cold", "lost"];
+  let rs = null;   // { o, food, rider, tags: Set, text, sent }
+  function maybeAskRating(force) {
+    const o = me.toRate;
+    if (!o) { if (force) { const l = live[0]; if (l && l.status === "delivered") openRating(l); } return; }
+    const unrated = !o.rating || (o.rider_name && !o.rider_rating);
+    if (force || (o.due && unrated && !store.get("gh_rs_skip_" + o.id))) setTimeout(() => { if (!sheetItem && (force || view === "menu")) openRating(o); }, force ? 300 : 1200);
+  }
+  function openRating(o) {
+    rs = { o, food: o.rating || 0, rider: o.rider_rating || 0, tags: new Set(), text: "", sent: false };
+    openSheetHtml(rateSheet(), { rating: true });
+    haptic("light");
+  }
+  function rsStars(kind, value, locked) {
+    return '<div class="stars rs-stars" role="group">' + [1, 2, 3, 4, 5].map((n) => '<button data-rs="' + kind + '" data-n="' + n + '" aria-label="' + T("star_n", { n }) +
+      '" aria-pressed="' + (n <= value) + '" class="' + (n <= value ? "on" : "") + '"' + (locked ? " disabled" : "") + ">★</button>").join("") + "</div>";
+  }
+  function rateSheet() {
+    const o = rs.o;
+    if (rs.sent) return '<div class="rs"><div class="rs-done">💚</div><h2>' + T("rs_thanks") + '</h2><button class="btn block" data-rsclose="1">OK <i>✓</i></button></div>';
+    const dishes = (o.lines || []).map((l) => l.qty + "× " + esc(l.name)).join(" · ");
+    const riderName = o.rider_name ? o.rider_name.split(" ")[0] : "";
+    const tagSet = rs.rider ? (rs.rider >= 4 ? GOOD_TAGS : BAD_TAGS) : [];
+    return '<div class="rs"><div class="kicker">' + esc(o.code) + "</div><h2>" + T("rs_title") + "</h2>" +
+      (dishes ? '<p class="rs-dishes">' + dishes + "</p>" : "") +
+      "<h3>" + T("rate_food") + "</h3>" + rsStars("food", rs.food, !!o.rating) +
+      (riderName ? "<h3>" + T("rate_rider", { name: esc(riderName) }) + "</h3>" + rsStars("rider", rs.rider, !!o.rider_rating) : "") +
+      (tagSet.length ? '<div class="rs-tags">' + tagSet.map((k) => '<button class="chip' + (rs.tags.has(k) ? " on" : "") + '" data-rtag="' + k + '" aria-pressed="' + rs.tags.has(k) + '">' + T("tg_" + k) + "</button>").join("") + "</div>" : "") +
+      '<textarea class="field rs-text" id="rs-text" rows="3" maxlength="500" placeholder="' + T("rs_ph") + '">' + esc(rs.text) + "</textarea>" +
+      '<button class="btn block" data-rsend="1">' + T("rs_send") + ' <i>→</i></button><button class="linkbtn rs-skip" data-rsskip="1">' + T("rs_skip") + "</button></div>";
+  }
+  function repaintRating() { const ta = $("#rs-text"); if (ta) rs.text = ta.value; $("#sheet").innerHTML = '<div class="grab"></div>' + rateSheet(); }
+  async function sendRating(btn) {
+    const ta = $("#rs-text"); if (ta) rs.text = ta.value;
+    const o = rs.o, body = { id: o.id };
+    if (rs.food && !o.rating) body.food = rs.food;
+    if (rs.rider && !o.rider_rating) body.rider = rs.rider;
+    if (rs.text.trim()) body.feedback = rs.text.trim();
+    if (rs.tags.size) body.tags = [...rs.tags];
+    if (Object.keys(body).length === 1) { toast(t("rs_pick")); return; }
+    btn.disabled = true;
+    try {
+      const r = await api("/api/rate", body);
+      liveGen++;
+      const l = live.find((x) => x.id === o.id);
+      if (l) { l.rating = r.rating; l.rider_rating = r.rider_rating; l.feedback = r.feedback; }
+      me.toRate = null; rs.sent = true; haptic("ok"); repaintRating();
+      if (view === "track") renderTrack(true);
+    } catch (err) { btn.disabled = false; toast(err.message); }
+  }
+
   // ---------------- sheets ----------------
   // show the sheet as a dialog and move focus into it (a button, so no keyboard pops up)
   function showSheet() {
@@ -642,7 +697,10 @@
     syncBack();
     haptic("light");
   }
-  function closeSheet() { $("#sheet").hidden = true; $("#sheet-backdrop").hidden = true; sheetItem = null; syncBack(); }
+  function closeSheet() {
+    if (rs && !rs.sent && sheetItem && sheetItem.rating) store.set("gh_rs_skip_" + rs.o.id, "1");   // closed: don't pop up again
+    if (sheetItem && sheetItem.rating) rs = null;
+    $("#sheet").hidden = true; $("#sheet-backdrop").hidden = true; sheetItem = null; syncBack(); }
   function renderSheet() {
     const { it, variant, qty } = sheetItem;
     const price = it.variants.length ? it.variants.find((v) => v.id === variant).price : it.price;
@@ -1220,6 +1278,12 @@
       return;
     }
     if (d.go) return go(d.go);
+    if (d.rsopen) { const l = live.find((x) => x.status === "delivered"); if (me.toRate || l) openRating(me.toRate && (!l || me.toRate.id === l.id) ? me.toRate : l); return; }
+    if (rs && d.rs) { rs[d.rs] = Number(d.n); if (d.rs === "rider") rs.tags.clear(); haptic("light"); return repaintRating(); }
+    if (rs && d.rtag) { if (rs.tags.has(d.rtag)) rs.tags.delete(d.rtag); else rs.tags.add(d.rtag); haptic("light"); return repaintRating(); }
+    if (rs && d.rsend) return sendRating(el);
+    if (rs && d.rsskip) { store.set("gh_rs_skip_" + rs.o.id, "1"); rs = null; return closeSheet(); }
+    if (d.rsclose) { rs = null; return closeSheet(); }
     if (d.langs) return langSheet();
     if (d.setlang) return setLang(d.setlang);
     if (d.rider && initData) return go("rider");
@@ -1323,7 +1387,7 @@
     try {
       const r = await api("/api/me", {});
       me = { role: r.role, open: r.open !== false, places: r.places || {}, loyalty: r.loyalty, verified: !!r.verified,
-        awaiting: r.awaiting_receipt || null, riderApp: r.rider_app || "" };
+        awaiting: r.awaiting_receipt || null, riderApp: r.rider_app || "", toRate: r.to_rate || null };
       if (!store.get("gh_lang") && r.lang) { lang = I.pick(r.lang); document.documentElement.lang = lang; }
       if (!form.phone && r.phone) form.phone = r.phone;
       if (!form.address && r.address) form.address = r.address;
@@ -1395,6 +1459,7 @@
     else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });
     else if (view === "menu") renderMenu();
     kickLive();
+    maybeAskRating(route === "rate");
   }
   document.addEventListener("click", (e) => {
     if (e.target.closest("#menu-retry")) { $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("loading") + "</div>"; start(); }
