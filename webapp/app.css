@@ -525,3 +525,52 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .rs-said { margin: 12px 0 0; color: var(--ink-2); font-style: italic; }
 .oc-feedback { margin-top: 8px; padding: 8px 10px; border-radius: 12px; background: var(--tile); font-size: 13px; color: var(--ink-2); font-style: italic; }
 .rs h2 + .btn { margin-top: 22px; } .rs-done + h2 { text-align: center; }
+/* ---- the shop's pop-up (offers, news) ---- */
+.ann-wrap { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 22px; background: rgba(10,28,20,.55); backdrop-filter: blur(4px); animation: fade .2s; }
+.ann-wrap.out { opacity: 0; transition: opacity .18s; }
+.ann { --a: #1E7A4C; --b: #2FA968; --c: #E9F7EF; position: relative; width: min(100%, 380px); max-height: 88vh; overflow: hidden auto; border-radius: 30px; background: var(--card);
+  box-shadow: 0 30px 60px -20px rgba(0,0,0,.55); animation: annIn .45s cubic-bezier(.2,1.2,.3,1); }
+.ann::before { content: ""; position: absolute; inset: 0; border-radius: 30px; padding: 3px; pointer-events: none; z-index: 3;
+  background: conic-gradient(from var(--ang, 0deg), var(--a), var(--b), #fff6, var(--a)); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; animation: annSpin 4s linear infinite; }
+.ann-holiday { --a: #C0392B; --b: #F2B01E; --c: #FFF4E0; }
+.ann-hot { --a: #E0533F; --b: #F39C12; --c: #FFEDE6; }
+.ann-new { --a: #1E7A4C; --b: #2FA968; --c: #E9F7EF; }
+.ann-info { --a: #1F4E79; --b: #3C8DD9; --c: #E8F1FB; }
+.ann-hero { height: 170px; display: grid; place-items: center; background: radial-gradient(circle at 50% 60%, #fff 0, var(--c) 45%, color-mix(in srgb, var(--b) 35%, var(--c)) 100%); }
+.ann-hero span { font-size: 84px; filter: drop-shadow(0 14px 14px rgba(0,0,0,.18)); animation: annBob 2.4s ease-in-out infinite; }
+.ann-img { position: relative; height: 210px; background: var(--c); }
+.ann-img img { width: 100%; height: 100%; object-fit: cover; display: block; animation: annZoom 7s ease-out both; }
+.ann-img::after { content: ""; position: absolute; inset: auto 0 0; height: 60px; background: linear-gradient(transparent, var(--card)); }
+.ann-body { position: relative; z-index: 2; padding: 6px 22px 22px; text-align: center; }
+.ann-body h2 { margin: 6px 0 6px; font: 900 26px/1.05 Orbitron, sans-serif; letter-spacing: -.4px; background: linear-gradient(100deg, var(--a), var(--b)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.ann-body p { margin: 0 0 14px; color: var(--ink-2); font-size: 15px; }
+.ann-code { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0 0 14px; padding: 10px 12px; border: 2px dashed var(--a); border-radius: 16px; background: var(--c); }
+.ann-code small { font: 700 10px Orbitron; letter-spacing: 1px; color: var(--muted); text-transform: uppercase; }
+.ann-code b { font: 900 18px Orbitron; letter-spacing: 1px; color: var(--a); }
+.ann-code span { font-weight: 800; color: var(--ink); }
+.ann .btn { background: linear-gradient(100deg, var(--a), var(--b)); }
+.ann-until { display: block; margin-top: 10px; color: var(--muted); font-size: 12px; }
+.ann-x { position: absolute; top: 12px; right: 12px; z-index: 4; width: 34px; height: 34px; border-radius: 50%; background: rgba(255,255,255,.9); font-size: 15px; font-weight: 800; color: var(--ink); box-shadow: 0 4px 12px -4px rgba(0,0,0,.3); }
+.ann-fx { position: absolute; inset: 0; pointer-events: none; z-index: 1; overflow: hidden; }
+.ann-fx i { position: absolute; bottom: -30px; font-style: normal; font-size: 18px; opacity: 0; animation: annFloat 3.6s ease-in infinite; }
+.ann-pill { display: flex; align-items: center; gap: 8px; margin: 10px 16px 0; padding: 10px 14px; width: calc(100% - 32px); border-radius: 18px; text-align: left; font-weight: 700; font-size: 14px; color: #fff;
+  background: linear-gradient(100deg, var(--a, #1E7A4C), var(--b, #2FA968)); box-shadow: 0 10px 20px -14px rgba(0,0,0,.6); }
+.ann-pill.ann-holiday { --a: #C0392B; --b: #F2B01E; } .ann-pill.ann-hot { --a: #E0533F; --b: #F39C12; } .ann-pill.ann-info { --a: #1F4E79; --b: #3C8DD9; }
+.ann-pill span { font-size: 20px; }
+@property --ang { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
+@keyframes annSpin { to { --ang: 360deg; } }
+@keyframes annIn { from { transform: scale(.7) translateY(30px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes annBob { 0%, 100% { transform: translateY(0) rotate(-4deg); } 50% { transform: translateY(-10px) rotate(4deg); } }
+@keyframes annZoom { from { transform: scale(1.12); } to { transform: scale(1); } }
+@keyframes annFloat { 0% { transform: translateY(0) rotate(0); opacity: 0; } 15% { opacity: .9; } 100% { transform: translateY(-460px) rotate(200deg); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .ann, .ann::before, .ann-hero span, .ann-img img, .ann-fx i { animation: none !important; } }
+.ann-live { padding: 10px 12px; border-radius: 14px; background: #E9F7EF; font-size: 13px; }
+.ann-live.off { background: var(--tile); color: var(--muted); }
+.ann-live .row-gap { margin-top: 8px; }
+.row-gap { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.lbl { display: block; margin-top: 10px; font-size: 12px; color: var(--muted); }
+.ann-edit textarea { resize: vertical; }
+.ann-thumb { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+.ann-thumb img { width: 96px; height: 64px; object-fit: cover; border-radius: 12px; }
+.ann-file { margin-top: 8px; cursor: pointer; }
+.ann-edit .chip.on { background: var(--ink); color: #fff; }

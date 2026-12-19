@@ -139,6 +139,7 @@ def menu_payload(bot) -> dict:
         "open": info["open"],
         "open_info": info,
         "bot_username": _bot_username(bot),
+        "announcement": bot.public_announcement(),
         "delivery": {"base_fee": r.delivery_fee if d["base_fee"] is None else d["base_fee"], "per_km": d["per_km"],
                      "free_km": d["free_km"], "max_km": d["max_km"]},
         "schedule": rules["schedule"] if rules["schedule"]["enabled"] else None,
@@ -760,6 +761,27 @@ def routes(app) -> list:
             return JSONResponse({"error": f"Couldn't load the photo: {e}"}, 502)
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
+    async def announcement(request: Request):
+        """The pop-up in the customer app: owners and admins read it, and change it with `save`."""
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        if body.get("save") is not None:
+            try:
+                bot.save_announcement(body["save"], user["id"])
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, 400)
+        a = dict(bot.announcement)
+        return JSONResponse({"announcement": a or None, "live": bot.public_announcement(),
+                             "codes": sorted(bot.promos), "categories": [{"id": c.id, "name": c.name, "emoji": c.emoji}
+                                                                        for c in bot.menu.categories]})
+
+    async def banner(request: Request):
+        data = bot.announcement_image()
+        if not data:
+            return Response(status_code=404)
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800, immutable"})
+
     async def rules_(request: Request):
         _, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
@@ -934,6 +956,7 @@ def routes(app) -> list:
     return [
         r("/app", page, ["GET", "HEAD"], page=True),
         Route("/app/", lambda _: RedirectResponse("/app"), methods=["GET"]),
+        Route("/app/banner.jpg", banner, methods=["GET", "HEAD"]),
         Mount("/app/static", StaticFiles(directory=WEBAPP_DIR), name="webapp",
               middleware=[Middleware(Guard, cache="static"), Middleware(GZipMiddleware, minimum_size=1000)]),
         Mount("/assets", StaticFiles(directory=ASSETS_DIR), name="assets",
@@ -970,6 +993,7 @@ def routes(app) -> list:
         r("/api/staff/photo", photo, post),
         r("/api/staff/rules", rules_, post),
         r("/api/staff/promos", promos, post),
+        r("/api/staff/announcement", announcement, post),
         r("/api/staff/block", block, post),
         r("/api/staff/cash", cash, post),
         r("/api/staff/report", report, post),

@@ -582,3 +582,44 @@ def test_asking_how_it_was_waits_for_the_meal():
     assert ask_rating_at(menu, order(meal, done=late), 3) == noon + 21 * 3600
     early = noon - 6 * 3600                                 # 06:00 (+20 min): ask at 9:00 the same morning
     assert ask_rating_at(menu, order(meal, done=early), 3) == noon - 3 * 3600
+
+
+async def test_admin_posts_a_pop_up_offer(tmp_path):
+    """Owners and admins post a pop-up for the customer app: a holiday offer with a code and a photo."""
+    import base64
+    import io
+
+    from PIL import Image
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        menu = lambda: api.c.get("/api/menu")
+        assert (await menu()).json()["announcement"] is None
+        offer = {"theme": "holiday", "title": "Holiday  special", "text": "20% off all pizzas this week!",
+                 "code": "holiday20", "action": "code", "days": 7}
+        # the code has to exist first; customers and the kitchen can't post
+        r = await api.post("/api/staff/announcement", ADMIN, save=offer)
+        assert r.status_code == 400 and "no promo code HOLIDAY20" in r.json()["error"]
+        assert (await api.post("/api/staff/announcement", COOK, save=offer)).status_code == 403
+        assert (await api.post("/api/staff/announcement", CUSTOMER, save=offer)).status_code == 403
+        await api.ok("/api/staff/promos", OWNER, code="HOLIDAY20", promo={"kind": "percent", "value": 20})
+
+        jpg = io.BytesIO()
+        Image.new("RGB", (40, 20), (200, 30, 30)).save(jpg, "JPEG")
+        photo = "data:image/jpeg;base64," + base64.b64encode(jpg.getvalue()).decode()
+        res = await api.ok("/api/staff/announcement", ADMIN, save={**offer, "image": photo})
+        live = res["live"]
+        assert live["title"] == "Holiday special" and live["emoji"] == "🎉" and live["code"] == "HOLIDAY20"
+        assert live["offer"] == "20%" and live["action"] == "code" and live["until"] > time.time() + 6 * 86400
+        assert (await menu()).json()["announcement"]["id"] == live["id"]
+        pic = await api.c.get(live["image"])
+        assert pic.status_code == 200 and pic.content == jpg.getvalue()
+
+        # edited without a new photo: keeps the photo, gets a new id (customers see it again)
+        again = (await api.ok("/api/staff/announcement", OWNER, save={**offer, "title": "Ends Sunday!", "image": "keep"}))["live"]
+        assert again["id"] != live["id"] and again["image"]
+        # a paused code: the pop-up still shows, without the code
+        bot_of(h).store.set_setting("promos", '{"HOLIDAY20": {"kind": "percent", "value": 20, "active": false}}')
+        assert (await menu()).json()["announcement"]["code"] == ""
+        # switched off: gone from the app
+        await api.ok("/api/staff/announcement", ADMIN, save={"on": False})
+        assert (await menu()).json()["announcement"] is None

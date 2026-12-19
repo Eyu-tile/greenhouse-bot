@@ -74,6 +74,9 @@ FEEDBACK_TAGS = {"on_time": "On time", "friendly": "Friendly", "careful": "Caref
 FEEDBACK_MAX = 500
 
 
+ANN_THEMES = {"holiday": "🎉", "hot": "🔥", "new": "🍔", "info": "📢"}   # look of the pop-up -> its default emoji
+
+
 def clean_feedback(text, tags) -> str:
     """'Tag, Tag: their words' from the app's free text and tag keys (unknown tags dropped)."""
     words = re.sub(r"\s+", " ", text if isinstance(text, str) else "").strip()[:FEEDBACK_MAX]
@@ -147,6 +150,81 @@ class OpsMixin:
     @property
     def promos(self) -> dict:
         return self._json_setting("promos", {})
+
+    # ---- the pop-up announcement in the app (holiday offers, new dishes, news) ----
+    @property
+    def announcement(self) -> dict:
+        return self._json_setting("announcement", {})
+
+    def save_announcement(self, data: dict, by: int) -> dict:
+        """Check and save what an owner or admin wrote. A new id each time, so customers see it again."""
+        if not isinstance(data, dict):
+            raise ValueError("Check the announcement.")
+        old = self.announcement
+        if data.get("on") is False and set(data) <= {"on"}:   # just switching it off
+            if old:
+                old["on"] = False
+                self._save_json("announcement", old)
+            return old
+        line = lambda v, n: re.sub(r"\s+", " ", v if isinstance(v, str) else "").strip()[:n]
+        title, text = line(data.get("title"), 60), (data.get("text") if isinstance(data.get("text"), str) else "").strip()[:240]
+        if not title:
+            raise ValueError("Write a title.")
+        theme = data.get("theme") if data.get("theme") in ANN_THEMES else "hot"
+        emoji = line(data.get("emoji"), 8) or ANN_THEMES[theme]
+        code = R.clean_code(data.get("code") if isinstance(data.get("code"), str) else "")
+        if code and code not in self.promos:
+            raise ValueError(f"There is no promo code {code}. Make it first (below), or leave the code empty.")
+        action = data.get("action") if isinstance(data.get("action"), str) else "menu"
+        if action.startswith("cat:") and not any(c.id == action[4:] for c in self.menu.categories):
+            action = "menu"
+        if action not in ("menu", "code") and not action.startswith("cat:"):
+            action = "menu"
+        if action == "code" and not code:
+            action = "menu"
+        try:
+            days = max(0, min(60, int(data.get("days") or 0)))
+        except (TypeError, ValueError):
+            days = 0
+        image = data.get("image")
+        if image == "keep":
+            image = self.store.get_setting("announcement_image", "")
+        elif image:
+            from webapp import decode_upload
+            got = decode_upload(image)
+            if not got or got[1] != "photo" or len(got[0]) > 1 << 20:
+                raise ValueError("That photo didn't work. Try a JPG or PNG under 1 MB.")
+            import base64
+            image = base64.b64encode(got[0]).decode()
+        self.store.set_setting("announcement_image", image or "")
+        now = time.time()
+        ann = {"id": int(now * 1000), "on": bool(data.get("on", True)), "theme": theme, "emoji": emoji,
+               "title": title, "text": text, "code": code, "action": action,
+               "until": now + days * 86400 if days else None, "image": bool(image), "by": by, "at": now}
+        self._save_json("announcement", ann)
+        log.info("announcement %s by %s", "posted" if ann["on"] else "saved (off)", by)
+        return ann
+
+    def public_announcement(self) -> dict | None:
+        a = self.announcement
+        if not a or not a.get("on") or (a.get("until") and time.time() > a["until"]):
+            return None
+        promo = self.promos.get(a.get("code") or "")
+        offer = ""
+        if promo and promo.get("active", True) and not (promo.get("until") and time.time() > promo["until"]):
+            offer = f"{promo['value']}%" if promo["kind"] == "percent" else f"{promo['value'] // 100} birr"
+        code = a.get("code") if offer else ""
+        return {"id": a["id"], "theme": a["theme"], "emoji": a["emoji"], "title": a["title"], "text": a["text"],
+                "code": code, "offer": offer, "action": a["action"] if code or a["action"] != "code" else "menu",
+                "until": a.get("until"), "image": f"/app/banner.jpg?v={a['id']}" if a.get("image") else ""}
+
+    def announcement_image(self) -> bytes:
+        import base64
+        raw = self.store.get_setting("announcement_image", "")
+        try:
+            return base64.b64decode(raw) if raw else b""
+        except ValueError:
+            return b""
 
     @property
     def blocked(self) -> dict:

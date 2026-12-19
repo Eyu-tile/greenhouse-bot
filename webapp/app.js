@@ -334,7 +334,8 @@
       '<button class="cart-pill" data-go="cart" aria-label="' + T("cart_aria") + '">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button></div></div>";
   }
   function closedBanner() {
-    const notes = (offline ? '<div class="closed">' + T("offline_note") + "</div>" : "") + (initData ? "" : '<div class="closed">' + T("open_from_bot") + (tgLink() ? ' <a href="' + esc(tgLink()) + '">' + T("open_in_telegram") + "</a>" : "") + "</div>");
+    const a = M && M.announcement;
+    const notes = (a ? '<button class="ann-pill ann-' + esc(a.theme) + '" data-annopen="1"><span>' + esc(a.emoji) + "</span>" + esc(a.title) + (a.offer ? " · <b>" + T("ann_off", { offer: esc(a.offer) }) + "</b>" : "") + "</button>" : "") + (offline ? '<div class="closed">' + T("offline_note") + "</div>" : "") + (initData ? "" : '<div class="closed">' + T("open_from_bot") + (tgLink() ? ' <a href="' + esc(tgLink()) + '">' + T("open_in_telegram") + "</a>" : "") + "</div>");
     if (me.open) return notes;
     const info = M.open_info || {};
     const msg = info.opens_at ? t("closed_until", { when: info.opens_at }) : t("closed");
@@ -629,8 +630,39 @@
     const o = me.toRate;
     if (!o) { if (force) { const l = live[0]; if (l && l.status === "delivered") openRating(l); } return; }
     const unrated = !o.rating || (o.rider_name && !o.rider_rating);
-    if (force || (o.due && unrated && !store.get("gh_rs_skip_" + o.id))) setTimeout(() => { if (!sheetItem && (force || view === "menu")) openRating(o); }, force ? 300 : 1200);
+    if (force || (o.due && unrated && !store.get("gh_rs_skip_" + o.id))) { setTimeout(() => { if (!sheetItem && (force || view === "menu")) openRating(o); }, force ? 300 : 1200); return true; }
+    return false;
   }
+
+  // ---------------- the shop's pop-up: holiday offers, new dishes, news ----------------
+  // In the middle of the screen, once per announcement (the 🎉 pill on the menu brings it back).
+  // mode: undefined = on opening the app (once), "again" = from the pill, "preview" = the staff checking it
+  function showAnnouncement(a, mode) {
+    a = a || (M && M.announcement);
+    const preview = mode === "preview";
+    if (!a || $("#ann")) return;
+    if (!mode) {
+      if (view !== "menu" || sheetItem || store.get("gh_ann_seen") === String(a.id)) return;
+      store.set("gh_ann_seen", String(a.id));
+    }
+    const cat = a.action && a.action.indexOf("cat:") === 0 ? (M.categories || []).find((c) => c.id === a.action.slice(4)) : null;
+    const cta = a.action === "code" && a.code ? T("ann_use") : cat ? T("ann_see", { name: esc(cat.emoji + " " + cat.name) }) : T("ann_order");
+    const until = a.until ? '<small class="ann-until">' + T("ann_until", { d: esc(new Date(a.until * 1000).toLocaleDateString(lang === "en" ? "en-GB" : lang, { weekday: "short", day: "numeric", month: "short" })) }) + "</small>" : "";
+    const bits = Array.from({ length: 10 }, (_, i) => '<i style="left:' + (5 + i * 9.5) + "%;animation-delay:" + (i * 0.37 % 2.2).toFixed(2) + "s;animation-duration:" + (3.2 + (i % 4) * 0.6).toFixed(1) + 's">' + esc(a.emoji) + "</i>").join("");
+    const el = document.createElement("div");
+    el.id = "ann"; el.className = "ann-wrap";
+    el.innerHTML = '<div class="ann ann-' + esc(a.theme) + '" role="dialog" aria-modal="true" aria-label="' + esc(a.title) + '">' +
+      '<div class="ann-fx" aria-hidden="true">' + bits + "</div>" +
+      '<button class="ann-x" data-annclose="1" aria-label="' + T("close") + '">✕</button>' +
+      (a.image ? '<div class="ann-img"><img src="' + esc(a.image) + '" alt=""></div>' : '<div class="ann-hero"><span>' + esc(a.emoji) + "</span></div>") +
+      '<div class="ann-body"><h2>' + esc(a.title) + "</h2>" + (a.text ? "<p>" + esc(a.text) + "</p>" : "") +
+      (a.code ? '<div class="ann-code"><small>' + T("promo_h") + "</small><b>" + esc(a.code) + "</b>" + (a.offer ? "<span>" + T("ann_off", { offer: esc(a.offer) }) + "</span>" : "") + "</div>" : "") +
+      '<button class="btn block" data-anngo="' + esc(a.action || "menu") + '" data-code="' + esc(a.code || "") + '"' + (preview ? " data-preview=\"1\"" : "") + ">" + cta + " <i>→</i></button>" + until + "</div></div>";
+    document.body.appendChild(el);
+    el.addEventListener("click", (e) => { if (e.target === el) closeAnnouncement(); });
+    haptic("light");
+  }
+  function closeAnnouncement() { const el = $("#ann"); if (el) { el.classList.add("out"); setTimeout(() => el.remove(), 180); } }
   function openRating(o) {
     rs = { o, food: o.rating || 0, rider: o.rider_rating || 0, tags: new Set(), text: "", sent: false };
     openSheetHtml(rateSheet(), { rating: true });
@@ -1278,6 +1310,16 @@
       return;
     }
     if (d.go) return go(d.go);
+    if (d.annopen) return showAnnouncement(null, "again");
+    if (d.annclose) return closeAnnouncement();
+    if (d.anngo !== undefined) {
+      closeAnnouncement();
+      if (d.preview) return;
+      if (d.anngo === "code" && d.code) { form.promo = d.code; save(); toast(t("ann_used", { code: d.code })); haptic("ok"); }
+      if (view !== "menu") go("menu");
+      if (d.anngo.indexOf("cat:") === 0) setTimeout(() => { const s = $("#sec-" + CSS.escape(d.anngo.slice(4))); if (s) window.scrollTo({ top: s.offsetTop - 104, behavior: "smooth" }); }, 250);
+      return;
+    }
     if (d.rsopen) { const l = live.find((x) => x.status === "delivered"); if (me.toRate || l) openRating(me.toRate && (!l || me.toRate.id === l.id) ? me.toRate : l); return; }
     if (rs && d.rs) { rs[d.rs] = Number(d.n); if (d.rs === "rider") rs.tags.clear(); haptic("light"); return repaintRating(); }
     if (rs && d.rtag) { if (rs.tags.has(d.rtag)) rs.tags.delete(d.rtag); else rs.tags.add(d.rtag); haptic("light"); return repaintRating(); }
@@ -1459,13 +1501,13 @@
     else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });
     else if (view === "menu") renderMenu();
     kickLive();
-    maybeAskRating(route === "rate");
+    if (!maybeAskRating(route === "rate") && route !== "track") setTimeout(() => showAnnouncement(), 900);
   }
   document.addEventListener("click", (e) => {
     if (e.target.closest("#menu-retry")) { $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("loading") + "</div>"; start(); }
   });
   // shared with staff.js
-  window.GH = { tg, initData, $, esc, api, fetchBlob, store, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack,
+  window.GH = { tg, initData, $, esc, api, fetchBlob, store, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack, showAnnouncement,
     mountMap, mark, sweep, fit, locate, kmText, distKm, JIMMA, maps: () => maps,
     setView: (v) => { view = v; },
     // staff sheets are dialogs too, and Telegram's back button closes them

@@ -18,6 +18,7 @@
   let edits = null;          // menu edits (prices, hidden, extra dishes)
   let reportDays = 1, report = null;
   let shopRules = null, promoList = null;
+  let annData = null, annDraft = null;   // the app pop-up: what the server has, and the form being written
   const photos = {};         // rider applicants' photos (object URLs)
   let timer = null;
   let lastSig = "";
@@ -559,13 +560,13 @@
   // ---------------- managers: shop rules ----------------
   const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   function shopTab() {
-    if (!shopRules) { loadRules(); return '<div class="empty">Loading…</div>'; }
+    if (!shopRules) { loadRules(); return annCard() + '<div class="empty">Loading…</div>'; }
     const R = shopRules.rules, owner = role === "owner";
     const dis = owner ? "" : " disabled";
     const num = (id, v, unit, step) => '<label class="num"><input class="field" id="' + id + '" inputmode="decimal" value="' + esc(v == null ? "" : String(v)) + '"' + dis + (step ? ' step="' + step + '"' : "") + "><small>" + unit + "</small></label>";
     const tog = (id, on) => '<button class="toggle' + (on ? " on" : "") + '" data-rtoggle="' + id + '" aria-pressed="' + !!on + '" aria-label="' + esc(id) + '"' + dis + "><i></i></button>";
     const d = R.delivery, h = R.hours;
-    return (owner ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
+    return annCard() + '<div class="sub-h">SHOP RULES</div>' + (owner ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Opening hours</h3><div class="hint">' + (h.enabled ? "The shop opens and closes by itself." : "Off: only the OPEN / CLOSED switch decides.") + "</div></div>" + tog("hours.enabled", h.enabled) + "</div>" +
         '<div class="grid2"><label>Opens<input class="field" type="time" id="hours.open" value="' + esc(h.open) + '"' + dis + "></label><label>Closes<input class=\"field\" type=\"time\" id=\"hours.close\" value=\"" + esc(h.close) + '"' + dis + "></label></div>" +
         '<div class="hint" style="margin-top:10px">Closed on</div><div class="inv-row">' + DAYS.map((n, i) => '<button class="chip' + (h.closed_days.includes(i) ? " on" : "") + '" data-day="' + i + '"' + dis + ">" + n + "</button>").join("") + "</div></div>" +
@@ -584,6 +585,58 @@
       (owner ? '<div style="margin:0 16px"><button class="btn block" data-saverules>SAVE SHOP RULES <i>✓</i></button></div>' : "") +
       promosCard(owner) + '<div style="height:40px"></div>';
   }
+  // ---------------- managers: the pop-up in the customer app ----------------
+  const ANN_LOOKS = [["holiday", "🎉", "Holiday"], ["hot", "🔥", "Offer"], ["new", "🍔", "New dish"], ["info", "📢", "News"]];
+  function annCard() {
+    if (!annData) { api("/api/staff/announcement", {}).then((r) => { annData = r; lastSig = ""; paint(); }).catch((e) => toast(e.message)); return '<div class="card"><h3>📣 Pop-up in the app</h3><div class="hint">Loading…</div></div>'; }
+    const a = annData.announcement || {}, live = annData.live;
+    if (!annDraft) annDraft = { theme: a.theme || "holiday", emoji: a.emoji || "", title: a.title || "", text: a.text || "", code: a.code || "",
+      action: a.action || "menu", days: 7, image: a.image ? "keep" : "", preview: a.image ? "/app/banner.jpg?v=" + a.id : "" };
+    const D = annDraft;
+    const opt = (v, label, cur) => '<option value="' + esc(v) + '"' + (v === cur ? " selected" : "") + ">" + esc(label) + "</option>";
+    return '<div class="card ann-edit"><h3>📣 Pop-up in the app</h3>' +
+      '<p class="hint" style="margin:0 0 10px">Customers see it in the middle of the screen when they open the app (once each). Great for holiday offers, a new dish or news.</p>' +
+      (live ? '<div class="ann-live"><b>🟢 Showing now:</b> ' + esc(live.emoji + " " + live.title) + (live.until ? " · until " + esc(new Date(live.until * 1000).toLocaleDateString()) : "") +
+        '<div class="row-gap"><button class="mini" data-annpreview="live">👁 See it</button><button class="mini danger" data-annoff>Turn off</button></div></div>' : '<div class="ann-live off">⚪️ Nothing showing right now.</div>') +
+      '<div class="hint" style="margin-top:12px">Look</div><div class="inv-row">' + ANN_LOOKS.map(([k, e, n]) => '<button class="chip' + (D.theme === k ? " on" : "") + '" data-anntheme="' + k + '">' + e + " " + n + "</button>").join("") + "</div>" +
+      '<div class="grid2" style="margin-top:10px"><label>Emoji<input class="field" id="ann-emoji" maxlength="8" value="' + esc(D.emoji) + '" placeholder="' + (ANN_LOOKS.find((l) => l[0] === D.theme) || ["", "🎉"])[1] + '"></label>' +
+      '<label>Show for<select class="field" id="ann-days">' + [[1, "1 day"], [3, "3 days"], [7, "1 week"], [14, "2 weeks"], [30, "1 month"], [0, "Until I turn it off"]].map(([v, l]) => opt(String(v), l, String(D.days))).join("") + "</select></label></div>" +
+      '<label class="lbl">Title<input class="field" id="ann-title" maxlength="60" value="' + esc(D.title) + '" placeholder="Holiday special!"></label>' +
+      '<label class="lbl">Message<textarea class="field" id="ann-text" maxlength="240" rows="3" placeholder="20% off all pizzas until Sunday 🍕">' + esc(D.text) + "</textarea></label>" +
+      '<div class="hint" style="margin-top:10px">Photo (optional)</div>' +
+      (D.preview ? '<div class="ann-thumb"><img src="' + esc(D.preview) + '" alt=""><button class="mini danger" data-annnophoto>Remove</button></div>' : "") +
+      '<label class="mini ann-file">📷 ' + (D.preview ? "Change photo" : "Add a photo") + '<input type="file" id="ann-photo" accept="image/*" hidden></label>' +
+      '<div class="grid2" style="margin-top:10px"><label>Promo code<select class="field" id="ann-code">' + opt("", "None", D.code) + annData.codes.map((c) => opt(c, c, D.code)).join("") + "</select></label>" +
+      '<label>Button<select class="field" id="ann-action">' + opt("menu", "Order now (menu)", D.action) + opt("code", "Use the code", D.action) +
+        annData.categories.map((c) => opt("cat:" + c.id, "Open " + c.emoji + " " + c.name, D.action)).join("") + "</select></label></div>" +
+      (annData.codes.length ? "" : '<p class="hint" style="margin:6px 0 0">To show a discount code, the owner makes it first in Promo codes below.</p>') +
+      '<div class="row-gap" style="margin-top:14px"><button class="btn sm" style="flex:1" data-annpreview="draft">👁 PREVIEW</button><button class="btn sm" style="flex:1.4" data-annpost>📣 POST IT <i>→</i></button></div></div>';
+  }
+  function annCollect() {
+    const v = (id) => { const el = document.getElementById(id); return el ? el.value : ""; };
+    if (!annDraft || !document.getElementById("ann-title")) return annDraft;
+    Object.assign(annDraft, { emoji: v("ann-emoji").trim(), title: v("ann-title"), text: v("ann-text"), code: v("ann-code"), action: v("ann-action"), days: Number(v("ann-days")) });
+    return annDraft;
+  }
+  function annPayload(D) {
+    return { on: true, theme: D.theme, emoji: D.emoji, title: D.title, text: D.text, code: D.code, action: D.action, days: D.days, image: D.image };
+  }
+  async function annPhoto(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = url; });
+      const k = Math.min(1, 1000 / Math.max(img.naturalWidth, img.naturalHeight, 1));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+      const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+      annCollect(); annDraft.image = annDraft.preview = c.toDataURL("image/jpeg", 0.82);
+      lastSig = ""; paint();
+    } catch (e) { toast("That photo didn't work. Try another one."); } finally { URL.revokeObjectURL(url); }
+  }
+  document.addEventListener("change", (e) => {
+    if (G._view === "staff" && e.target.id === "ann-photo" && e.target.files && e.target.files[0]) { annPhoto(e.target.files[0]); e.target.value = ""; }
+  });
+
   function exampleFee(d, km) {
     const base = d.base_fee == null ? shopRules.restaurant_fee : d.base_fee;
     return Math.round((base + Math.ceil(Math.max(0, km - (d.free_km || 0))) * (d.per_km || 0)) / 100) * 100;
@@ -667,8 +720,32 @@
     }
     if (t.hasAttribute("data-kfull")) { try { tg.requestFullscreen(); } catch (err) { /* not offered here */ } setTimeout(() => { lastSig = ""; paint(); }, 600); return; }
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
-    if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
+    if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
     if (d.filter) { filter = d.filter; lastSig = ""; paint(); haptic("light"); return; }
+    if (d.anntheme) { annCollect(); annDraft.theme = d.anntheme; annDraft.emoji = ""; lastSig = ""; paint(); haptic("light"); return; }
+    if (t.hasAttribute("data-annnophoto")) { annCollect(); annDraft.image = ""; annDraft.preview = ""; lastSig = ""; paint(); return; }
+    if (d.annpreview) {
+      if (d.annpreview === "live") return G.showAnnouncement(annData.live, "preview");
+      const D = annCollect();
+      if (!D.title.trim()) return toast("Write a title first.");
+      const look = ANN_LOOKS.find((l) => l[0] === D.theme) || ANN_LOOKS[0];
+      return G.showAnnouncement({ id: 0, theme: D.theme, emoji: D.emoji || look[1], title: D.title.trim(), text: D.text.trim(), code: D.code, offer: "",
+        action: D.action, until: D.days ? Date.now() / 1000 + D.days * 86400 : null, image: D.preview }, "preview");
+    }
+    if (t.hasAttribute("data-annpost")) {
+      const D = annCollect();
+      if (!D.title.trim()) return toast("Write a title first.");
+      t.disabled = true;
+      try { annData = await api("/api/staff/announcement", { save: annPayload(D) }); annDraft = null; toast("📣 Posted! Customers see it when they open the app."); haptic("ok"); }
+      catch (err) { toast(err.message); }
+      t.disabled = false; lastSig = ""; paint(); return;
+    }
+    if (t.hasAttribute("data-annoff")) {
+      return confirmThen("Stop showing this pop-up?", async () => {
+        try { annData = await api("/api/staff/announcement", { save: { on: false } }); toast("Turned off"); } catch (err) { toast(err.message); }
+        lastSig = ""; paint();
+      });
+    }
     if (d.act) {
       if (busy) return;
       const go = () => act(Number(d.id), d.act, d.eta ? { eta: Number(d.eta) } : null, t);
@@ -767,12 +844,12 @@
       const kindV = v("pr-kind"), days = Number(v("pr-days") || 0);
       const promo = { kind: kindV, value: kindV === "percent" ? Number(v("pr-value")) : cents(v("pr-value") || 0), min_total: cents(v("pr-min") || 0),
         max_uses: Number(v("pr-max") || 0), once_per_customer: true, active: true, until: days ? Date.now() / 1000 + days * 86400 : 0 };
-      try { promoList = (await api("/api/staff/promos", { code: v("pr-code"), promo })).promos; toast("Code added ✅"); } catch (err) { toast(err.message); }
+      try { promoList = (await api("/api/staff/promos", { code: v("pr-code"), promo })).promos; toast("Code added ✅"); annCollect(); annData = null; } catch (err) { toast(err.message); }
       lastSig = ""; paint(); return;
     }
     if (d.delpromo) {
       return confirmThen("Delete code " + d.delpromo + "?", async () => {
-        try { promoList = (await api("/api/staff/promos", { code: d.delpromo, delete: true })).promos; } catch (err) { toast(err.message); }
+        try { promoList = (await api("/api/staff/promos", { code: d.delpromo, delete: true })).promos; annCollect(); annData = null; } catch (err) { toast(err.message); }
         lastSig = ""; paint();
       });
     }
