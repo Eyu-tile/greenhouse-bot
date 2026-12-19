@@ -94,5 +94,14 @@ async def test_app_rejects_bad_orders(tmp_path):
 async def test_welcome_offers_the_app(tmp_path):
     async with Harness(tmp_path, webapp_url="https://gh.example/app") as h:
         await h.say("/start")
-        first = h.last().markup["inline_keyboard"][0][0]
+        rows = h.last().markup["inline_keyboard"]
+        first = rows[0][0]
         assert first["web_app"]["url"] == "https://gh.example/app"
+        assert "Order now" in first["text"] and len(rows[0]) == 1  # the app is the one big first button
+        buttons = [b for row in rows for b in row]
+        track = next(b for b in buttons if "Track" in b["text"])
+        assert track["web_app"]["url"] == "https://gh.example/app#track"
+        assert "Order now" in h.last().text
+        # people who'd rather stay in the chat still can
+        await h.press("Order here in the chat instead")
+        assert h.last().markup  # the chat menu opened

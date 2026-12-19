@@ -57,11 +57,23 @@ def _price_label(menu: Menu, i: Item) -> str:
 
 
 # ---- customer ----------------------------------------------------------------
-def welcome(menu: Menu, first_name: str = "", banner: str = "") -> Screen:
+def welcome(menu: Menu, first_name: str = "", banner: str = "", app_url: str = "") -> Screen:
     r = menu.restaurant
     hello = f"Hi {escape(first_name)} 👋 " if first_name else ""
     facts = " · ".join(x for x in (f"📍 {escape(r.address)}" if r.address else "",
                                    f"🛵 {escape(r.delivery_note)}" if r.delivery_note else "") if x)
+    if app_url.startswith("https://"):
+        # the Mini App is where people order: everything leads there, ordering by chat stays as a fallback
+        text = (f"{_brand(menu)}\n\n{hello}{escape(r.subtitle)}.\n{facts}\n\n"
+                "Tap <b>🍔 Order now</b> to see the menu with photos and order in a few taps.")
+        rows = [[Btn("🍔 Order now", web_app=WebAppInfo(app_url))],
+                [Btn("📦 Track my order", web_app=WebAppInfo(app_url + "#track")),
+                 Btn("💬 Talk to us", callback_data="human")],
+                [Btn("Order here in the chat instead", callback_data="menu")]]
+        links = _link_buttons(menu)
+        if links:
+            rows.append(links)
+        return Screen(text, Kb(rows), banner)
     text = (f"{_brand(menu)}\n\n{hello}{escape(r.subtitle)}.\n{facts}\n\n"
             "What are you craving today?")
     rows = [[Btn("🍔 Order now", callback_data="menu")]]

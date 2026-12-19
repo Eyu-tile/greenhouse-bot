@@ -109,10 +109,6 @@ async def tg_retry(call, *args, **kw):
             await asyncio.sleep(RETRY_PAUSE)
 
 
-def _plain(html_text: str) -> str:
-    return unescape(re.sub(r"<[^>]+>", "", html_text))
-
-
 def _with_lang(fn, *args, lang: str = "en", **kw):
     """Call a shop helper (ops.py) in the customer's language when it takes one."""
     try:
@@ -320,11 +316,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         return None
 
     def welcome(self, first_name: str = "") -> Screen:
-        text, kb, photo = screens.welcome(self.menu, first_name, self.banner)
-        if self.cfg.webapp_url.startswith("https://"):
-            app_row = [InlineKeyboardButton("✨ Open the GREEN HOUSE app", web_app=WebAppInfo(self.cfg.webapp_url))]
-            kb = InlineKeyboardMarkup([app_row, *kb.inline_keyboard])
-        return Screen(text, kb, photo)
+        return screens.welcome(self.menu, first_name, self.banner, self.cfg.webapp_url)
 
     # =========================================================================
     # menu sync

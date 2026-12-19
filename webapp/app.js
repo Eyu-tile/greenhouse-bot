@@ -1371,14 +1371,18 @@
     // riders and kitchen staff aren't customers: they open straight into their own screen
     // (🍔 still reaches the menu). The role is remembered so the menu doesn't flash first.
     const crew = (r) => r === "rider" || r === "kitchen";
-    const wantStaff = location.hash === "#staff" || (crew(store.get("gh_role")) && location.hash !== "#menu");
+    // which screen to open: the bot's buttons add #track, #rider…; Telegram adds its own data after it
+    // (#track&tgWebAppData=…), and a t.me/<bot>?startapp=track link passes it as the start parameter
+    const route = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || location.hash.slice(1).split("&")[0];
+    const wantStaff = route === "staff" || (crew(store.get("gh_role")) && route !== "menu");
     if (!wantStaff) renderMenu();
     if (!initData) { if (wantStaff) renderMenu(); return; }
     await refreshMe();
-    if (location.hash === "#rider") return go("rider");
+    if (route === "rider") return go("rider");
     if (crew(me.role)) store.set("gh_role", me.role); else store.remove("gh_role");
     if (me.role && (wantStaff || crew(me.role)) && !pendingPay()) return go("staff");
     if (pendingPay()) go("chapa");   // back from the payment page
+    else if (route === "track") go("track");
     else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });
     else if (view === "menu") renderMenu();
     kickLive();
