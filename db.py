@@ -161,7 +161,8 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("sessions", "lang", "TEXT DEFAULT ''"),
                  ("sessions", "phone", "TEXT DEFAULT ''"),
                  ("sessions", "last_address", "TEXT DEFAULT ''"),
-                 ("sessions", "pay_method", "TEXT DEFAULT ''"))
+                 ("sessions", "pay_method", "TEXT DEFAULT ''"),
+                 ("sessions", "no_offers", "INTEGER DEFAULT 0"))   # 1: the customer turned offer messages off
 
 # made after the columns above exist (order_key is one of them)
 INDEXES = (
@@ -528,6 +529,20 @@ class Store:
              s.address, int(s.upsell_done), int(s.human_mode), s.phone, s.last_address, s.pay_method,
              int(s.phone_verified), json.dumps(s.places), s.lang, time.time()),
         )
+        self._commit()
+
+    def offer_chats(self, after_user: int = 0, limit: int = 200) -> list[tuple[int, int, str]]:
+        """Private chats that may get an offer message, by user id (a cursor, so a restart can carry on)."""
+        rows = self._q("SELECT user_id, chat_id, lang FROM sessions WHERE user_id > ? AND chat_id > 0 "
+                       "AND COALESCE(no_offers, 0) = 0 ORDER BY user_id LIMIT ?", (after_user, limit)).fetchall()
+        return [(r["user_id"], r["chat_id"], r["lang"] or "") for r in rows]
+
+    def count_offer_chats(self) -> int:
+        row = self._q("SELECT COUNT(*) AS n FROM sessions WHERE chat_id > 0 AND COALESCE(no_offers, 0) = 0").fetchone()
+        return int(row["n"] or 0)
+
+    def set_no_offers(self, user_id: int, off: bool) -> None:
+        self._q("UPDATE sessions SET no_offers = ? WHERE user_id = ?", (1 if off else 0, user_id))
         self._commit()
 
     def session_by_chat(self, chat_id: int) -> Session | None:

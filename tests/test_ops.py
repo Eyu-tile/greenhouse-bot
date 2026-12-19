@@ -623,3 +623,47 @@ async def test_admin_posts_a_pop_up_offer(tmp_path):
         # switched off: gone from the app
         await api.ok("/api/staff/announcement", ADMIN, save={"on": False})
         assert (await menu()).json()["announcement"] is None
+
+
+async def test_the_offer_goes_out_as_a_telegram_message(tmp_path):
+    """The live pop-up can also be sent to customers in Telegram, once a day; each can turn offers off."""
+    import asyncio
+    other = {"id": 1002, "is_bot": False, "first_name": "Hana"}
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        for u in (CUSTOMER, other):
+            await h.send(user=u, text="/start")
+        b = bot_of(h)
+        # nothing live yet: can't send
+        r = await api.post("/api/staff/announcement", ADMIN, broadcast=True)
+        assert r.status_code == 400 and "Post the pop-up first" in r.json()["error"]
+        await api.ok("/api/staff/promos", OWNER, code="EID15", promo={"kind": "percent", "value": 15})
+        res = await api.ok("/api/staff/announcement", ADMIN, save={"theme": "holiday", "title": "Eid <b>special</b>",
+                                                                    "text": "Pizza for the family", "code": "EID15",
+                                                                    "action": "code", "days": 3})
+        assert res["can_send"] == "" and res["reach"] >= 2
+        assert (await api.post("/api/staff/announcement", CUSTOMER, broadcast=True)).status_code == 403
+        await api.ok("/api/staff/announcement", ADMIN, broadcast=True)
+        for _ in range(100):
+            if b.broadcast_info.get("done"):
+                break
+            await asyncio.sleep(0.05)
+        info = b.broadcast_info
+        assert info["done"] and info["sent"] >= 2 and info["failed"] == 0
+        msg = h.last(CUSTOMER["id"])
+        assert "Eid &lt;b&gt;special&lt;/b&gt;" in msg.text and "EID15" in msg.text and "15%" in msg.text
+        assert any("No more offers" in label for label, _ in msg.buttons())
+        assert "reached" in h.last(ADMIN["id"]).text            # the sender is told how it went
+        # once per pop-up, and once a day
+        again = await api.post("/api/staff/announcement", ADMIN, broadcast=True)
+        assert again.status_code == 400 and "already sent" in again.json()["error"]
+        await api.ok("/api/staff/announcement", ADMIN, save={"title": "New burger", "days": 2})
+        again = await api.post("/api/staff/announcement", OWNER, broadcast=True)
+        assert again.status_code == 400 and "One a day" in again.json()["error"]
+
+        # the customer turns offers off: left out next time, and can turn them back on
+        await h.press("No more offers")
+        assert b.store.offer_chats() and CUSTOMER["id"] not in [u for u, _, _ in b.store.offer_chats()]
+        assert any("Send me offers again" in label for label, _ in h.last(CUSTOMER["id"]).buttons())
+        await h.press("Send me offers again")
+        assert CUSTOMER["id"] in [u for u, _, _ in b.store.offer_chats()]

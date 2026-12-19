@@ -72,6 +72,7 @@ class NeedPhone(ValueError):
 FEEDBACK_TAGS = {"on_time": "On time", "friendly": "Friendly", "careful": "Careful with the food",
                  "late": "Late", "rude": "Not polite", "cold": "Food arrived cold", "lost": "Hard to find me"}
 FEEDBACK_MAX = 500
+BROADCAST_GAP = 20 * 3600   # one offer message a day at most: more and people block the bot
 
 
 ANN_THEMES = {"holiday": "🎉", "hot": "🔥", "new": "🍔", "info": "📢"}   # look of the pop-up -> its default emoji
@@ -225,6 +226,131 @@ class OpsMixin:
             return base64.b64decode(raw) if raw else b""
         except ValueError:
             return b""
+
+    # ---- sending the pop-up to customers as a Telegram message ----
+    @property
+    def broadcast_info(self) -> dict:
+        return self._json_setting("broadcast", {})
+
+    def offer_reach(self) -> int:
+        return max(0, self.store.count_offer_chats() - len(self.blocked))
+
+    def broadcast_ready(self) -> str:
+        """Why the pop-up can't be sent now ("" when it can)."""
+        a = self.public_announcement()
+        if not a:
+            return "Post the pop-up first: nothing is showing right now."
+        b = self.broadcast_info
+        if b.get("ann_id") == a["id"]:
+            return "This pop-up was already sent. Post a new one to send again."
+        if b and not b.get("done") and time.time() - b.get("touched", b.get("at", 0)) < 600:
+            return "Still sending the last one. Try again when it's done."
+        if b and time.time() - b.get("at", 0) < BROADCAST_GAP:
+            left = BROADCAST_GAP - (time.time() - b["at"])
+            return (f"You sent one {int((time.time() - b['at']) // 3600)} h ago. One a day at most, or people block "
+                    f"the bot: try again in {int(left // 3600)} h {int(left % 3600 // 60)} min.")
+        return ""
+
+    def start_broadcast(self, by: int) -> dict:
+        why = self.broadcast_ready()
+        if why:
+            raise ValueError(why)
+        a = self.public_announcement()
+        now = time.time()
+        info = {"ann_id": a["id"], "title": a["title"], "by": by, "at": now, "touched": now,
+                "total": self.offer_reach(), "sent": 0, "failed": 0, "after": 0, "done": False}
+        self._save_json("broadcast", info)
+        log.info("offer message to %s customers started by %s", info["total"], by)
+        self.app.create_task(self.run_broadcast(), name="broadcast")
+        return info
+
+    def offer_message(self, a: dict, lang: str) -> tuple[str, Kb]:
+        text = f"{escape(a['emoji'])} <b>{escape(a['title'])}</b>"
+        if a.get("text"):
+            text += "\n\n" + escape(a["text"])
+        if a.get("code"):
+            text += "\n\n" + tr(lang, "offer_code", code=escape(a["code"]), offer=escape(a["offer"]))
+        if a.get("until"):
+            day = time.strftime("%d %b", R.local(a["until"], self.cfg.tz_offset_hours))
+            text += "\n<i>" + tr(lang, "offer_until", d=day) + "</i>"
+        rows = []
+        if self.cfg.webapp_url:
+            rows.append([Btn(tr(lang, "offer_open"), web_app=WebAppInfo(self.cfg.webapp_url))])
+        rows.append([Btn(tr(lang, "offer_stop"), callback_data="of:off")])
+        return text, Kb(rows)
+
+    async def run_broadcast(self, *_args) -> None:
+        """Send the live pop-up to every customer who hasn't turned offers off, a batch at a time, saving where
+        it got to (a restart carries on from there). The bot's rate limiter keeps the pace Telegram allows."""
+        from bot import tg_retry
+        from telegram.error import Forbidden
+        info = self.broadcast_info
+        a = self.public_announcement()
+        if not info or info.get("done"):
+            return
+        if not a or a["id"] != info.get("ann_id"):   # turned off or replaced meanwhile: stop here
+            info.update(done=True, stopped=True)
+            self._save_json("broadcast", info)
+            return
+        photo = self.announcement_image() if a.get("image") else b""
+        photo_id = None
+        blocked = self.blocked
+        while True:
+            chats = self.store.offer_chats(info["after"], 100)
+            if not chats:
+                break
+            for user_id, chat_id, lang in chats:
+                info["after"] = user_id
+                if str(user_id) in blocked:
+                    continue
+                text, kb = self.offer_message(a, lang_of(lang) if lang else "en")
+                try:
+                    if photo:
+                        m = await tg_retry(self.app.bot.send_photo, chat_id, photo_id or photo, caption=text,
+                                           reply_markup=kb)
+                        photo_id = photo_id or (m.photo[-1].file_id if m and m.photo else None)
+                    else:
+                        await tg_retry(self.app.bot.send_message, chat_id, text, reply_markup=kb)
+                    info["sent"] += 1
+                except Forbidden:
+                    info["failed"] += 1
+                except TelegramError as e:
+                    info["failed"] += 1
+                    log.warning("offer message to chat %s failed: %s", chat_id, e)
+            info["touched"] = time.time()
+            self._save_json("broadcast", info)
+            if self.public_announcement() is None or self.announcement.get("id") != info["ann_id"]:
+                info["stopped"] = True
+                break
+        info.update(done=True, touched=time.time())
+        self._save_json("broadcast", info)
+        log.info("offer message done: %s sent, %s failed", info["sent"], info["failed"])
+        note = (f"📨 Your offer <b>{escape(info.get('title', ''))}</b> reached {info['sent']} customer(s)."
+                + (f"\n{info['failed']} couldn't get it (they blocked the bot)." if info["failed"] else "")
+                + ("\nIt stopped early because the pop-up was turned off or changed." if info.get("stopped") else ""))
+        try:
+            await tg_retry(self.app.bot.send_message, info["by"], note)
+        except TelegramError:
+            pass
+
+    def resume_broadcast(self) -> bool:
+        info = self.broadcast_info
+        return bool(info) and not info.get("done")
+
+    async def on_offer_button(self, update: Update, ctx) -> None:
+        q = update.callback_query
+        off = q.data == "of:off"
+        self.store.set_no_offers(q.from_user.id, off)
+        lang = self.lang_for(q.from_user.id)
+        await q.answer(tr(lang, "offer_stopped" if off else "offer_resumed"), show_alert=off)
+        rows = [r for r in (q.message.reply_markup.inline_keyboard if q.message and q.message.reply_markup else [])
+                if not any((b.callback_data or "").startswith("of:") for b in r)]
+        rows.append([Btn(tr(lang, "offer_resume" if off else "offer_stop"), callback_data="of:on" if off else "of:off")])
+        try:
+            await q.edit_message_reply_markup(Kb(rows))
+        except TelegramError:
+            pass
+        log.info("chat %s turned offers %s", q.from_user.id, "off" if off else "on")
 
     @property
     def blocked(self) -> dict:

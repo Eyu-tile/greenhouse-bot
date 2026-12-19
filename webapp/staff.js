@@ -587,6 +587,24 @@
   }
   // ---------------- managers: the pop-up in the customer app ----------------
   const ANN_LOOKS = [["holiday", "🎉", "Holiday"], ["hot", "🔥", "Offer"], ["new", "🍔", "New dish"], ["info", "📢", "News"]];
+  // Sending the live pop-up to customers as a Telegram message (once a day at most)
+  let annPoll = null;
+  function annSend(live) {
+    const b = annData.broadcast;
+    if (b && b.ann_id === live.id) {
+      if (!b.done) {
+        clearTimeout(annPoll);
+        annPoll = setTimeout(() => { if (tab === "shop") api("/api/staff/announcement", {}).then((r) => { annData = r; lastSig = ""; paint(); }).catch(() => {}); }, 4000);
+        return '<div class="ann-send">📨 Sending… ' + b.sent + " of " + b.total + "</div>";
+      }
+      return '<div class="ann-send">✅ Sent in Telegram to ' + b.sent + " customer" + (b.sent === 1 ? "" : "s") + " · " + esc(new Date(b.at * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })) +
+        (b.failed ? '<small>' + b.failed + " couldn't get it (they blocked the bot)</small>" : "") + (b.stopped ? "<small>Stopped early: the pop-up was turned off or changed.</small>" : "") + "</div>";
+    }
+    if (annData.can_send) return '<div class="ann-send"><small>📨 ' + esc(annData.can_send) + "</small></div>";
+    if (!annData.reach) return "";
+    return '<div class="ann-send"><button class="btn sm block" data-annsend>📨 ALSO SEND TO ' + annData.reach + " CUSTOMER" + (annData.reach === 1 ? "" : "S") + " IN TELEGRAM</button>" +
+      "<small>They get it as a message from the bot, with a button to open the app and one to stop offers. Once a day at most.</small></div>";
+  }
   function annCard() {
     if (!annData) { api("/api/staff/announcement", {}).then((r) => { annData = r; lastSig = ""; paint(); }).catch((e) => toast(e.message)); return '<div class="card"><h3>📣 Pop-up in the app</h3><div class="hint">Loading…</div></div>'; }
     const a = annData.announcement || {}, live = annData.live;
@@ -595,9 +613,9 @@
     const D = annDraft;
     const opt = (v, label, cur) => '<option value="' + esc(v) + '"' + (v === cur ? " selected" : "") + ">" + esc(label) + "</option>";
     return '<div class="card ann-edit"><h3>📣 Pop-up in the app</h3>' +
-      '<p class="hint" style="margin:0 0 10px">Customers see it in the middle of the screen when they open the app (once each). Great for holiday offers, a new dish or news.</p>' +
+      '<p class="hint" style="margin:0 0 10px">Customers see it in the middle of the screen every time they open the app. Great for holiday offers, a new dish or news.</p>' +
       (live ? '<div class="ann-live"><b>🟢 Showing now:</b> ' + esc(live.emoji + " " + live.title) + (live.until ? " · until " + esc(new Date(live.until * 1000).toLocaleDateString()) : "") +
-        '<div class="row-gap"><button class="mini" data-annpreview="live">👁 See it</button><button class="mini danger" data-annoff>Turn off</button></div></div>' : '<div class="ann-live off">⚪️ Nothing showing right now.</div>') +
+        '<div class="row-gap"><button class="mini" data-annpreview="live">👁 See it</button><button class="mini danger" data-annoff>Turn off</button></div>' + annSend(live) + "</div>" : '<div class="ann-live off">⚪️ Nothing showing right now.</div>') +
       '<div class="hint" style="margin-top:12px">Look</div><div class="inv-row">' + ANN_LOOKS.map(([k, e, n]) => '<button class="chip' + (D.theme === k ? " on" : "") + '" data-anntheme="' + k + '">' + e + " " + n + "</button>").join("") + "</div>" +
       '<div class="grid2" style="margin-top:10px"><label>Emoji<input class="field" id="ann-emoji" maxlength="8" value="' + esc(D.emoji) + '" placeholder="' + (ANN_LOOKS.find((l) => l[0] === D.theme) || ["", "🎉"])[1] + '"></label>' +
       '<label>Show for<select class="field" id="ann-days">' + [[1, "1 day"], [3, "3 days"], [7, "1 week"], [14, "2 weeks"], [30, "1 month"], [0, "Until I turn it off"]].map(([v, l]) => opt(String(v), l, String(D.days))).join("") + "</select></label></div>" +
@@ -739,6 +757,12 @@
       try { annData = await api("/api/staff/announcement", { save: annPayload(D) }); annDraft = null; toast("📣 Posted! Customers see it when they open the app."); haptic("ok"); }
       catch (err) { toast(err.message); }
       t.disabled = false; lastSig = ""; paint(); return;
+    }
+    if (t.hasAttribute("data-annsend")) {
+      return confirmThen("Send this offer to " + annData.reach + " customers as a Telegram message? You can send one a day.", async () => {
+        try { annData = await api("/api/staff/announcement", { broadcast: true }); toast("📨 Sending… you'll get a message when it's done."); haptic("ok"); } catch (err) { toast(err.message); }
+        lastSig = ""; paint();
+      });
     }
     if (t.hasAttribute("data-annoff")) {
       return confirmThen("Stop showing this pop-up?", async () => {

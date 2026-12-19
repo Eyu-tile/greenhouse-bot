@@ -574,3 +574,6 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .ann-thumb img { width: 96px; height: 64px; object-fit: cover; border-radius: 12px; }
 .ann-file { margin-top: 8px; cursor: pointer; }
 .ann-edit .chip.on { background: var(--ink); color: #fff; }
+
+.ann-send { margin-top: 10px; padding-top: 10px; border-top: 1px dashed rgba(0,0,0,.12); font-size: 14px; }
+.ann-send small { display: block; margin-top: 6px; color: var(--muted, #6b7a70); font-size: 12px; line-height: 1.35; }

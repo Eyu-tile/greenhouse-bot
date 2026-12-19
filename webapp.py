@@ -771,8 +771,17 @@ def routes(app) -> list:
                 bot.save_announcement(body["save"], user["id"])
             except ValueError as e:
                 return JSONResponse({"error": str(e)}, 400)
+        if body.get("broadcast"):
+            try:
+                bot.start_broadcast(user["id"])
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, 400)
         a = dict(bot.announcement)
+        b = bot.broadcast_info
         return JSONResponse({"announcement": a or None, "live": bot.public_announcement(),
+                             "reach": bot.offer_reach(), "can_send": bot.broadcast_ready(),
+                             "broadcast": {k: b.get(k) for k in ("ann_id", "at", "total", "sent", "failed", "done",
+                                                                  "stopped")} if b else None,
                              "codes": sorted(bot.promos), "categories": [{"id": c.id, "name": c.name, "emoji": c.emoji}
                                                                         for c in bot.menu.categories]})
 

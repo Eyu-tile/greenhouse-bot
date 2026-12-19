@@ -1491,6 +1491,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         app.add_handler(CallbackQueryHandler(self.on_application_button, pattern=r"^ap:"))
         app.add_handler(CallbackQueryHandler(self.on_rider_rating, pattern=r"^rr:\d+:\d$"))
         app.add_handler(CallbackQueryHandler(self.on_support_button, pattern=r"^s:end:"))
+        app.add_handler(CallbackQueryHandler(self.on_offer_button, pattern=r"^of:(on|off)$"))
         app.add_handler(CallbackQueryHandler(self.on_button))
 
         app.add_handler(PreCheckoutQueryHandler(self.on_precheckout))
@@ -1512,6 +1513,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
             minutes = max(1, self.menu.restaurant.menu_refresh_minutes)
             app.job_queue.run_repeating(self.refresh_menu, interval=minutes * 60, first=1, name="menu-sync")
             app.job_queue.run_once(self.resume_ratings, when=3, name="resume-ratings")
+            if self.resume_broadcast():   # a restart in the middle of sending an offer: carry on
+                app.job_queue.run_once(self.run_broadcast, when=15, name="resume-broadcast")
             app.job_queue.run_repeating(self.watchdog, interval=60, first=20, name="watchdog")
             if hasattr(self.store.conn, "refresh"):   # Turso with a copy in memory: check it against Turso now and then
                 app.job_queue.run_repeating(self.refresh_db_copy, interval=DB_REFRESH, first=DB_REFRESH,
