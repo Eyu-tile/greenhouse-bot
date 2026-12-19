@@ -441,13 +441,32 @@
     store.remove("gh_gps");
   }
   const sharing = () => watchId != null || pollId != null;
+  // Where am I for the customer? The app's GPS works while this screen is open; a Telegram live location
+  // (shared once in the bot chat, for the whole shift) keeps going with the phone in a pocket.
+  let guideOpen = false;
+  const liveOn = () => !!(B.live_until && B.live_until > B.now);
   function gpsCard(active) {
     const fresh = B.me && B.now - B.me.at < 120;
-    return '<div class="card gps' + (sharing() || fresh ? " on" : "") + '"><div class="row-between"><div><b>' + (sharing() ? "📡 Sharing my location" : fresh ? "📡 Location received" : "📍 Location is off") + "</b>" +
-      '<div class="hint" id="gps-state">' + esc(gpsError || (sharing() ? (lastFix ? "Live · ±" + Math.round(lastFix.accuracy || 0) + " m" : "Finding you…") : fresh ? "From Telegram live location · " + seen(B.me.at) :
-        active ? "Customers can't see you yet" : "Turn it on when you head out")) + "</div></div>" +
-      (sharing() ? '<button class="mini" data-gps="off">Stop</button>' : '<button class="btn sm" data-gps="on">SHARE <i>📍</i></button>') + "</div>" +
-      '<p class="hint" style="margin:8px 0 0">This works while the app is open. To keep sharing with the phone in your pocket, also send a <b>Live Location</b> in the bot chat (📎 → Location).</p></div>';
+    const live = liveOn(), on = live || sharing() || fresh;
+    const head = live ? "✅ Customers can follow you" : sharing() ? "📡 Customers see you while this app is open" : on ? "📡 Location received" : active ? "⚠️ Customers can't see you" : "📍 Location is off";
+    const appLine = sharing() ? (lastFix ? "On · ±" + Math.round(lastFix.accuracy || 0) + " m" : "Finding you…") : gpsError ? "Blocked" : "Off";
+    const rows = '<div class="gps-rows">' +
+      '<div><span>✈️ Telegram live location</span><b class="' + (live ? "ok" : "") + '">' + (live ? "On · until " + clock(B.live_until) : "Off") + "</b></div>" +
+      '<div><span>📱 This app\'s GPS</span><b class="' + (sharing() ? "ok" : "") + '">' + esc(appLine) + "</b>" +
+        (sharing() ? '<button class="mini" data-gps="off">Stop</button>' : '<button class="mini" data-gps="on">Turn on</button>') + "</div></div>" +
+      // what the GPS is doing right now (sent, still searching, blocked…); not needed while Telegram shares
+      '<p class="hint gps-note" id="gps-state">' + (live ? "" : esc(gpsError)) + "</p>";
+    const steps = '<ol class="gps-steps">' +
+      "<li>Tap <b>Open bot chat</b> below.</li>" +
+      "<li>Tap <b>📎</b> (the paper clip) → <b>Location</b>.</li>" +
+      "<li>Tap <b>Share My Live Location</b> → choose <b>8 hours</b> (your whole shift).</li>" +
+      "<li>Come back here: it shows <b>On</b>. Your phone can go in your pocket.</li></ol>" +
+      '<button class="btn block sm" data-openbot>💬 OPEN BOT CHAT <i>→</i></button>' +
+      '<p class="hint" style="margin:8px 0 0">Only the customers you\'re delivering to and the managers see where you are.</p>';
+    const guide = live ? '<p class="hint" style="margin:8px 0 0">All set for this shift. When you finish, open the bot chat and tap <b>Stop sharing</b> on your location.</p>'
+      : (active || guideOpen) ? '<div class="gps-guide">' + steps + "</div>"
+      : '<button class="linkish" data-guide>How do customers follow me? →</button>';
+    return '<div class="card gps' + (on ? " on" : "") + (!live && (active || guideOpen) ? " nudge" : "") + '" id="gps-card"><b>' + head + "</b>" + rows + guide + "</div>";
   }
   async function drawRider() {
     const mine = B.orders.filter((o) => o.rider_id && o.status !== "delivered" && o.lat != null);
@@ -772,7 +791,14 @@
     }
     if (d.act) {
       if (busy) return;
-      const go = () => act(Number(d.id), d.act, d.eta ? { eta: Number(d.eta) } : null, t);
+      const go = () => act(Number(d.id), d.act, d.eta ? { eta: Number(d.eta) } : null, t).then(() => {
+        const o = d.act === "out" && B.orders.find((x) => String(x.id) === String(d.id));
+        if (!o || o.status !== "out_for_delivery" || liveOn()) return;   // (not if the tap failed)
+        // on the road without a live location: show how, right where they look
+        guideOpen = true; lastSig = ""; paint(); haptic("heavy");
+        toast("📍 Share your live location so the customer can follow you");
+        const c = document.getElementById("gps-card"); if (c) c.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
       if (d.act === "reject") return confirmThen("Reject this order? The customer will be told.", go);
       if (d.confirm) return confirmThen(d.confirm, go);
       return go();
@@ -804,9 +830,18 @@
       });
     }
     if (d.receipt) return showReceipt(Number(d.receipt));
+    if (t.hasAttribute("data-guide")) { guideOpen = true; lastSig = ""; paint(); return; }
+    if (t.hasAttribute("data-openbot")) {
+      const u = "https://t.me/" + ((G.menu() || {}).bot_username || "");
+      if (tg && tg.openTelegramLink) tg.openTelegramLink(u); else window.open(u, "_blank");
+      return;
+    }
     if (d.duty !== undefined) {
       t.disabled = true; actGen++;
-      try { B = await api("/api/staff/duty", { on: d.duty === "1" }); actGen++; haptic("ok"); toast(B.on_duty ? "🟢 You're on duty" : "⚪️ Off duty"); } catch (err) { toast(err.message); }
+      try {
+        B = await api("/api/staff/duty", { on: d.duty === "1" }); actGen++; haptic("ok");
+        toast(B.on_duty ? "🟢 You're on duty" : liveOn() ? "⚪️ Off duty. Stop your live location in the bot chat too." : "⚪️ Off duty");
+      } catch (err) { toast(err.message); }
       lastSig = ""; paint(); return;
     }
     if (d.deliver) { const o = B.orders.find((x) => String(x.id) === d.deliver); if (o) deliverSheet(o); return; }

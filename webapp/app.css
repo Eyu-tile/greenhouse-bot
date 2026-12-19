@@ -577,3 +577,17 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 
 .ann-send { margin-top: 10px; padding-top: 10px; border-top: 1px dashed rgba(0,0,0,.12); font-size: 14px; }
 .ann-send small { display: block; margin-top: 6px; color: var(--muted, #6b7a70); font-size: 12px; line-height: 1.35; }
+
+/* rider: who can see me */
+.gps-rows { margin-top: 10px; display: grid; gap: 8px; }
+.gps-rows > div { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.gps-rows span { flex: 1 0 auto; white-space: nowrap; color: var(--muted); }
+.gps-rows b { flex: 0 1 auto; min-width: 0; text-align: right; font-weight: 700; color: #B4432F; }
+.gps-rows .mini { flex: none; }
+.gps-rows b.ok { color: var(--green); }
+.gps-guide { margin-top: 12px; padding-top: 12px; border-top: 1px dashed rgba(0,0,0,.12); }
+.gps-steps { margin: 0 0 12px; padding-left: 22px; display: grid; gap: 6px; font-size: 14px; line-height: 1.4; }
+.card.gps.nudge { box-shadow: 0 0 0 2px #E8A33D, 0 10px 24px -12px rgba(232,163,61,.7); }
+.linkish { margin-top: 10px; background: none; border: 0; padding: 0; color: var(--green); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer; }
+.gps-note { margin: 6px 0 0; }
+.gps-note:empty { display: none; }

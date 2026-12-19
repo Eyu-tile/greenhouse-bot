@@ -62,8 +62,16 @@ async def test_live_rider_on_the_customers_map(tmp_path):
         # the admin's map sees the rider too; the rider sees how far the customer is
         riders = (await api.ok("/api/staff/board", ADMIN))["riders"]
         assert next(r for r in riders if r["id"] == RIDER["id"])["pos"]["lat"] == 7.674
-        job = (await api.ok("/api/staff/board", RIDER))["orders"][0]
-        assert job["km_from_me"] == 0.5
+        board = await api.ok("/api/staff/board", RIDER)
+        assert board["orders"][0]["km_from_me"] == 0.5
+        # the rider's screen knows the Telegram live location is on, and until when
+        assert time.time() + 3500 < board["live_until"] <= time.time() + 3700
+        # they stop sharing: Telegram edits the message once more, without live_period
+        n2 = next(h.ids)
+        await h._process({"update_id": n2, "edited_message": {
+            "message_id": n, "date": int(time.time()), "edit_date": int(time.time()), "chat": h._chat(RIDER["id"]),
+            "from": RIDER, "location": {"latitude": 7.6740, "longitude": 36.8350}}})
+        assert (await api.ok("/api/staff/board", RIDER))["live_until"] is None
 
         # once delivered, the customer no longer sees where the rider is
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)

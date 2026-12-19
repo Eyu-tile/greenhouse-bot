@@ -474,11 +474,12 @@ class StaffMixin:
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🍔 <b>{o.code}</b> is ready for pickup.", skip=me)
         if action == "out" and o.rider_id:
             loc = self.store.rider_location(o.rider_id)
-            if not loc or loc.get("source") != "telegram" or time.time() - loc["at"] > 120:
+            if not self.live_until(o.rider_id) and (not loc or loc.get("source") != "telegram"
+                                                     or time.time() - loc["at"] > 120):
                 await self.dm(ctx, [o.rider_id],
                               f"🛵 <b>{o.code}</b>: on your way!\n\n📍 So the customer can follow you on the map, share "
                               "your <b>live location</b> with me: tap 📎 → <b>Location</b> → <b>Share My Live Location</b> "
-                              "→ 1 hour. It keeps working while your phone is in your pocket.", jobs)
+                              "→ <b>8 hours</b> (once covers your whole shift). It keeps working while your phone is in your pocket.", jobs)
         elif action == "take":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🛵 {escape(o.rider_name)} took <b>{o.code}</b>.",
                           skip=me)
@@ -572,6 +573,18 @@ class StaffMixin:
             return False  # an owner or admin ordering for themselves
         loc = msg.location
         point = valid_point(loc.latitude, loc.longitude)
+        # how long the rider's Telegram live location lasts (it keeps going with the phone in a pocket);
+        # an update without live_period means they stopped sharing
+        live = self.live_locations
+        if loc.live_period and msg.date:
+            period = loc.live_period
+            until = msg.date.timestamp() + (period.total_seconds() if hasattr(period, "total_seconds") else period)
+            if live.get(str(user.id)) != until:
+                live[str(user.id)] = until
+                self._save_json("rider_live", live)
+        elif update.edited_message and str(user.id) in live:
+            live.pop(str(user.id))
+            self._save_json("rider_live", live)
         if point:
             self.store.set_rider_location(user.id, *point, accuracy=loc.horizontal_accuracy, heading=loc.heading,
                                           source="telegram" if loc.live_period else "telegram-once")
@@ -585,6 +598,15 @@ class StaffMixin:
                 await msg.reply_text("📍 Saved. For live tracking, share a <b>live</b> location instead: 📎 → Location "
                                      "→ Share My Live Location.")
         return True
+
+    @property
+    def live_locations(self) -> dict:
+        return self._json_setting("rider_live", {})
+
+    def live_until(self, rider_id: int) -> float | None:
+        """When the rider's Telegram live location stops (None: not sharing one)."""
+        until = self.live_locations.get(str(rider_id))
+        return until if until and until > time.time() else None
 
     def active_jobs(self, rider_id: int) -> list[Order]:
         return [o for o in self.store.active_orders() if o.rider_id == rider_id]
@@ -772,6 +794,7 @@ class StaffMixin:
             data["cash"] = self.cash_in_hand(user_id)
             me = self.rider_position(user_id, max_age=6 * 3600)
             data["me"] = me
+            data["live_until"] = self.live_until(user_id)
             for j, o in zip(data["orders"], orders):
                 if me and o.lat is not None:
                     j["km_from_me"] = round(distance_km((me["lat"], me["lon"]), (o.lat, o.lon)), 1)
