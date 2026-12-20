@@ -662,33 +662,55 @@ class StaffMixin:
     # joining the team
     # =========================================================================
     def invite_link(self, code: str) -> str:
-        return f"https://t.me/{self.app.bot.username}?start=join-{code}"
+        # opens the Mini App straight away (the bot's main Mini App); the app redeems the code and shows the
+        # new member their own dashboard. Older t.me/<bot>?start=join-<code> links still work in the chat.
+        return f"https://t.me/{self.app.bot.username}?startapp=join-{code}"
+
+    JOBS = {ADMIN: "You'll get every new order here, and you can run the whole board from the app.",
+            KITCHEN: "Accepted orders come to you as tickets. Tap Ready when the food is done.",
+            RIDER: "Deliveries come to you here. Tap “Take” to grab one, then mark it picked up and delivered.",
+            OWNER: "You can run everything from the app."}
+
+    def redeem_invite(self, user: dict, code: str, phone: str = "") -> str | None:
+        """Put this Telegram user on the team with the invite's role, once. None if the link is no good."""
+        code = (code or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{6,40}", code):
+            return None
+        uid = int(user["id"])
+        current = self.role_of(uid)
+        role = self.store.use_invite(code, uid)
+        if role is None:
+            return None
+        if current == OWNER:
+            role = OWNER
+        name = " ".join(x for x in (user.get("first_name"), user.get("last_name")) if x) or "Team member"
+        self.store.add_staff(uid, role, name, user.get("username") or "")
+        self.forget_roles()
+        if phone:
+            self.store.set_staff_phone(uid, phone)
+        return role
+
+    async def welcome_member(self, ctx, user: dict, role: str, chat_id: int | None = None) -> None:
+        name = " ".join(x for x in (user.get("first_name"), user.get("last_name")) if x) or "Team member"
+        text = (f"💚 Welcome to the GREEN HOUSE team, {escape(user.get('first_name') or name)}!\n"
+                f"Your role: <b>{ROLE_LABEL[role]}</b>.\n\n{self.JOBS[role]}")
+        try:
+            await ctx.bot.send_message(chat_id or user["id"], text, parse_mode="HTML",
+                                       reply_markup=self.staff_app_button("📋 Open my dashboard"))
+        except Exception:  # noqa: BLE001 - joined from the app before ever writing to the bot: nothing to send to
+            log.info("team welcome not delivered to %s", user["id"])
+        await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                      f"👋 {escape(name)} joined the team as <b>{ROLE_LABEL[role]}</b>.", skip=user["id"])
 
     async def join_team(self, update: Update, ctx, code: str) -> None:
         user = update.effective_user
-        role = self.store.use_invite(code, user.id)
+        s = self.session(update)
+        role = self.redeem_invite(user.to_dict(), code, s.phone)
         if role is None:
             await update.effective_message.reply_text(
                 "That invite link has expired or was already used. Ask the manager for a new one.")
             return
-        name = " ".join(x for x in (user.first_name, user.last_name) if x) or "Team member"
-        if self.role_of(user.id) == OWNER:
-            role = OWNER
-        s = self.session(update)
-        self.store.add_staff(user.id, role, name, user.username or "")
-        self.forget_roles()
-        if s.phone:
-            self.store.set_staff_phone(user.id, s.phone)
-        jobs = {ADMIN: "You'll get every new order here, and you can run the whole board from the app.",
-                KITCHEN: "Accepted orders come to you as tickets. Tap Ready when the food is done.",
-                RIDER: "Deliveries come to you here. Tap “Take” to grab one, then mark it picked up and delivered.",
-                OWNER: "You can run everything from the app."}[role]
-        await update.effective_message.reply_text(
-            f"💚 Welcome to the GREEN HOUSE team, {escape(user.first_name)}!\n"
-            f"Your role: <b>{ROLE_LABEL[role]}</b>.\n\n{jobs}",
-            reply_markup=self.staff_app_button())
-        await self.dm(ctx, self.ids_with_role(*MANAGERS),
-                      f"👋 {escape(name)} joined the team as <b>{ROLE_LABEL[role]}</b>.", skip=user.id)
+        await self.welcome_member(ctx, user.to_dict(), role, update.effective_chat.id)
 
     async def cmd_myid(self, update: Update, ctx) -> None:
         user = update.effective_user
@@ -702,9 +724,11 @@ class StaffMixin:
     async def cmd_staff(self, update: Update, ctx) -> None:
         if not self.role_of(update.effective_user.id):
             return await self.cmd_start(update, ctx)
-        kb = self.staff_app_button()
+        kb = self.staff_app_button("📋 Open my dashboard")
+        role = self.role_of(update.effective_user.id)
         await update.effective_message.reply_text(
-            "📋 Your GREEN HOUSE staff app:" if kb else "The staff app needs the bot to run on its https address.",
+            f"📋 Your GREEN HOUSE dashboard ({ROLE_LABEL[role]}). Tap 🍔 inside it for the customer menu."
+            if kb else "The staff app needs the bot to run on its https address.",
             reply_markup=kb)
 
     # =========================================================================

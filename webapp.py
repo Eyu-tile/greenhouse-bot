@@ -457,6 +457,24 @@ def routes(app) -> list:
                              "to_rate": bot.to_rate(user["id"]),
                              "trusted": bool(s.phone_verified or bot.store.count_orders(user["id"], ("delivered",)))})
 
+    async def join(request: Request):
+        """A team invite opened in the app (t.me/<bot>?startapp=join-<code>): join, then the app shows the dashboard."""
+        user, body = await _user(request, limit=PRE_AUTH_JSON)
+        if not user:
+            return _no_user()
+        if not bot.chat_limits.allow(user["id"], "join"):
+            return JSONResponse({"error": "Too many tries. Wait a little and open the link again."}, 429)
+        s = bot.store.get_session(user["id"], user["id"], _full_name(user))
+        role = bot.redeem_invite(user, str(body.get("code", ""))[:64], s.phone)
+        if role is None:
+            current = bot.role_of(user["id"])
+            if current:   # opened their own link again: they're already in
+                return JSONResponse({"ok": True, "role": current, "already": True})
+            return JSONResponse({"error": "That invite link has expired or was already used. "
+                                          "Ask the manager for a new one."}, 410)
+        bot.app.create_task(bot.welcome_member(bot.app, user, role))
+        return JSONResponse({"ok": True, "role": role})
+
     async def order(request: Request):
         user, body = await _user(request)
         if not user:
@@ -1029,6 +1047,7 @@ def routes(app) -> list:
               middleware=[Middleware(Guard, cache="public, max-age=604800, stale-while-revalidate=2592000")]),
         r("/api/menu", menu, ["GET"]),
         r("/api/me", me, post),
+        r("/api/join", join, post),
         r("/api/order", order, post),
         r("/api/receipt", receipt_upload, post),
         r("/api/rider/apply", rider_apply, post),

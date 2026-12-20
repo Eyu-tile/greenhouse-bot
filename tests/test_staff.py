@@ -46,7 +46,7 @@ class Api:
 
 async def join(h: Harness, api: Api, inviter: dict, user: dict, role: str) -> None:
     link = (await api.ok("/api/staff/invite", inviter, role=role))["link"]
-    assert link.startswith("https://t.me/greenhouse_test_bot?start=join-")
+    assert link.startswith("https://t.me/greenhouse_test_bot?startapp=join-")   # opens the app
     await h.say("/start " + link.rsplit("=", 1)[1], user=user)
     assert "Welcome to the GREEN HOUSE team" in h.all_text(user["id"])
 
@@ -212,3 +212,29 @@ async def test_admin_sees_the_transfer_receipt(tmp_path):
         assert (await api.post("/api/staff/receipt", COOK, id=o.id)).status_code == 403
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
         assert "Payment confirmed" in h.all_text()
+
+
+async def test_an_invite_opened_in_the_app_joins_and_opens_the_dashboard(tmp_path):
+    import asyncio
+    async with team_harness(tmp_path, webapp_url="https://gh.example/app") as h, Api(h) as api:
+        link = (await api.ok("/api/staff/invite", OWNER, role="rider"))["link"]
+        code = link.rsplit("join-", 1)[1]
+        # a made-up or broken code gets a clear answer, not a role
+        assert (await api.post("/api/join", STRANGER, code="nope")).status_code == 410
+        assert (await api.post("/api/join", STRANGER, code="<script>")).status_code == 410
+        r = await api.ok("/api/join", STRANGER, code=code)
+        assert r == {"ok": True, "role": "rider"}
+        assert (await api.ok("/api/me", STRANGER))["role"] == "rider"
+        await asyncio.sleep(0.05)   # the welcome and the managers' note go out in the background
+        assert "Welcome to the GREEN HOUSE team" in h.all_text(STRANGER["id"])
+        assert "joined the team as" in h.all_text(OWNER["id"])
+        # opening their own link again is fine; someone else can't reuse it
+        assert (await api.ok("/api/join", STRANGER, code=code)).get("already") is True
+        assert (await api.post("/api/join", CUSTOMER, code=code)).status_code == 410
+        assert (await api.ok("/api/me", CUSTOMER))["role"] is None
+        # in the chat, /start gives a team member their dashboard, not the customer menu
+        await h.say("/start", user=STRANGER)
+        assert "dashboard" in h.all_text(STRANGER["id"]).lower()
+        # a customer who opens the staff link just gets the shop (it used to loop)
+        await h.say("/start staff", user=CUSTOMER)
+        assert "dashboard" not in h.all_text(CUSTOMER["id"]).lower()

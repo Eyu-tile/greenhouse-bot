@@ -1178,6 +1178,15 @@
     try { rider.photo = (await prepFile(file, 1024, false)).data; rider.err = ""; } catch (e) { rider.err = e.message; }
     if (view === "rider") renderRider();
   }
+  // a team member must hear from the bot (new jobs, approval): ask once for permission to message them
+  function allowMessages() {
+    return new Promise((done) => {
+      try {
+        if (!(tg && tg.requestWriteAccess && tg.isVersionAtLeast && tg.isVersionAtLeast("6.9"))) return done(false);
+        tg.requestWriteAccess((ok) => done(!!ok));
+      } catch (e) { done(false); }
+    });
+  }
   async function riderSend() {
     if (rider.busy) return;
     const fail = (msg) => { rider.err = msg; haptic("heavy"); renderRider(); };
@@ -1185,6 +1194,7 @@
     if (!rider.vehicle) return fail(t("rider_choose"));
     if ((rider.vehicle === "moto" || rider.vehicle === "car") && rider.plate.trim().length < 3) return fail(t("rider_plate_need"));
     rider.busy = true; rider.err = ""; renderRider();
+    await allowMessages();   // so the bot can tell them when they're approved
     try {
       await api("/api/rider/apply", { vehicle: rider.vehicle, plate: rider.plate, photo: rider.photo }, 60000);
       rider.busy = false; me.riderApp = "pending"; rider.photo = null; haptic("ok"); renderRider();
@@ -1367,7 +1377,7 @@
     if (d.langs) return langSheet();
     if (d.setlang) return setLang(d.setlang);
     if (d.rider && initData) return go("rider");
-    if (d.rider) { const u = "https://t.me/" + M.bot_username + "?start=rider"; if (tg && tg.openTelegramLink) tg.openTelegramLink(u); else window.open(u, "_blank"); return; }
+    if (d.rider) { const u = "https://t.me/" + M.bot_username + "?startapp=rider"; if (tg && tg.openTelegramLink) tg.openTelegramLink(u); else window.open(u, "_blank"); return; }
     if (d.cat) { const s = $("#sec-" + CSS.escape(d.cat)); if (s) window.scrollTo({ top: s.offsetTop - 104, behavior: "smooth" }); return; }
     if (d.item && view === "menu") return openSheet(d.item);
     if (d.variant && sheetItem) { sheetItem.variant = d.variant; renderSheet(); haptic("light"); return; }
@@ -1524,22 +1534,34 @@
     const gone = pruneCart(items);   // dishes that left the menu
     if (gone.length) toast(t("menu_changed", { list: gone.join(", ") }));
     if (offline) retryMenu();
-    // riders and kitchen staff aren't customers: they open straight into their own screen
-    // (🍔 still reaches the menu). The role is remembered so the menu doesn't flash first.
-    const crew = (r) => r === "rider" || r === "kitchen";
+    // the team (owner, admins, kitchen, riders) open straight into their own dashboard; 🍔 still reaches
+    // the menu. The role is remembered so the menu doesn't flash first.
+    const crew = (r) => r === "rider" || r === "kitchen" || r === "admin" || r === "owner";
     // which screen to open: the bot's buttons add #track, #rider…; Telegram adds its own data after it
     // (#track&tgWebAppData=…), and a t.me/<bot>?startapp=track link passes it as the start parameter
     const route = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || location.hash.slice(1).split("&")[0];
     // opened in an ordinary browser (a shared link, Instagram…): go to the same screen inside Telegram.
     // #web keeps the plain web page, for looking at the menu on a computer.
     if (!initData && route !== "web" && tgLink()) return location.replace(tgLink(route));
-    const wantStaff = route === "staff" || (crew(store.get("gh_role")) && route !== "menu");
-    if (!wantStaff) renderMenu();
+    // screens a team member opens as a customer: their own order, a rating, the menu itself
+    const asCustomer = ["menu", "track", "rate", "web"].includes(route) || pendingPay();
+    const joining = /^join-[A-Za-z0-9]{6,40}$/.test(route || "") ? route.slice(5) : "";   // a team invite link
+    const wantStaff = !!joining || route === "staff" || (crew(store.get("gh_role")) && !asCustomer);
+    if (joining) $("#app").innerHTML = '<div class="empty" style="padding-top:120px">💚 Joining the GREEN HOUSE team…</div>';
+    else if (!wantStaff) renderMenu();
     if (!initData) { if (wantStaff) renderMenu(); return; }
     await meNow;
-    if (route === "rider") return go("rider");
+    if (joining) {
+      try {
+        await allowMessages();   // new orders and jobs come to them from the bot
+        const r = await api("/api/join", { code: joining });
+        me.role = r.role; haptic("ok");
+        if (!r.already) toast("💚 Welcome to the team!");
+      } catch (e) { toast(e.message); }
+    }
+    if (route === "rider" && !me.role) return go("rider");
     if (crew(me.role)) store.set("gh_role", me.role); else store.remove("gh_role");
-    if (me.role && (wantStaff || crew(me.role)) && !pendingPay()) return go("staff");
+    if (me.role && !asCustomer) return go("staff");
     if (pendingPay()) go("chapa");   // back from the payment page
     else if (route === "track") go("track");
     else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });

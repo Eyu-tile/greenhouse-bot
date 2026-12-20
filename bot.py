@@ -158,7 +158,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         from webapp import RateLimiter
         # per customer: messages passed to the team, and messages read by the AI (each one costs money)
         self.chat_limits = RateLimiter({"support": (8, 8 / 60), "support_ping": (1, 1 / 600), "support_warn": (1, 1 / 600),
-                                        "ai": (12, 12 / 60), "ai_day": (200, 200 / 86400), "default": (60, 6.0)})
+                                        "join": (5, 5 / 600), "ai": (12, 12 / 60), "ai_day": (200, 200 / 86400), "default": (60, 6.0)})
         self.text_block = True  # build_app turns this off in production (see register)
         screens.TZ_HOURS = cfg.tz_offset_hours
         self._sync_waiter()
@@ -344,7 +344,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             self.store.save_session(s)
         if ctx.args and ctx.args[0].startswith("join-"):  # a team invite link
             return await self.join_team(update, ctx, ctx.args[0][5:])
-        if ctx.args and ctx.args[0] == "staff":
+        if ctx.args and ctx.args[0] == "staff" and self.role_of(update.effective_user.id):
             return await self.cmd_staff(update, ctx)
         if ctx.args and ctx.args[0] == "rider":  # t.me/<bot>?start=rider
             return await self.start_application(update, ctx)
@@ -352,6 +352,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
             return await self.send(ctx, s.chat_id, tr(s.lang, "paid_back"))
         if ctx.args and ctx.args[0] == "menu":  # deep link: t.me/<bot>?start=menu
             return await self.render(update, ctx, screens.categories(self.menu, s.cart, self.banner))
+        if self.role_of(update.effective_user.id) and self.staff_app_button():  # the team: their own dashboard
+            return await self.cmd_staff(update, ctx)
         await self.render(update, ctx, self.welcome(update.effective_user.first_name))
 
     async def cmd_menu(self, update: Update, ctx: Ctx) -> None:
