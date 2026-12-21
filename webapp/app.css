@@ -19,7 +19,11 @@
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.4 "DM Sans", system-ui, sans-serif; }
-body { overscroll-behavior-y: none; }
+body { overscroll-behavior-y: none; overflow-wrap: break-word; }
+/* never wider than the phone: long words (Afaan Oromo) and large phone text wrap inside their boxes,
+   and anything that still sticks out is cut off rather than making the whole page scroll sideways */
+html, body { overflow-x: hidden; }
+@supports (overflow: clip) { html, body { overflow-x: clip; } }
 button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; }
 input, textarea { font: inherit; color: var(--ink); }
 img { display: block; }
@@ -131,8 +135,8 @@ img { display: block; }
 .sheet h1 { margin: 10px 0 0; font-size: 30px; line-height: .95; }
 .sheet .desc { margin: 10px 0 0; color: var(--ink-2); opacity: .8; }
 .seg { display: flex; background: var(--tile); border-radius: 18px; padding: 4px; gap: 4px; margin-top: 16px; }
-.seg button { flex: 1; height: 44px; border-radius: 14px; font-weight: 700; color: var(--ink-2); display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.1; }
-.seg button small { font: 700 11px Orbitron; color: var(--green); }
+.seg button { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; hyphens: auto; min-height: 44px; padding: 6px 4px; text-align: center; border-radius: 14px; font-weight: 700; color: var(--ink-2); display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.1; }
+.seg button small { font: 700 11px Orbitron; color: var(--green); max-width: 100%; }
 .seg button.on { background: var(--card); box-shadow: 0 4px 12px -6px rgba(16,41,30,.4); }
 .buy { display: flex; align-items: center; gap: 12px; margin-top: 18px; }
 .stepper { display: flex; align-items: center; background: var(--card); border-radius: 26px; height: 50px; padding: 0 4px; box-shadow: 0 6px 14px -10px rgba(16,41,30,.5); }
@@ -176,12 +180,14 @@ img { display: block; }
 .pay.on { background: #fff; border-color: var(--green); box-shadow: 0 8px 18px -12px rgba(30,122,76,.8); }
 .pay .ic { width: 40px; height: 40px; flex: none; border-radius: 12px; background: #fff; display: grid; place-items: center; font-size: 20px; }
 .pay.on .ic { background: var(--tile); }
-.pay .t { flex: 1; }
+.pay .t { flex: 1; min-width: 0; }
 .pay .t b { display: block; }
 .pay .t small { color: var(--muted); }
 .pay .dot { width: 20px; height: 20px; border-radius: 50%; border: 2px solid rgba(15,42,31,.25); flex: none; }
 .pay.on .dot { border: 6px solid var(--green); }
-.sum { display: flex; justify-content: space-between; padding: 4px 0; color: var(--ink-2); }
+.sum { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; color: var(--ink-2); }
+.sum > :first-child { min-width: 0; }
+.sum > :last-child { flex: none; white-space: nowrap; }
 .sum.total { margin-top: 6px; padding-top: 12px; border-top: 1px dashed rgba(15,42,31,.2); align-items: baseline; }
 .sum.total b { font-family: Orbitron; font-weight: 900; font-size: 24px; color: var(--ink); }
 .free { color: var(--green); font-weight: 700; }
@@ -361,10 +367,10 @@ img { display: block; }
 .pin-card { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; margin-top: 10px; padding: 12px; border-radius: 18px; background: #EAF6EF; border: 2px dashed rgba(30,122,76,.35); }
 .pin-card.on { border-style: solid; border-color: var(--green-2); background: #fff; }
 .pin-card .pin-ic { width: 40px; height: 40px; flex: none; border-radius: 12px; background: #fff; display: grid; place-items: center; font-size: 20px; box-shadow: 0 4px 10px -6px rgba(16,41,30,.5); }
-.pin-card .t { flex: 1; }
+.pin-card .t { flex: 1; min-width: 0; }
 .pin-card .t b { display: block; }
 .pin-card .t small { color: var(--muted); }
-.pin-card .arr { font: 700 11px Orbitron; letter-spacing: 1px; color: var(--green); }
+.pin-card .arr { font: 700 11px Orbitron; letter-spacing: 1px; color: var(--green); flex: none; max-width: 38%; text-align: right; }
 .picker-h { margin: 4px 0 0; font-size: 20px; }
 .picker { position: relative; }
 .picker .map, .picker .map-slot { height: 52vh; border-radius: 24px; }
