@@ -1544,7 +1544,8 @@
     // #web keeps the plain web page, for looking at the menu on a computer.
     if (!initData && route !== "web" && tgLink()) return location.replace(tgLink(route));
     // screens a team member opens as a customer: their own order, a rating, the menu itself
-    const asCustomer = ["menu", "track", "rate", "web"].includes(route) || pendingPay();
+    const dish = /^dish-/.test(route || "") && items[route.slice(5)] ? route.slice(5) : "";   // from the daily message
+    const asCustomer = ["menu", "track", "rate", "web"].includes(route) || !!dish || pendingPay();
     const joining = /^join-[A-Za-z0-9]{6,40}$/.test(route || "") ? route.slice(5) : "";   // a team invite link
     const wantStaff = !!joining || route === "staff" || (crew(store.get("gh_role")) && !asCustomer);
     if (joining) $("#app").innerHTML = '<div class="empty" style="padding-top:120px">💚 Joining the GREEN HOUSE team…</div>';
@@ -1567,6 +1568,7 @@
     else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });
     else if (view === "menu") renderMenu();
     kickLive();
+    if (dish && view === "menu") return openSheet(dish);   // straight to today's dish
     if (!maybeAskRating(route === "rate") && route !== "track") setTimeout(() => showAnnouncement(), 900);
   }
   document.addEventListener("click", (e) => {

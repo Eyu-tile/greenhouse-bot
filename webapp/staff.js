@@ -18,7 +18,8 @@
   let edits = null;          // menu edits (prices, hidden, extra dishes)
   let reportDays = 1, report = null;
   let shopRules = null, promoList = null;
-  let annData = null, annDraft = null;   // the app pop-up: what the server has, and the form being written
+  let annData = null, annDraft = null;
+  let dmData = null, dmDraft = null;     // the daily message: what the server has, and the form   // the app pop-up: what the server has, and the form being written
   const photos = {};         // rider applicants' photos (object URLs)
   let timer = null;
   let lastSig = "";
@@ -579,13 +580,13 @@
   // ---------------- managers: shop rules ----------------
   const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   function shopTab() {
-    if (!shopRules) { loadRules(); return annCard() + '<div class="empty">Loading…</div>'; }
+    if (!shopRules) { loadRules(); return annCard() + dailyCard() + '<div class="empty">Loading…</div>'; }
     const R = shopRules.rules, owner = role === "owner";
     const dis = owner ? "" : " disabled";
     const num = (id, v, unit, step) => '<label class="num"><input class="field" id="' + id + '" inputmode="decimal" value="' + esc(v == null ? "" : String(v)) + '"' + dis + (step ? ' step="' + step + '"' : "") + "><small>" + unit + "</small></label>";
     const tog = (id, on) => '<button class="toggle' + (on ? " on" : "") + '" data-rtoggle="' + id + '" aria-pressed="' + !!on + '" aria-label="' + esc(id) + '"' + dis + "><i></i></button>";
     const d = R.delivery, h = R.hours;
-    return annCard() + '<div class="sub-h">SHOP RULES</div>' + (owner ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
+    return annCard() + dailyCard() + '<div class="sub-h">SHOP RULES</div>' + (owner ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Opening hours</h3><div class="hint">' + (h.enabled ? "The shop opens and closes by itself." : "Off: only the OPEN / CLOSED switch decides.") + "</div></div>" + tog("hours.enabled", h.enabled) + "</div>" +
         '<div class="grid2"><label>Opens<input class="field" type="time" id="hours.open" value="' + esc(h.open) + '"' + dis + "></label><label>Closes<input class=\"field\" type=\"time\" id=\"hours.close\" value=\"" + esc(h.close) + '"' + dis + "></label></div>" +
         '<div class="hint" style="margin-top:10px">Closed on</div><div class="inv-row">' + DAYS.map((n, i) => '<button class="chip' + (h.closed_days.includes(i) ? " on" : "") + '" data-day="' + i + '"' + dis + ">" + n + "</button>").join("") + "</div></div>" +
@@ -648,6 +649,57 @@
         annData.categories.map((c) => opt("cat:" + c.id, "Open " + c.emoji + " " + c.name, D.action)).join("") + "</select></label></div>" +
       (annData.codes.length ? "" : '<p class="hint" style="margin:6px 0 0">To show a discount code, the owner makes it first in Promo codes below.</p>') +
       '<div class="row-gap" style="margin-top:14px"><button class="btn sm" style="flex:1" data-annpreview="draft">👁 PREVIEW</button><button class="btn sm" style="flex:1.4" data-annpost>📣 POST IT <i>→</i></button></div></div>';
+  }
+  // ---------------- managers: the daily message in Telegram ----------------
+  let dmPoll = null;
+  // times in the shop's clock (Ethiopia), whatever the phone's own setting
+  const dmTz = () => (dmData && dmData.tz != null ? dmData.tz : 3);
+  const dmWhen = (ts) => new Date((ts + dmTz() * 3600) * 1000).toLocaleString([], { timeZone: "UTC", weekday: "short", hour: "2-digit", minute: "2-digit" });
+  function dmDays(days) {   // [0,1,2,3,4,5] → "Mon–Sat"
+    if (days.length === 7) return "Every day";
+    const runs = [];
+    days.forEach((d) => { const r = runs[runs.length - 1]; if (r && d === r[1] + 1) r[1] = d; else runs.push([d, d]); });
+    return runs.map(([a, b]) => (a === b ? DAYS[a] : b === a + 1 ? DAYS[a] + ", " + DAYS[b] : DAYS[a] + "–" + DAYS[b])).join(", ");
+  }
+  function dailyStatus() {
+    const r = dmData.run, today = new Date(Date.now() + dmTz() * 3600 * 1000).toISOString().slice(0, 10);   // the shop's date
+    if (r && r.date === today) {
+      if (r.skipped) return '<div class="ann-send"><small>⏭ Not sent today: an offer message already went out. One message a day is plenty.</small></div>';
+      if (!r.done) {
+        clearTimeout(dmPoll);
+        dmPoll = setTimeout(() => { if (tab === "shop") api("/api/staff/daily", {}).then((x) => { dmData = x; lastSig = ""; paint(); }).catch(() => {}); }, 4000);
+        return '<div class="ann-send">📨 Sending today\'s message… ' + r.sent + " of " + r.total + "</div>";
+      }
+      return '<div class="ann-send">✅ Today: sent to ' + r.sent + " customer" + (r.sent === 1 ? "" : "s") + (r.dish_name ? " · " + esc(r.dish_name) : "") + " · " + esc(dmWhen(r.at)) +
+        (r.failed ? "<small>" + r.failed + " couldn't get it (they blocked the bot)</small>" : "") + (r.stopped ? "<small>Stopped early: it was turned off.</small>" : "") + "</div>";
+    }
+    return "";
+  }
+  function dailyCard() {
+    if (!dmData) { api("/api/staff/daily", {}).then((r) => { dmData = r; lastSig = ""; paint(); }).catch((e) => toast(e.message)); return '<div class="card"><h3>⏰ Daily message</h3><div class="hint">Loading…</div></div>'; }
+    const cfg = dmData.daily;
+    if (!dmDraft) dmDraft = { on: cfg.on, time: cfg.time, days: cfg.days.slice(), text: cfg.text, dish: cfg.dish };
+    const D = dmDraft;
+    const opt = (v, label, cur) => '<option value="' + esc(v) + '"' + (v === cur ? " selected" : "") + ">" + esc(label) + "</option>";
+    const everyDay = dmDays(cfg.days);
+    return '<div class="card ann-edit"><div class="row-between"><div><h3 style="margin:0">⏰ Daily message</h3><div class="hint">A reminder in Telegram at the same time each day, with a photo of today\'s dish and an Order button.</div></div>' +
+        '<button class="toggle' + (D.on ? " on" : "") + '" data-dmon aria-pressed="' + !!D.on + '" aria-label="Daily message on or off"><i></i></button></div>' +
+      (cfg.on ? '<div class="ann-live"><b>🟢 On:</b> ' + esc(everyDay) + " at " + esc(cfg.time) + " to " + dmData.reach + " customer" + (dmData.reach === 1 ? "" : "s") +
+          (dmData.next ? '<div class="hint">Next: ' + esc(dmWhen(dmData.next)) + (dmData.today && cfg.dish !== "" ? " · " + esc(dmData.today) : "") + "</div>" : "") + dailyStatus() + "</div>"
+        : '<div class="ann-live off">⚪️ Off. Turn it on, pick a time, and save.' + dailyStatus() + "</div>") +
+      '<div class="grid2" style="margin-top:12px"><label>Send at<input class="field" type="time" id="dm-time" value="' + esc(D.time) + '"></label>' +
+        '<label>Dish<select class="field" id="dm-dish">' + opt("auto", "🔄 New dish daily", D.dish) + opt("", "No dish", D.dish) +
+          dmData.dishes.filter((x) => x.card || x.id === D.dish).map((x) => opt(x.id, x.name, D.dish)).join("") + "</select></label></div>" +
+      '<div class="hint" style="margin-top:10px">Days</div><div class="inv-row">' + DAYS.map((n, i) => '<button class="chip' + (D.days.includes(i) ? " on" : "") + '" data-dmday="' + i + '">' + n + "</button>").join("") + "</div>" +
+      '<label class="lbl">Message (optional)<textarea class="field" id="dm-text" maxlength="300" rows="3" placeholder="Made fresh today. Order in a tap and we\'ll bring it to you 🛵">' + esc(D.text) + "</textarea></label>" +
+      '<p class="hint" style="margin:6px 0 0">Leave it empty and each customer gets our ready text in their language (English, Amharic or Afaan Oromo). What you write is sent to everyone as you wrote it. It only goes out while the shop is open, and not on a day you already sent an offer. Customers can stop it with one tap.</p>' +
+      '<div class="row-gap" style="margin-top:14px"><button class="btn sm" style="flex:1" data-dmtest>📲 SEND ME A TEST</button><button class="btn sm" style="flex:1.2" data-dmsave>💾 SAVE <i>✓</i></button></div></div>';
+  }
+  function dmCollect() {
+    const v = (id) => { const el = document.getElementById(id); return el ? el.value : null; };
+    if (!dmDraft || v("dm-time") === null) return dmDraft;
+    Object.assign(dmDraft, { time: v("dm-time"), dish: v("dm-dish"), text: v("dm-text") });
+    return dmDraft;
   }
   function annCollect() {
     const v = (id) => { const el = document.getElementById(id); return el ? el.value : ""; };
@@ -757,8 +809,20 @@
     }
     if (t.hasAttribute("data-kfull")) { try { tg.requestFullscreen(); } catch (err) { /* not offered here */ } setTimeout(() => { lastSig = ""; paint(); }, 600); return; }
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
-    if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
+    if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; dmData = null; dmDraft = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
     if (d.filter) { filter = d.filter; lastSig = ""; paint(); haptic("light"); return; }
+    if (t.hasAttribute("data-dmon")) { dmCollect(); dmDraft.on = !dmDraft.on; lastSig = ""; paint(); haptic("light"); return; }
+    if (d.dmday != null) { dmCollect(); const i = Number(d.dmday); dmDraft.days = dmDraft.days.includes(i) ? dmDraft.days.filter((x) => x !== i) : dmDraft.days.concat(i).sort(); lastSig = ""; paint(); haptic("light"); return; }
+    if (t.hasAttribute("data-dmsave")) {
+      const D = dmCollect();
+      try { dmData = await api("/api/staff/daily", { save: D }); dmDraft = null; toast(D.on ? "⏰ Saved. It goes out at " + D.time + "." : "Saved. The daily message is off."); haptic("ok"); } catch (err) { toast(err.message); }
+      lastSig = ""; paint(); return;
+    }
+    if (t.hasAttribute("data-dmtest")) {
+      dmCollect();
+      try { dmData = await api("/api/staff/daily", { test: true, draft: { text: dmDraft.text, dish: dmDraft.dish } }); toast("📲 Sent to you in the bot chat. This is what customers get."); haptic("ok"); } catch (err) { toast(err.message); }
+      lastSig = ""; paint(); return;
+    }
     if (d.anntheme) { annCollect(); annDraft.theme = d.anntheme; annDraft.emoji = ""; lastSig = ""; paint(); haptic("light"); return; }
     if (t.hasAttribute("data-annnophoto")) { annCollect(); annDraft.image = ""; annDraft.preview = ""; lastSig = ""; paint(); return; }
     if (d.annpreview) {

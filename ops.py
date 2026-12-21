@@ -74,6 +74,9 @@ FEEDBACK_TAGS = {"on_time": "On time", "friendly": "Friendly", "careful": "Caref
 FEEDBACK_MAX = 500
 RIDER_REAPPLY = 7 * 86400   # a rejected rider can apply again after a week
 BROADCAST_GAP = 20 * 3600   # one offer message a day at most: more and people block the bot
+DAILY_DEFAULT = {"on": False, "time": "11:30", "days": [0, 1, 2, 3, 4, 5, 6], "text": "", "dish": "auto"}
+DAILY_WINDOW = 120           # minutes after the set time it may still go out (shop opening late, a restart)
+DAILY_AFTER_OFFER = 12 * 3600  # an offer message went out this recently: no daily message today
 
 
 ANN_THEMES = {"holiday": "🎉", "hot": "🔥", "new": "🍔", "info": "📢"}   # look of the pop-up -> its default emoji
@@ -352,6 +355,214 @@ class OpsMixin:
         except TelegramError:
             pass
         log.info("chat %s turned offers %s", q.from_user.id, "off" if off else "on")
+
+    # ---- the daily message: a reminder at a set time, with today's dish ----
+    @property
+    def daily(self) -> dict:
+        d = dict(DAILY_DEFAULT)
+        d.update(self._json_setting("daily", {}))
+        return d
+
+    @property
+    def daily_run(self) -> dict:
+        return self._json_setting("daily_run", {})
+
+    def save_daily(self, new: dict, by: int) -> dict:
+        d = self.daily
+        if "time" in new:
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(new["time"])):
+                raise ValueError("Pick a time like 11:30.")
+            d["time"] = str(new["time"])
+        if "days" in new:
+            try:
+                d["days"] = sorted({int(x) for x in new["days"] if 0 <= int(x) <= 6})
+            except (TypeError, ValueError):
+                raise ValueError("Pick the days again.") from None
+        if "text" in new:
+            d["text"] = str(new["text"] or "").strip()[:300]
+        if "dish" in new:
+            dish = str(new["dish"] or "")
+            if dish not in ("auto", "") and not self.menu.item(dish):
+                raise ValueError("That dish isn't on the menu any more.")
+            d["dish"] = dish
+        if "on" in new:
+            d["on"] = bool(new["on"])
+        if d["on"] and not d["days"]:
+            raise ValueError("Pick at least one day.")
+        d.update(by=by, updated=time.time())
+        self._save_json("daily", d)
+        log.info("daily message %s at %s by %s", "on" if d["on"] else "off", d["time"], by)
+        return d
+
+    def _local_day(self, ts: float) -> tuple[str, int, int]:
+        """(date, weekday with 0 = Monday, minutes since midnight) in the shop's time."""
+        lt = R.local(ts, self.cfg.tz_offset_hours)
+        return time.strftime("%Y-%m-%d", lt), lt.tm_wday, lt.tm_hour * 60 + lt.tm_min
+
+    def _has_card(self, item) -> bool:
+        from cards import photo_key
+        return bool(item.photo) and (self.cards.cutouts / f"{photo_key(item.photo)}.webp").exists()
+
+    def daily_dish(self, day: str | None = None, d: dict | None = None):
+        """Today's dish: the one the owner picked, or a different dish each day (one with a photo card)."""
+        d, m, gone = d or self.daily, self.menu, self.sold_out
+        if d["dish"] == "":
+            return None
+        if d["dish"] != "auto":
+            it = m.item(d["dish"])
+            if it and it.id not in gone:
+                return it
+        import hashlib
+        pool = sorted((i for c in m.categories for i in c.items if i.id not in gone and self._has_card(i)),
+                      key=lambda i: hashlib.sha1(i.id.encode()).hexdigest())   # mixed up, but the same every day
+        if not pool:
+            return None
+        import datetime
+        day = day or self._local_day(time.time())[0]
+        try:
+            n = datetime.date.fromisoformat(day).toordinal()
+        except ValueError:
+            n = 0
+        return pool[n % len(pool)]   # tomorrow is the next dish in the list
+
+    def daily_message(self, lang: str, item, d: dict | None = None) -> tuple[str, Kb]:
+        d, m = d or self.daily, self.menu
+        if item:
+            price = min([v.price for v in item.variants] or [item.price])
+            text = tr(lang, "daily_pick", name=escape(item.name), price=m.money(price))
+        else:
+            text = tr(lang, "daily_title")
+        text += "\n\n" + (escape(d["text"]) if d["text"] else tr(lang, "daily_line"))
+        rows = []
+        if self.cfg.webapp_url:
+            url = self.cfg.webapp_url + (f"#dish-{item.id}" if item else "")
+            rows.append([Btn(tr(lang, "daily_order"), web_app=WebAppInfo(url))])
+        rows.append([Btn(tr(lang, "offer_stop"), callback_data="of:off")])
+        return text, Kb(rows)
+
+    def daily_next(self, now: float | None = None) -> float | None:
+        """When the next daily message goes out (or None when it's off)."""
+        d = self.daily
+        if not d["on"] or not d["days"]:
+            return None
+        now = now or time.time()
+        day, _, _ = self._local_day(now)
+        sent_today = self.daily_run.get("date") == day
+        hh, mm = map(int, d["time"].split(":"))
+        tz = self.cfg.tz_offset_hours * 3600
+        midnight = (now + tz) // 86400 * 86400 - tz
+        for k in range(8):
+            at = midnight + k * 86400 + hh * 3600 + mm * 60
+            if self._local_day(at)[1] in d["days"] and at + DAILY_WINDOW * 60 > now and not (k == 0 and sent_today):
+                return max(at, now)
+        return None
+
+    async def daily_tick(self, *_args, now: float | None = None) -> None:
+        """Every minute: send today's message once it's time (and the shop is taking orders)."""
+        task = getattr(self, "_daily_task", None)
+        if task and not task.done():
+            return
+        d, run, now = self.daily, self.daily_run, now or time.time()
+        day, wday, mins = self._local_day(now)
+        if run.get("date") == day and not run.get("done") and not run.get("skipped"):
+            self._daily_task = self.app.create_task(self.run_daily(), name="daily")   # carry on after a restart
+            return
+        if not d["on"] or run.get("date") == day or wday not in d["days"]:
+            return
+        start = int(d["time"][:2]) * 60 + int(d["time"][3:])
+        if not start <= mins < start + DAILY_WINDOW:
+            return
+        if not self.accepting(now):   # closed right now: try again next minute, inside the window
+            return
+        b = self.broadcast_info
+        if b and now - b.get("at", 0) < DAILY_AFTER_OFFER:   # one message a day is plenty
+            self._save_json("daily_run", {"date": day, "skipped": "offer", "at": now, "done": True})
+            log.info("daily message skipped: an offer message went out today")
+            return
+        item = self.daily_dish(day)
+        self._save_json("daily_run", {"date": day, "at": now, "touched": now, "total": self.offer_reach(),
+                                      "sent": 0, "failed": 0, "after": 0, "done": False,
+                                      "dish": item.id if item else "", "dish_name": item.name if item else ""})
+        log.info("daily message started for %s customers", self.offer_reach())
+        self._daily_task = self.app.create_task(self.run_daily(), name="daily")
+
+    async def _send_offer(self, chat_id: int, text: str, kb: Kb, photo, cache: dict) -> None:
+        from bot import tg_retry
+        if photo:
+            src = cache.get("id")
+            if src is None:
+                with open(photo, "rb") as f:
+                    m = await tg_retry(self.app.bot.send_photo, chat_id, f.read(), caption=text, reply_markup=kb)
+                cache["id"] = m.photo[-1].file_id if m and m.photo else None
+                return
+            await tg_retry(self.app.bot.send_photo, chat_id, src, caption=text, reply_markup=kb)
+        else:
+            await tg_retry(self.app.bot.send_message, chat_id, text, reply_markup=kb)
+
+    async def run_daily(self) -> None:
+        import asyncio
+        from telegram.error import Forbidden
+        info = self.daily_run
+        if not info or info.get("done"):
+            return
+        item = self.menu.item(info.get("dish") or "") if info.get("dish") else None
+        photo = await asyncio.to_thread(self.cards.card_for, self.menu, item) if item else ""
+        cache: dict = {}
+        blocked = self.blocked
+        while True:
+            chats = self.store.offer_chats(info["after"], 100)
+            if not chats:
+                break
+            for user_id, chat_id, lang in chats:
+                info["after"] = user_id
+                if str(user_id) in blocked:
+                    continue
+                text, kb = self.daily_message(lang_of(lang) if lang else "en", item)
+                try:
+                    await self._send_offer(chat_id, text, kb, photo, cache)
+                    info["sent"] += 1
+                except Forbidden:
+                    info["failed"] += 1
+                except (TelegramError, OSError) as e:
+                    info["failed"] += 1
+                    log.warning("daily message to chat %s failed: %s", chat_id, e)
+            info["touched"] = time.time()
+            self._save_json("daily_run", info)
+            if not self.daily["on"]:   # turned off halfway: stop
+                info["stopped"] = True
+                break
+        info.update(done=True, touched=time.time())
+        self._save_json("daily_run", info)
+        log.info("daily message done: %s sent, %s failed", info["sent"], info["failed"])
+
+    def daily_draft(self, new: dict) -> dict:
+        """The settings with unsaved changes from the form, checked like a save (for a test)."""
+        d = self.daily
+        dish = str(new.get("dish", d["dish"]) or "")
+        d.update(text=str(new.get("text", d["text"]) or "").strip()[:300],
+                 dish=dish if dish in ("auto", "") or self.menu.item(dish) else "auto")
+        return d
+
+    async def send_daily_test(self, user_id: int, draft: dict | None = None) -> None:
+        """The daily message as it will look today, sent only to the person asking."""
+        import asyncio
+        d = self.daily_draft(draft or {})
+        item = self.daily_dish(d=d)
+        photo = await asyncio.to_thread(self.cards.card_for, self.menu, item) if item else ""
+        text, kb = self.daily_message(self.lang_for(user_id), item, d)
+        await self._send_offer(user_id, text, kb, photo, {})
+
+    def daily_json(self) -> dict:
+        d, run = self.daily, self.daily_run
+        item = self.daily_dish()
+        nxt = self.daily_next()
+        return {"daily": {k: d[k] for k in ("on", "time", "days", "text", "dish")},
+                "run": {k: run.get(k) for k in ("date", "at", "total", "sent", "failed", "done", "skipped",
+                                                "dish_name", "stopped")} if run else None,
+                "today": item.name if item else "", "next": nxt, "reach": self.offer_reach(),
+                "tz": self.cfg.tz_offset_hours,
+                "dishes": [{"id": i.id, "name": i.name, "card": self._has_card(i)}
+                           for c in self.menu.categories for i in c.items]}
 
     @property
     def blocked(self) -> dict:

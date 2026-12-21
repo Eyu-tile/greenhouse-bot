@@ -1549,6 +1549,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             if self.resume_broadcast():   # a restart in the middle of sending an offer: carry on
                 app.job_queue.run_once(self.run_broadcast, when=15, name="resume-broadcast")
             app.job_queue.run_repeating(self.watchdog, interval=60, first=20, name="watchdog")
+            app.job_queue.run_repeating(self.daily_tick, interval=60, first=30, name="daily-message")
             if hasattr(self.store.conn, "refresh"):   # Turso with a copy in memory: check it against Turso now and then
                 app.job_queue.run_repeating(self.refresh_db_copy, interval=DB_REFRESH, first=DB_REFRESH,
                                             name="db-copy")

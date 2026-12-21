@@ -849,6 +849,26 @@ def routes(app) -> list:
                              "codes": sorted(bot.promos), "categories": [{"id": c.id, "name": c.name, "emoji": c.emoji}
                                                                         for c in bot.menu.categories]})
 
+    async def daily(request: Request):
+        """The daily message to customers: owners and admins read it, change it with `save`, try it with `test`."""
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        if body.get("save") is not None:
+            try:
+                bot.save_daily(dict(body["save"]), user["id"])
+            except (ValueError, TypeError) as e:
+                return JSONResponse({"error": str(e)}, 400)
+        if body.get("test"):
+            try:
+                draft = body.get("draft") if isinstance(body.get("draft"), dict) else None
+                await bot.send_daily_test(user["id"], draft)
+            except Exception as e:  # noqa: BLE001 - shown to the manager
+                log.warning("daily test to %s failed: %s", user["id"], type(e).__name__)
+                return JSONResponse({"error": "Couldn't send it to you. Open the bot chat, press Start, and try "
+                                              "again."}, 400)
+        return JSONResponse(bot.daily_json())
+
     shown = {}   # the pop-up's picture, decoded once per announcement (not on every request)
 
     async def banner(request: Request):
@@ -1079,6 +1099,7 @@ def routes(app) -> list:
         r("/api/staff/rules", rules_, post),
         r("/api/staff/promos", promos, post),
         r("/api/staff/announcement", announcement, post),
+        r("/api/staff/daily", daily, post),
         r("/api/staff/block", block, post),
         r("/api/staff/cash", cash, post),
         r("/api/staff/report", report, post),
