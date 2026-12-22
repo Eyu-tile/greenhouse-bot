@@ -30,6 +30,8 @@ from telegram.error import BadRequest, TelegramError
 import db
 import screens
 from db import Order
+from i18n import tr
+from watch import ANY_ORDER
 from i18n_extra import t
 
 log = logging.getLogger("greenhouse-bot")
@@ -51,6 +53,28 @@ ACTIONS = {
     "cancel": ({db.NEW}, db.CANCELLED, ("customer",)),
 }
 # the old staff-group button names
+# why an order was rejected: quick picks (translated for the customer) or the admin's own words
+REJECT_REASONS = ("pay_none", "pay_amount", "receipt_bad", "sold_out", "too_far", "busy", "closing")
+REJECT_REASON_MAX = 200
+
+
+def clean_reject_reason(raw) -> str:
+    """'rr:<key>' for a preset, the admin's words (one line, trimmed), or ''."""
+    if not isinstance(raw, str):
+        return ""
+    raw = raw.strip()
+    if raw.startswith("rr:"):
+        return raw if raw[3:] in REJECT_REASONS else ""
+    return re.sub(r"\s+", " ", raw)[:REJECT_REASON_MAX]
+
+
+def reject_reason_text(reason: str, lang: str = "en") -> str:
+    """The reason as the customer (or the team, in English) reads it. Plain text: escape it for HTML."""
+    if reason.startswith("rr:"):
+        return tr(lang, "rr_" + reason[3:]) if reason[3:] in REJECT_REASONS else ""
+    return reason
+
+
 GROUP_ACTIONS = {"acc": "accept", "rej": "reject", "ready": "ready", "out": "out", "done": "done"}
 MAX_CODE_FAILS = 5        # wrong handover codes before the delivery is locked for the rider
 ROLE_CACHE_SECONDS = 30
@@ -147,6 +171,13 @@ class StaffMixin:
     def forget_roles(self) -> None:
         """Call after anyone joins, leaves or changes role."""
         self.__dict__.pop("_roles", None)
+
+    def _order_changed(self, user_id: int | None) -> None:
+        """An order was saved (by anyone, anywhere): fresh boards, and wake the apps that wait for it."""
+        self.forget_board()
+        watch = self.__dict__.get("watch")
+        if watch is not None:
+            watch.changed(ANY_ORDER, *((user_id,) if user_id else ()))
 
     def forget_board(self) -> None:
         """Call after an order changes, so the next board shows it."""
@@ -258,7 +289,8 @@ class StaffMixin:
     # the one place an order changes
     # =========================================================================
     async def change_order(self, order_id: int, action: str, actor: dict, *, eta: int | None = None,
-                           rider_id: int | None = None, from_group: bool = False, code: str | None = None) -> Order:
+                           rider_id: int | None = None, from_group: bool = False, code: str | None = None,
+                           reason: str | None = None) -> Order:
         """Apply a staff action and tell everyone who needs to know. Raises ActionError."""
         role = actor.get("role")
         lang = self.lang_for(actor["id"]) if role == "customer" else "en"
@@ -288,6 +320,8 @@ class StaffMixin:
             fields["accepted_at"] = now
             if o.payment.startswith("transfer"):
                 fields["paid"] = 1  # accepting a transfer order means the receipt was checked
+        elif action == "reject":
+            fields["reject_reason"] = clean_reject_reason(reason)
         elif action == "ready":
             fields["ready_at"] = now
         elif action == "out":
@@ -764,7 +798,8 @@ class StaffMixin:
         out.update(customer=o.customer_name, user_id=o.user_id, address=o.address, phone=o.phone,
                    total=o.total, delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid,
                    has_receipt=bool(o.receipt_file), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
-                   rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked)
+                   rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked,
+                   reject_reason=reject_reason_text(o.reject_reason))
         if role in MANAGERS:
             out["drop_code"] = o.drop_code
         return out
@@ -873,6 +908,8 @@ class StaffMixin:
             j.update(total=o.total, payment=o.payment, paid=o.paid, lat=o.lat, lon=o.lon, discount=o.discount,
                      delivery_fee=o.delivery_fee, rider_rating=o.rider_rating, feedback=o.feedback,
                      can_cancel=o.status == db.NEW,
+                     reject_reason=reject_reason_text(o.reject_reason, self.lang_for(user_id))
+                     if o.status == db.REJECTED else "",
                      drop_code=o.drop_code if o.status in db.ACTIVE_STATUSES else "")
             shop = self.shop_location
             j["shop"] = {"lat": shop[0], "lon": shop[1]} if shop else None

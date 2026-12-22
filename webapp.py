@@ -33,6 +33,7 @@ from urllib.parse import parse_qsl
 
 import db
 from cards import photo_key
+from watch import ANY_ORDER, MAX_WAIT
 from i18n_extra import t
 from menu import slug
 
@@ -290,6 +291,14 @@ def _kind(path: str) -> str:
             "/api/rider/apply": "upload"}.get(path, "default")
 
 
+def _wait_of(body: dict) -> float:
+    """How long an app is willing to wait for a change (0: answer now)."""
+    w = body.get("wait") if isinstance(body, dict) else None
+    if isinstance(w, bool) or not isinstance(w, (int, float)) or w != w:
+        return 0.0
+    return max(0.0, min(float(w), MAX_WAIT))
+
+
 def decode_upload(value) -> tuple[bytes, str] | None:
     """A file sent by the app as a data: URL (or bare base64) -> (bytes, "photo" | "pdf"), or None if it
     isn't a JPEG, PNG, WebP or PDF under MAX_FILE. The bytes are checked, not the name the phone gave it."""
@@ -347,7 +356,8 @@ class Guard:
         try:
             await self.app(scope, receive, send_with_headers)
         finally:
-            took = time.monotonic() - start
+            # a long poll waits on purpose: only the time spent working counts
+            took = time.monotonic() - start - (scope.get("state") or {}).get("waited", 0.0)
             if took > SLOW_REQUEST:
                 log.warning("slow request: %s %s -> %s in %d ms", scope.get("method"), scope.get("path"),
                             status[0], took * 1000)
@@ -522,11 +532,21 @@ def routes(app) -> list:
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
 
+    async def _waiting(request: Request, key: int, body: dict) -> None:
+        """Hold a long poll; note how long, so the slow-request log leaves the waiting out."""
+        t0 = time.monotonic()
+        await bot.watch.wait(key, body.get("since"), _wait_of(body))
+        request.state.waited = time.monotonic() - t0
+
     async def my_orders(request: Request):
-        user, _ = await _user(request)
+        """The customer's recent orders. With since + wait: held until one of them changes (long poll)."""
+        user, body = await _user(request)
         if not user:
             return _no_user()
-        return JSONResponse({"orders": bot.customer_orders(user["id"])})
+        uid = user["id"]
+        await _waiting(request, uid, body)
+        v = bot.watch.version(uid)   # read before the orders: a change in between only means one more poll
+        return JSONResponse({"orders": await asyncio.to_thread(bot.customer_orders, uid), "v": v})
 
     async def _staff(request: Request, *roles: str):
         """(user, role, body) for a team member, or a JSON error response."""
@@ -539,8 +559,13 @@ def routes(app) -> list:
         return user, role, body, None
 
     async def board(request: Request):
-        user, role, _, err = await _staff(request)
-        return err or JSONResponse(bot.board(user["id"], role))
+        """The team's board. With since + wait: held until an order changes, or `wait` seconds pass."""
+        user, role, body, err = await _staff(request)
+        if err:
+            return err
+        await _waiting(request, ANY_ORDER, body)
+        v = bot.watch.version(ANY_ORDER)
+        return JSONResponse({**bot.board(user["id"], role), "v": v})
 
     async def action(request: Request):
         user, role, body, err = await _staff(request)
@@ -554,7 +579,7 @@ def routes(app) -> list:
         code = str(code)[:12] if isinstance(code, (str, int)) and not isinstance(code, bool) else None
         try:
             o = await bot.change_order(order_id, str(body.get("action", "")), actor, eta=eta, rider_id=rider,
-                                       code=code or None)
+                                       code=code or None, reason=body.get("reason"))
         except ActionError as e:
             return JSONResponse({"error": str(e), "board": bot.board(user["id"], role)}, 409)
         return JSONResponse({"ok": True, "order": bot.order_json(o, role, user["id"]),

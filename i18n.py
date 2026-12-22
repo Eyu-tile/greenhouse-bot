@@ -67,6 +67,46 @@ T = {
         "am": "😔 ይቅርታ፣ ትዕዛዝ <b>{code}</b> አሁን መቀበል አልቻልንም።{refund} እባክዎ በ{phone} ይደውሉልን።",
         "om": "😔 Dhiifama, ajaja <b>{code}</b> amma fudhachuu hin dandeenye.{refund} Maaloo {phone} irratti nu bilbilaa.",
     },
+    "reject_reason": {
+        "en": "\n\n📝 <b>Reason:</b> {reason}",
+        "am": "\n\n📝 <b>ምክንያት፦</b> {reason}",
+        "om": "\n\n📝 <b>Sababa:</b> {reason}",
+    },
+    "rr_pay_none": {
+        "en": "We couldn't find your payment.",
+        "am": "ክፍያዎን ማግኘት አልቻልንም።",
+        "om": "Kaffaltii keessan argachuu hin dandeenye.",
+    },
+    "rr_pay_amount": {
+        "en": "The amount paid doesn't match the order total.",
+        "am": "የተከፈለው መጠን ከትዕዛዙ ድምር ጋር አይመሳሰልም።",
+        "om": "Maallaqni kaffalame waliigala ajajaa wajjin wal hin simu.",
+    },
+    "rr_receipt_bad": {
+        "en": "The receipt isn't clear or isn't a payment receipt.",
+        "am": "ደረሰኙ ግልጽ አይደለም ወይም የክፍያ ደረሰኝ አይደለም።",
+        "om": "Nagaheen ifa miti ykn nagahee kaffaltii miti.",
+    },
+    "rr_sold_out": {
+        "en": "Something in your order is sold out.",
+        "am": "በትዕዛዝዎ ውስጥ ያለ ምግብ አልቋል።",
+        "om": "Wanti ajaja keessan keessa jiru dhumeera.",
+    },
+    "rr_too_far": {
+        "en": "We can't deliver to your area right now.",
+        "am": "አሁን ወደ አካባቢዎ ማድረስ አንችልም።",
+        "om": "Amma naannoo keessanitti geessuu hin dandeenyu.",
+    },
+    "rr_busy": {
+        "en": "We're too busy to take new orders right now.",
+        "am": "አሁን በጣም ስራ ስለበዛብን አዲስ ትዕዛዝ መቀበል አንችልም።",
+        "om": "Amma hojiin nu baay'ateera, ajaja haaraa fudhachuu hin dandeenyu.",
+    },
+    "rr_closing": {
+        "en": "We're closing soon.",
+        "am": "በቅርቡ እንዘጋለን።",
+        "om": "Yeroo dhiyootti cufna.",
+    },
     "refund": {
         "en": " Your payment will be refunded.",
         "am": " ክፍያዎ ይመለስልዎታል።",

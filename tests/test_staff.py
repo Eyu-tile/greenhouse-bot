@@ -238,3 +238,85 @@ async def test_an_invite_opened_in_the_app_joins_and_opens_the_dashboard(tmp_pat
         # a customer who opens the staff link just gets the shop (it used to loop)
         await h.say("/start staff", user=CUSTOMER)
         assert "dashboard" not in h.all_text(CUSTOMER["id"]).lower()
+
+
+async def test_reject_with_a_reason_reaches_the_customer(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        bot = h.app.bot_data["restaurant_bot"]
+        # a preset: translated for the customer, shown on the board in English
+        await api.ok("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
+        o = bot.store.latest_order(CUSTOMER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="reject", reason="rr:sold_out")
+        assert bot.store.get_order(o.id).reject_reason == "rr:sold_out"
+        assert "Reason:</b> Something in your order is sold out." in h.all_text()
+        mine = (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]
+        assert mine["status"] == "rejected" and mine["reject_reason"] == "Something in your order is sold out."
+        board = await api.ok("/api/staff/board", ADMIN)
+        assert board["orders"][0]["reject_reason"] == "Something in your order is sold out."
+        # their own words: one line, trimmed, escaped in the message
+        await api.ok("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
+        o = bot.store.latest_order(CUSTOMER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="reject", reason="  The <grill>\n is down " + "x" * 300)
+        saved = bot.store.get_order(o.id).reject_reason
+        assert saved.startswith("The <grill> is down") and len(saved) == 200
+        assert "The &lt;grill&gt; is down" in h.all_text()
+        # an unknown preset is dropped, and no reason at all still works (the group's quick button)
+        await api.ok("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
+        o = bot.store.latest_order(CUSTOMER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="reject", reason="rr:nope")
+        assert bot.store.get_order(o.id).reject_reason == ""
+
+
+async def test_waiting_apps_hear_about_an_order_change_at_once(tmp_path):
+    import asyncio
+    import time as _t
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        await api.ok("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
+        bot = h.app.bot_data["restaurant_bot"]
+        o = bot.store.latest_order(CUSTOMER["id"])
+        first = await api.ok("/api/my-orders", CUSTOMER)
+        board = await api.ok("/api/staff/board", ADMIN)
+        assert isinstance(first["v"], int) and isinstance(board["v"], int)
+        # nothing changes: the server holds the request for `wait` seconds, then answers
+        t0 = _t.monotonic()
+        same = await api.ok("/api/my-orders", CUSTOMER, since=first["v"], wait=0.3)
+        assert _t.monotonic() - t0 >= 0.25 and same["v"] == first["v"]
+        # an old version: answered at once
+        t0 = _t.monotonic()
+        await api.ok("/api/my-orders", CUSTOMER, since=first["v"] - 1, wait=20)
+        assert _t.monotonic() - t0 < 1
+        # the cashier accepts: the waiting customer and the waiting board answer right away
+        cust = asyncio.create_task(api.ok("/api/my-orders", CUSTOMER, since=first["v"], wait=20))
+        team = asyncio.create_task(api.ok("/api/staff/board", COOK, since=board["v"], wait=20))
+        await asyncio.sleep(0.2)
+        assert not cust.done() and not team.done()
+        t0 = _t.monotonic()
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
+        got, kb = await asyncio.wait_for(asyncio.gather(cust, team), 3)
+        assert _t.monotonic() - t0 < 2
+        assert got["orders"][0]["status"] == "accepted" and got["v"] > first["v"]
+        assert any(x["id"] == o.id and x["status"] == "accepted" for x in kb["orders"]) and kb["v"] > board["v"]
+        # someone else's order doesn't wake this customer
+        other = {"id": 4242, "is_bot": False, "first_name": "Other"}
+        mine = asyncio.create_task(api.ok("/api/my-orders", CUSTOMER, since=got["v"], wait=0.5))
+        await asyncio.sleep(0.1)
+        bot._order_changed(other["id"])
+        await asyncio.sleep(0.1)
+        assert not mine.done()
+        assert (await mine)["v"] == got["v"]
+        # a silly wait is capped, not trusted
+        from webapp import _wait_of
+        assert _wait_of({"wait": 10_000}) == 25.0 and _wait_of({"wait": "5"}) == 0 and _wait_of({"wait": True}) == 0
+
+
+async def test_a_long_poll_is_not_logged_as_a_slow_request(tmp_path, caplog, monkeypatch):
+    import logging
+    import webapp
+    monkeypatch.setattr(webapp, "SLOW_REQUEST", 0.2)
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        first = await api.ok("/api/my-orders", CUSTOMER)
+        with caplog.at_level(logging.WARNING, logger="greenhouse-bot"):
+            await api.ok("/api/my-orders", CUSTOMER, since=first["v"], wait=0.5)
+        assert "slow request" not in caplog.text

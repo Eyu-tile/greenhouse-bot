@@ -43,7 +43,8 @@
   let hist = null;                        // past orders, loaded when that page opens
   let quote = null, quoteKey = "", quoteSeq = 0;
   let payTimer = null;
-  let liveTimer = null, liveBusy = false, liveSeq = 0, liveGen = 0, liveAt = 0, liveSig = "", trackSig = "";
+  let liveTimer = null, liveSeq = 0, liveGen = 0, liveAt = 0, liveSig = "", trackSig = "";
+  let liveV = null, liveCtl = null, liveLoop = 0;   // the server's version of our orders; the waiting request
   let histErr = false;
   let orderErr = null;                    // { msg, sig }: shown until the order details change
   let offline = false;                    // showing the cached menu
@@ -246,9 +247,10 @@
   // ---------------- API ----------------
   // Every call has a time limit. A dropped or slow connection becomes one translated message
   // (e.net = true: we don't know whether the server got it), never a raw "Failed to fetch".
-  async function api(path, body, ms) {
+  async function api(path, body, ms, stop) {
     const ctl = window.AbortController ? new AbortController() : null;
     const timer = ctl && setTimeout(() => ctl.abort(), ms || (path === "/api/order" ? 30000 : 15000));
+    if (ctl && stop) { if (stop.aborted) ctl.abort(); else stop.addEventListener("abort", () => ctl.abort()); }   // a newer look replaces this one
     let res, data;
     try {
       const opts = body ? { method: "POST", headers: { "Content-Type": "application/json", "X-Init-Data": initData }, body: JSON.stringify(Object.assign({ initData }, body)) } : {};
@@ -437,24 +439,46 @@
     if (o.status === "out_for_delivery") return t("hint_rider_way", { name: o.rider_name || t("your_rider_n") });
     return "";
   }
-  // The tracker poll: one request at a time, a fresh timer after each answer, nothing while the app is hidden.
+  // The tracker: the app asks "anything new since version v?" and the server answers the moment an order
+  // changes (or after `wait` seconds). One request at a time: a newer look stops the waiting one.
   // An answer that left before the customer's last action (cancel, rating) is thrown away.
-  async function loadLive() {
-    if (!initData || liveBusy) return;
-    liveBusy = true;
+  async function loadLive(wait) {
+    if (!initData) return "err";
+    if (liveCtl) liveCtl.abort();
+    const ctl = window.AbortController ? new AbortController() : null;
+    liveCtl = ctl;
     const seq = ++liveSeq, gen = liveGen;
     let r = null;
-    try { r = await api("/api/my-orders", {}); } catch (e) { r = null; }
-    liveBusy = false;
-    if (!r && view === "track" && !trackSig && seq === liveSeq) {   // offline: show what we have rather than "Loading…" forever
+    try { r = await api("/api/my-orders", wait && liveV != null ? { since: liveV, wait } : {}, wait ? (wait + 15) * 1000 : 15000, ctl && ctl.signal); } catch (e) { r = null; }
+    if (liveCtl === ctl) liveCtl = null;
+    if (seq !== liveSeq) return "old";   // a newer look took over
+    if (!r && view === "track" && !trackSig) {   // offline: show what we have rather than "Loading…" forever
       if (live.length) renderTrack(true);
       else { const em = $(".page .empty"); if (em) em.textContent = t("net_err"); }
     }
-    if (!r || seq !== liveSeq || gen !== liveGen) return;
+    if (!r) return "err";
+    if (gen !== liveGen) return "old";
+    if (r.v != null) liveV = r.v;
     setLive(r.orders || []);
+    return "ok";
+  }
+  // the last orders, kept on the phone: the tracking strip shows the moment the app opens
+  const LIVE_KEY = "gh_live_" + ((tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) || "");
+  function cacheLive() {
+    try {
+      const keep = live.filter((o) => !CLOSED.includes(o.status)).map((o) => ({ id: o.id, code: o.code, status: o.status, fulfillment: o.fulfillment,
+        scheduled_for: o.scheduled_for, eta: o.eta, accepted: o.accepted, rider_name: o.rider_name }));
+      if (keep.length) store.set(LIVE_KEY, JSON.stringify({ at: Date.now(), orders: keep })); else store.remove(LIVE_KEY);
+    } catch (e) {}
+  }
+  function cachedLive() {
+    try {
+      const c = JSON.parse(store.get(LIVE_KEY) || "null");
+      return c && Array.isArray(c.orders) && Date.now() - c.at < 6 * 3600000 ? c.orders : [];
+    } catch (e) { return []; }
   }
   function setLive(orders) {
-    live = orders; liveAt = Date.now();
+    live = orders; liveAt = Date.now(); cacheLive();
     const sig = JSON.stringify(live);
     const changed = sig !== liveSig; liveSig = sig;
     if (view === "track") { if (changed || trackSig !== sig) renderTrack(); }
@@ -464,15 +488,21 @@
       else if (fresh_) { const notes = document.querySelectorAll("#app > .closed"); const top = notes[notes.length - 1] || $(".top"); top && top.insertAdjacentHTML("afterend", fresh_); }
     }
   }
-  function schedLive() {
+  // the loop: one waiting request after another while the tracker or the menu is on screen
+  function schedLive(delay) {
     clearTimeout(liveTimer);
     if (!initData) return;
+    const my = ++liveLoop;
     liveTimer = setTimeout(async () => {
-      if (!document.hidden && (view === "track" || view === "menu")) await loadLive();
-      schedLive();
-    }, view === "track" ? 5000 : 30000);
+      if (my !== liveLoop) return;
+      if (document.hidden || (view !== "track" && view !== "menu")) return schedLive(5000);
+      // the rider's dot on the map moves on its own: then a fresh look every 5 s at the latest
+      const res = await loadLive(view === "track" && live.some((o) => o.status === "out_for_delivery") ? 5 : 25);
+      if (my === liveLoop) schedLive(res === "err" ? 5000 : 250);
+    }, delay == null ? 250 : delay);
   }
-  function kickLive() { clearTimeout(liveTimer); loadLive().finally(schedLive); }
+  function kickLive() { liveLoop++; clearTimeout(liveTimer); loadLive().finally(() => schedLive()); }
+  function stopLive() { liveLoop++; clearTimeout(liveTimer); if (liveCtl) liveCtl.abort(); }
   function stars(kind, id, value) {
     return '<div class="stars" role="group">' + [1, 2, 3, 4, 5].map((n) => '<button data-rate="' + kind + '" data-id="' + id + '" data-n="' + n + '" aria-label="' + T("star_n", { n }) + '" aria-pressed="' + (value && n <= value ? "true" : "false") + '" class="' + (value && n <= value ? "on" : "") + '"' + (value ? " disabled" : "") + ">★</button>").join("") + "</div>";
   }
@@ -493,7 +523,8 @@
     const times = { new: o.created, accepted: o.accepted, ready: o.ready, out_for_delivery: o.out, delivered: o.done };
     const stopped = o.status === "rejected" || o.status === "cancelled";
     const refund = o.paid || (o.payment || "").startsWith("transfer");
-    const stepper = stopped ? '<div class="card"><p style="margin:0">' + (o.status === "cancelled" ? T("cancelled_msg") : T("rejected_msg")) + " " + (refund ? T("refund") + " " : "") + (o.status === "rejected" ? T("call_us") : "") + "</p></div>" :
+    const stepper = stopped ? '<div class="card"><p style="margin:0">' + (o.status === "cancelled" ? T("cancelled_msg") : T("rejected_msg")) + " " + (refund ? T("refund") + " " : "") + (o.status === "rejected" ? T("call_us") : "") + "</p>" +
+      (o.status === "rejected" && o.reject_reason ? '<p class="reject-why"><b>📝 ' + T("reason_l") + ":</b> " + esc(o.reject_reason) + "</p>" : "") + "</div>" :
       '<div class="card steps">' + steps.map((st, n) => '<div class="step' + (n < at ? " past" : n === at ? " now" : "") + '"><i></i><div><b>' + esc(names[st]) + "</b>" +
         (times[st] && n <= at ? "<small>" + clock(times[st]) + "</small>" : n === at + 1 && st === "ready" && o.eta && o.accepted ? "<small>" + T("around", { t: clock(o.accepted + o.eta * 60) }) + "</small>" : "") + "</div></div>").join("") + "</div>";
     const out = o.status === "out_for_delivery";
@@ -1319,7 +1350,7 @@
     if (v !== "chapa") { clearInterval(payTimer); payTimer = null; }
     if (was === "track" && v !== "track") { dropMaps(""); trackSig = ""; }
     if (window.GHStaff) window.GHStaff.stop();
-    if (v === "staff" && window.GHStaff) { clearTimeout(liveTimer); window.GHStaff.open(me.role); syncBack(); return; }
+    if (v === "staff" && window.GHStaff) { stopLive(); window.GHStaff.open(me.role); syncBack(); return; }
     if (v === "track") { renderTrack(); kickLive(); }
     else if (v === "cart") renderCart();
     else if (v === "history") renderHistory();
@@ -1530,6 +1561,8 @@
     document.documentElement.lang = lang;
     initTelegram();
     const meNow = initData ? refreshMe() : null;   // asked for at once, alongside drawing the menu
+    if (initData && !live.length) live = cachedLive();   // the tracking strip right away; the server corrects it
+    const liveNow = initData ? loadLive() : null;       // and the fresh orders, at the same time
     if (!(await loadMenu())) return;
     const gone = pruneCart(items);   // dishes that left the menu
     if (gone.length) toast(t("menu_changed", { list: gone.join(", ") }));
@@ -1567,7 +1600,7 @@
     else if (route === "track") go("track");
     else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });
     else if (view === "menu") renderMenu();
-    kickLive();
+    if (liveNow) liveNow.finally(() => schedLive()); else kickLive();
     if (dish && view === "menu") return openSheet(dish);   // straight to today's dish
     if (!maybeAskRating(route === "rate") && route !== "track") setTimeout(() => showAnnouncement(), 900);
   }

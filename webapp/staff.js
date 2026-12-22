@@ -26,6 +26,7 @@
   let lastNew = -1;
   let busy = false;          // an action is on its way: polls wait
   let reqSeq = 0, inFlight = false, actGen = 0;   // polls: one at a time, answers older than the last action are dropped
+  let boardV = null, boardCtl = null;              // the server's version of the orders; the request waiting on it
   let offline = false;       // the last poll failed: keep the old board and say so
   let receiptUrl = "";       // object URL of the receipt on screen (freed when the next one opens)
   const store = G.store;
@@ -102,24 +103,32 @@
   }
 
   // ---------------- server ----------------
-  async function refresh(force) {
-    if ((busy || inFlight) && !force) return;
+  // `wait` (seconds): the server holds the request until an order changes, so a new order or a status
+  // change shows at once; the rest (map, riders, shop) still refreshes every `wait` seconds.
+  async function refresh(force, wait) {
+    if ((busy || inFlight) && !force) return "skip";
+    if (boardCtl) boardCtl.abort();   // a forced look replaces the waiting one
+    const ctl = window.AbortController ? new AbortController() : null;
+    boardCtl = ctl;
     const seq = ++reqSeq, gen = actGen;
     inFlight = true;
     let nb;
     try {
-      nb = await api("/api/staff/board", {});
+      nb = await api("/api/staff/board", wait && boardV != null ? { since: boardV, wait } : {}, wait ? (wait + 15) * 1000 : 15000, ctl && ctl.signal);
     } catch (e) {
+      if (boardCtl === ctl) boardCtl = null;
       if (seq === reqSeq) inFlight = false;
-      if (seq !== reqSeq || gen !== actGen) return;
+      if (seq !== reqSeq || gen !== actGen) return "old";
       // keep the last board on screen, say we're offline, and repaint fully once it works again
       lastSig = "";
       if (!B) { const sb = $("#staff-body"); if (sb) sb.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; }
       offline = true; showOffline();
-      return;
+      return "err";
     }
+    if (boardCtl === ctl) boardCtl = null;
     if (seq === reqSeq) inFlight = false;
-    if (seq !== reqSeq || gen !== actGen) return;   // an action changed things after this left
+    if (seq !== reqSeq || gen !== actGen) return "old";   // an action changed things after this left
+    if (nb.v != null) boardV = nb.v;
     B = nb;
     if (offline) { offline = false; showOffline(); }
     const newCount = B.orders.filter((o) => o.status === "new").length;
@@ -127,20 +136,24 @@
     lastNew = newCount;
     const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + Math.floor(B.now / 60);
     if (force || sig !== lastSig) { lastSig = sig; paint(!force); }
+    return "ok";
   }
   function showOffline() {
     const el = $("#staff-offline");
     if (!offline) { if (el) el.remove(); return; }
     if (!el) { const top = $(".staff-top"); if (top) top.insertAdjacentHTML("afterend", '<div class="offline-strip" id="staff-offline" role="status">Offline · retrying</div>'); }
   }
-  // the poll: a fresh timer after each answer, nothing while the app is hidden
-  function schedule() {
+  // the poll: one waiting request after another, nothing while the app is hidden
+  let loop = 0;
+  function schedule(delay) {
     clearTimeout(timer);
+    const my = ++loop;
     timer = setTimeout(async () => {
-      if (G._view !== "staff") return;
-      if (!document.hidden) await refresh(false);
-      if (G._view === "staff") schedule();
-    }, offline ? 5000 : role === "kitchen" ? 5000 : 8000);
+      if (G._view !== "staff" || my !== loop) return;
+      if (document.hidden) return schedule(5000);
+      const res = await refresh(false, role === "kitchen" ? 5 : 8);
+      if (G._view === "staff" && my === loop) schedule(res === "err" ? 5000 : res === "skip" ? 1000 : 250);
+    }, delay == null ? 250 : delay);
   }
   // lock every button of one order card while its request runs (no double taps)
   function lockCard(el) {
@@ -250,6 +263,7 @@
       (actions ? '<div class="oc-act">' + actions + "</div>" : "") +
       (o.rating || o.rider_rating ? '<div class="oc-meta">' + (o.rating ? "Food " + "⭐".repeat(o.rating) : "") + (o.rider_rating ? " · Rider " + "⭐".repeat(o.rider_rating) : "") + "</div>" : "") +
       (o.feedback ? '<div class="oc-feedback">💬 “' + esc(o.feedback) + "”</div>" : "") +
+      (o.status === "rejected" && o.reject_reason ? '<div class="oc-feedback">❌ ' + esc(o.reject_reason) + "</div>" : "") +
       '<div class="oc-foot">' + (o.drop_code && live && o.fulfillment === "delivery" ? '<span class="muted">🔐 Code ' + esc(o.drop_code) + "</span>" : "<span></span>") +
       (o.blocked ? '<span class="pay-tag warn">🚫 Blocked</span>' : '<button class="mini danger" data-block="' + o.user_id + '" data-name="' + esc(o.customer || "") + '">🚫 Block</button>') + "</div>" +
       "</div>";
@@ -760,7 +774,21 @@
     return R;
   }
 
-  // ---------------- sheets: delivery code, dish editor ----------------
+  // ---------------- sheets: reject reason, delivery code, dish editor ----------------
+  // presets are translated for the customer on the server; own words reach them as typed
+  const REJECT_REASONS = [["pay_none", "Payment not found"], ["pay_amount", "Wrong amount paid"], ["receipt_bad", "Receipt not valid / unclear"],
+    ["sold_out", "Something is sold out"], ["too_far", "Can't deliver there"], ["busy", "Too busy right now"], ["closing", "Closing soon"]];
+  let rejectPick = "";
+  function rejectSheet(o) {
+    rejectPick = "";
+    const transfer = (o.payment || "").startsWith("transfer") && !o.paid;
+    const list = transfer ? REJECT_REASONS : REJECT_REASONS.filter(([k]) => !k.startsWith("pay_") && k !== "receipt_bad");
+    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">Reject ' + esc(o.code) + "?</h3>" +
+      '<p class="hint" style="margin:0 0 12px">Tell the customer why. They see it in the app and in their message.</p>' +
+      '<div class="rr-list">' + list.map(([k, label]) => '<button class="rr" data-rreason="' + k + '" aria-pressed="false">' + esc(label) + "</button>").join("") + "</div>" +
+      '<textarea class="field" id="rr-text" rows="2" maxlength="200" placeholder="…or write your own reason"></textarea>' +
+      '<button class="btn block danger-btn" style="margin-top:14px" data-confirmreject="' + o.id + '">REJECT ORDER <i>✕</i></button>');
+  }
   function deliverSheet(o) {
     G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">Delivered ' + esc(o.code) + "?</h3>" +
       '<p class="hint" style="margin:0 0 12px">Ask the customer for the <b>4-digit code</b> in their app or chat.' + (o.payment === "cash" ? " Collect <b>" + money(o.total) + "</b> cash." : " It's paid: nothing to collect.") + "</p>" +
@@ -863,7 +891,7 @@
         toast("📍 Share your live location so the customer can follow you");
         const c = document.getElementById("gps-card"); if (c) c.scrollIntoView({ behavior: "smooth", block: "start" });
       });
-      if (d.act === "reject") return confirmThen("Reject this order? The customer will be told.", go);
+      if (d.act === "reject") { const o = B.orders.find((x) => String(x.id) === String(d.id)); if (o) rejectSheet(o); return; }
       if (d.confirm) return confirmThen(d.confirm, go);
       return go();
     }
@@ -909,6 +937,23 @@
       lastSig = ""; paint(); return;
     }
     if (d.deliver) { const o = B.orders.find((x) => String(x.id) === d.deliver); if (o) deliverSheet(o); return; }
+    if (d.rreason) {
+      rejectPick = rejectPick === d.rreason ? "" : d.rreason;
+      document.querySelectorAll("[data-rreason]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.rreason === rejectPick)));
+      if (rejectPick) { const x = $("#rr-text"); if (x) x.value = ""; }
+      haptic("light"); return;
+    }
+    if (d.confirmreject) {
+      const own = (($("#rr-text") || {}).value || "").trim();
+      const reason = own || (rejectPick ? "rr:" + rejectPick : "");
+      if (!reason) { haptic("heavy"); toast("Pick a reason or write one"); return; }
+      t.disabled = true;
+      busy = true; actGen++;
+      try { const r = await api("/api/staff/action", { id: Number(d.confirmreject), action: "reject", reason }); actGen++; B = r.board; haptic("ok"); G.closeSheet(); toast("Rejected. The customer was told why."); }
+      catch (err) { haptic("heavy"); toast(err.message); t.disabled = false; }
+      finally { busy = false; }
+      lastSig = ""; paint(); return;
+    }
     if (d.confirmdrop) {
       const code = (($("#drop-code") || {}).value || "").trim();
       if (!/^\d{4}$/.test(code)) { haptic("heavy"); toast("Type the 4 digits"); return; }
@@ -1030,6 +1075,10 @@
     menuDeb = setTimeout(() => { menuQuery = el.value; filterStaffMenu(); }, 150);
   };
   document.addEventListener("input", onMenuSearch);
+  document.addEventListener("input", (e) => {
+    if (e.target.id !== "rr-text" || !e.target.value.trim() || !rejectPick) return;
+    rejectPick = ""; document.querySelectorAll("[data-rreason]").forEach((b) => b.setAttribute("aria-pressed", "false"));
+  });
   document.addEventListener("compositionend", onMenuSearch);
 
   async function showReceipt(id) {
@@ -1051,7 +1100,7 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || G._view !== "staff") return;
     keepAwake();
-    refresh(false).finally(schedule);
+    refresh(true).finally(() => schedule());
   });
 
   // ---------------- open / close ----------------
@@ -1060,10 +1109,10 @@
       role = r; G._view = "staff"; G.setView("staff");
       window.onscroll = null;
       lastSig = ""; lastNew = -1; kSeen = null;
-      paint(); refresh(true).finally(schedule);
+      paint(); refresh(true).finally(() => schedule());
       window.scrollTo(0, 0);
     },
-    stop() { clearTimeout(timer); timer = null; G._view = null; stopGps(); dropPhotos(); if (kLock) { kLock.release().catch(() => {}); kLock = null; } },
+    stop() { clearTimeout(timer); timer = null; loop++; if (boardCtl) boardCtl.abort(); G._view = null; stopGps(); dropPhotos(); if (kLock) { kLock.release().catch(() => {}); kLock = null; } },
     canGoBack() { return MANAGER() && tab !== "orders"; },
     back() { if (MANAGER() && tab !== "orders") { tab = "orders"; lastSig = ""; paint(); return true; } return false; },
   };

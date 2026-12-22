@@ -70,8 +70,10 @@ from screens import Screen
 from i18n import lang_of, tr
 from i18n_extra import t
 from ops import NeedPhone, OpsMixin, ask_rating_at
+from watch import ANY_ORDER, Watch
 from rules import apply_menu_edits
-from staff import MANAGERS, OWNER, ActionError, StaffMixin, order_lines, pin_from_address, valid_point
+from staff import (MANAGERS, OWNER, ActionError, StaffMixin, order_lines, pin_from_address, reject_reason_text,
+                   valid_point)
 
 log = logging.getLogger("greenhouse-bot")
 
@@ -153,6 +155,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
         self._staff_chats = filters.Chat(chat_id=[c for c in {cfg.kitchen_chat_id, cfg.support_chat_id} if c])
         self.source = source
         self.store = store
+        self.watch = Watch()   # apps waiting for an order to change get their answer the moment it does
+        store.on_order_change = self._order_changed
         self.waiter = waiter
         self._file_ids: dict[str, str] = {}  # local photo path -> Telegram file_id (upload once)
         self.cards = CardMaker(cfg.banner_path.parent, cfg.db_path.parent / "cards")
@@ -1237,7 +1241,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
                                                refund=tr(lang, "refund") if paid_before else ""))
         elif o.status == db.REJECTED:
             extra = tr(lang, "refund") if paid_before else ""
-            await self.send(ctx, o.chat_id, tr(lang, "rejected", code=o.code, refund=extra, phone=escape(r.phone)))
+            why = reject_reason_text(o.reject_reason, lang)
+            await self.send(ctx, o.chat_id, tr(lang, "rejected", code=o.code, refund=extra, phone=escape(r.phone))
+                            + (tr(lang, "reject_reason", reason=escape(why)) if why else ""))
             await self.notify_support(ctx, f"❌ Order {o.code} was rejected"
                                            f"{' — payment was sent, please refund' if extra else ''}. "
                                            f"Customer: {escape(o.customer_name)} {escape(o.phone)}")

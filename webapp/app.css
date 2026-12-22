@@ -597,3 +597,8 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .linkish { margin-top: 10px; background: none; border: 0; padding: 0; color: var(--green); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer; }
 .gps-note { margin: 6px 0 0; }
 .gps-note:empty { display: none; }
+.reject-why { margin: 10px 0 0; padding: 10px 12px; border-radius: 12px; background: rgba(214, 69, 65, .08); font-size: 14px; }
+.rr-list { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.rr { padding: 9px 13px; border-radius: 18px; background: var(--card); border: 1.5px solid rgba(16,41,30,.12); font-weight: 600; font-size: 13.5px; color: var(--ink-2); }
+.rr[aria-pressed="true"] { background: #B4382B; border-color: #B4382B; color: #fff; }
+.btn.danger-btn { background: #B4382B; }

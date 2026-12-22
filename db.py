@@ -158,6 +158,7 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "order_key", "TEXT"),        # the app's retry key: one order per key
                  ("orders", "code_fails", "INTEGER DEFAULT 0"),
                  ("orders", "feedback", "TEXT DEFAULT ''"),     # the customer's words after the order
+                 ("orders", "reject_reason", "TEXT DEFAULT ''"),  # "rr:<key>" (a preset) or what the admin wrote
                  ("staff", "phone", "TEXT DEFAULT ''"),
                  ("staff", "on_duty", "INTEGER DEFAULT 1"),
                  ("staff", "vehicle", "TEXT DEFAULT ''"),
@@ -188,7 +189,7 @@ _UNSET = object()
 ORDER_FIELDS = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id", "rider_name",
                 "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon", "alarms", "drop_code",
                 "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment", "items",
-                "code_fails", "feedback"}
+                "code_fails", "feedback", "reject_reason"}
 
 
 def _check(fields, allowed, what: str) -> None:
@@ -304,6 +305,7 @@ class Order:
     order_key: str = ""
     code_fails: int = 0
     feedback: str = ""         # what the customer wrote after the order (quick tags, then their words)
+    reject_reason: str = ""    # why the team rejected it: "rr:<key>" for a preset, or their own words
 
     @property
     def is_delivery(self) -> bool:
@@ -321,6 +323,7 @@ class Store:
         self.pg = self.url.startswith(("postgres://", "postgresql://"))
         self.turso = self.url.startswith(("libsql://", "https://", "http://"))
         self._lock = threading.RLock()
+        self.on_order_change = None   # called with the customer's id (or None) after an order is saved
         self._depth = 0  # > 0 inside _atomic(): no per-statement commits, no reconnects
         self._connect()
         if self.turso:
@@ -593,12 +596,12 @@ class Store:
                      (prefix,)),
                     ("SELECT * FROM orders WHERE id = last_insert_rowid()", ()),
                 ])
-                return self._order(res[-1].fetchone())
+                return self._order_changed(self._order(res[-1].fetchone()))
             with self._atomic():
                 cur = self._q(insert[0] + (" RETURNING id" if self.pg else ""), insert[1])
                 order_id = cur.fetchone()["id"] if self.pg else cur.lastrowid
                 self._q("UPDATE orders SET code = ? WHERE id = ?", (f"#{prefix}-{200 + order_id}", order_id))
-            return self.get_order(order_id)
+            return self._order_changed(self.get_order(order_id))
         except Exception:
             # same key saved by a parallel request, or the reply got lost after the save: return that order
             if order_key:
@@ -616,6 +619,16 @@ class Store:
     def get_order(self, order_id: int) -> Order | None:
         row = self._q("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
         return self._order(row) if row else None
+
+    def _order_changed(self, o: Order | None, user_id: int | None = None) -> Order | None:
+        """Tell the app layer (instant updates); never let that break a save."""
+        hook = self.on_order_change
+        if hook is not None:
+            try:
+                hook(o.user_id if o is not None else user_id)
+            except Exception:
+                pass
+        return o
 
     def save_receipt(self, order_id: int, kind: str, data: bytes) -> None:
         """A payment receipt uploaded in the app, kept here so it never has to pass through a chat."""
@@ -649,7 +662,7 @@ class Store:
             (*fields.values(), time.time(), order_id),
         )
         self._commit()
-        return self.get_order(order_id)
+        return self._order_changed(self.get_order(order_id))
 
     def update_order_if(self, order_id: int, statuses: tuple, rider_id=_UNSET, **fields) -> Order | None:
         """Change an order only while its status is one of `statuses`; None if it wasn't (someone else
@@ -671,7 +684,7 @@ class Store:
         cur = self._q(f"UPDATE orders SET {sets}updated_at = ? WHERE {where}",
                       (*fields.values(), time.time(), *args))
         self._commit()
-        return self.get_order(order_id) if cur.rowcount == 1 else None
+        return self._order_changed(self.get_order(order_id)) if cur.rowcount == 1 else None
 
     def bump_code_fail(self, order_id: int) -> int:
         """One more wrong drop-code try; returns how many there have been."""
@@ -704,6 +717,7 @@ class Store:
             promo=row["promo"] or "", scheduled_for=row["scheduled_for"], rider_rating=row["rider_rating"],
             cash_handover=row["cash_handover"], items=_json(row["items"], []), order_key=row["order_key"] or "",
             code_fails=row["code_fails"] or 0, feedback=row["feedback"] or "",
+            reject_reason=row["reject_reason"] or "",
         )
 
     def board_orders(self, since: float) -> list[Order]:
