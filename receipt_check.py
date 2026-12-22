@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import re
+import threading
 from typing import NamedTuple
 
 from PIL import Image, ImageChops
@@ -29,6 +30,12 @@ FP = (48, 96)                # fingerprint: a 48x96 grey thumbnail in 16 shades
 FP_CHANGED, FP_SAME = 5, 4   # same screenshot: at most 4 of its cells changed by more than 5 shades
 ALBUM = 2000                 # fingerprints kept in memory for the duplicate check
 COARSE = 4                   # the duplicate pre-check looks at 4x4 blocks of the fingerprint (12x24)
+# Untrusted pictures: a tiny PNG or WebP can unpack to gigabytes (a "decompression bomb"), so the size is read
+# from the header and checked before a single pixel is decoded. A phone screenshot is at most ~5 million pixels.
+FORMATS = ("JPEG", "PNG", "WEBP")
+MAX_PIXELS = 12_000_000
+MAX_TALL = 6                 # height at most 6x the width (a long scrolled screenshot still fits)
+_AT_ONCE = threading.BoundedSemaphore(2)   # pictures decoded at the same time: memory stays bounded
 TOP = 0.40                   # the tick circle sits in the top 40% of the screen
 
 
@@ -60,9 +67,10 @@ def _and(*imgs: Image.Image) -> Image.Image:
 
 def _decode(data: bytes) -> Image.Image | None:
     try:
-        img = Image.open(io.BytesIO(data))
-        if img.width < 200 or img.height < 300:   # too small to be a phone screenshot
-            return None
+        img = Image.open(io.BytesIO(data), formats=FORMATS)   # the header only: nothing decoded yet
+        w, h = img.size
+        if w < 200 or h < 300 or w * h > MAX_PIXELS or h > MAX_TALL * w:
+            return None   # too small to be a phone screenshot, or too big / too tall to be one
         img.draft("RGB", (W, W))   # a JPEG decodes at 1/2, 1/4 or 1/8 of its size: most of the saving
         return img.convert("RGB")
     except Exception:   # noqa: BLE001 - not a picture we can read
@@ -198,6 +206,11 @@ def _ussd(grey: Image.Image) -> bool:
 
 def look(data: bytes) -> Look:
     """What the picture is, and its fingerprint: one decode for both."""
+    with _AT_ONCE:
+        return _look(data)
+
+
+def _look(data: bytes) -> Look:
     img = _decode(data)
     if img is None:
         return Look(None, "")
@@ -292,6 +305,10 @@ class Album:
             if off.count(255, i * size, (i + 1) * size) <= 3 and order_id != other_than and _same(thumb, seen):
                 return order_id
         return None
+
+    def drop(self, order_id: int) -> None:
+        self._seen = [e for e in self._seen if e[0] != order_id]
+        self._all = None
 
     def add(self, order_id: int, fp: str) -> None:
         self._seen = [e for e in self._seen if e[0] != order_id][:ALBUM - 1]

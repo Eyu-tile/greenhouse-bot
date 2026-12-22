@@ -1,10 +1,14 @@
 """The team side: owner, admins, kitchen and riders working one order from the same Mini App."""
 from __future__ import annotations
 
+import asyncio
+import time
+
 import httpx
 
 from bot import web_app
 from tests.test_flow import CUSTOMER, STAFF_CHAT, Harness
+from watch import ANY_ORDER
 from webapp import sign_init_data
 
 TOKEN = "123:TEST"
@@ -320,3 +324,40 @@ async def test_a_long_poll_is_not_logged_as_a_slow_request(tmp_path, caplog, mon
         with caplog.at_level(logging.WARNING, logger="greenhouse-bot"):
             await api.ok("/api/my-orders", CUSTOMER, since=first["v"], wait=0.5)
         assert "slow request" not in caplog.text
+
+
+async def test_saves_close_together_wake_a_waiting_phone_once_and_bookkeeping_wakes_no_one():
+    import watch
+    w = watch.Watch()
+    v = w.version(watch.ANY_ORDER)
+    woken = []
+    async def phone():
+        t0 = time.perf_counter()
+        await w.wait(watch.ANY_ORDER, v, 2)
+        woken.append(time.perf_counter() - t0)
+    task = asyncio.create_task(phone())
+    await asyncio.sleep(0.01)
+    for _ in range(3):                                  # one order saved three times in a row
+        w.changed(watch.ANY_ORDER)
+    assert w.version(watch.ANY_ORDER) > v               # a reply built now already carries the change
+    await task
+    assert len(woken) == 1 and woken[0] < 0.5
+    # a phone that already has the newest version isn't woken by the batch it already saw
+    v2 = w.version(watch.ANY_ORDER)
+    w.changed(watch.ANY_ORDER)
+    t0 = time.perf_counter()
+    await w.wait(watch.ANY_ORDER, v2, 0.3)              # behind by one: returns at once
+    assert time.perf_counter() - t0 < 0.05
+
+
+async def test_saving_only_bookkeeping_fields_wakes_no_phone(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        await api.ok("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
+        bot = h.app.bot_data["restaurant_bot"]
+        o = bot.store.latest_order(CUSTOMER["id"])
+        v = bot.watch.version(ANY_ORDER)
+        bot.store.update_order(o.id, kitchen_msg_id=1234, rating_asked=1, alarms="late")
+        assert bot.watch.version(ANY_ORDER) == v
+        bot.store.update_order(o.id, eta_min=30)
+        assert bot.watch.version(ANY_ORDER) > v

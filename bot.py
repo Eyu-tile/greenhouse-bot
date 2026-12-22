@@ -855,12 +855,17 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 if self._album is None:   # once per start: later receipts are added as they come
                     self._album = receipt_check.Album(self.store.receipt_fingerprints())
                 other = self._album.find(fp, order_id)
+                # in the album at once, in the same step: two copies uploaded at the same moment still meet
+                self._album.add(order_id, fp)
             if other is not None:
                 note += f"|same:{other}"
-        self.store.save_receipt(order_id, receipt.kind, receipt.data, fp)
-        if fp:
-            with self._album_lock:
-                self._album.add(order_id, fp)
+        try:
+            self.store.save_receipt(order_id, receipt.kind, receipt.data, fp)
+        except Exception:
+            if fp:
+                with self._album_lock:
+                    self._album.drop(order_id)
+            raise
         return note
 
     async def receipt_from_app(self, user: dict, data: bytes, kind: str, check: str = "", fp: str = "") -> dict:

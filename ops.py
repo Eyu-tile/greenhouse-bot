@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -967,7 +968,7 @@ class OpsMixin:
     # =========================================================================
     async def watchdog(self, ctx) -> None:
         # each job on its own, so one failing doesn't stop the others
-        for job in (self._watch_orders, self._daily_summary, self._recheck_chapa):
+        for job in (self._watch_orders, self._daily_summary, self._recheck_chapa, self._clear_receipts):
             try:
                 await job(ctx)
             except Exception:
@@ -980,6 +981,13 @@ class OpsMixin:
             await self._watch_database(ctx)
         except Exception:
             log.exception("watchdog: database check failed")
+
+    async def _clear_receipts(self, ctx) -> None:
+        """Once a day (and after each start): receipts older than the keeping time are deleted."""
+        if time.time() - self.__dict__.get("_receipts_cleared", 0) < 86400:
+            return
+        self._receipts_cleared = time.time()
+        await asyncio.to_thread(self.store.clear_old_receipts)
 
     async def _watch_database(self, ctx) -> None:
         """Changes waiting long for Turso (it's down, or the token is wrong): tell the owners once.

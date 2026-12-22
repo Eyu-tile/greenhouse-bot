@@ -23,6 +23,7 @@ import asyncio
 import functools
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -51,9 +52,11 @@ PRE_AUTH_JSON = 64 << 10   # read before knowing who sent it (no sign-in header)
 MAX_FILE = 5 << 20    # a receipt or rider photo uploaded in the app
 # RECEIPT_CHECK=off in the server's settings lets any picture through again (if an app update changes
 # its payment screen before we update the check); the cashier still sees what the check made of it
+HOLD_EACH, HOLD_ALL = 2, 300   # long polls held per person, and in all
 RECEIPT_CHECK = os.environ.get("RECEIPT_CHECK", "on").strip().lower() not in ("off", "0", "no", "false")
 MAX_RECEIPT = 3 << 20  # a receipt is kept in the database: a phone photo is ~0.3 MB once the app shrinks it
 MAX_UPLOAD_JSON = MAX_FILE * 4 // 3 + (64 << 10)   # that file as base64, plus the rest of the request
+MAX_RECEIPT_JSON = MAX_RECEIPT * 4 // 3 + (64 << 10)   # a receipt: refused while reading, not after unpacking
 SLOW_REQUEST = 1.0    # seconds; slower requests are logged
 MAX_PRICE = 10_000_000_00  # cents
 # requests per user: (bucket size, refills per second)
@@ -371,6 +374,12 @@ class Guard:
 def routes(app) -> list:
     from starlette.middleware import Middleware
     from starlette.middleware.gzip import GZipMiddleware
+    # gzip level 5: JSON comes out the same size as at 9 in a fifth of the time; PDFs and pictures are
+    # already packed, so they go as they are (older Starlette has no such option: then only the level)
+    gzip = {"minimum_size": 1000, "compresslevel": 5}
+    if "exclude_content_types" in inspect.signature(GZipMiddleware.__init__).parameters:
+        gzip["exclude_content_types"] = ("application/pdf", "image/jpeg", "image/png", "image/webp", "image/gif",
+                                         "font/woff", "font/woff2", "application/zip", "application/gzip")
     from starlette.requests import Request
     from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
     from telegram.error import TelegramError
@@ -506,11 +515,11 @@ def routes(app) -> list:
 
     async def receipt_upload(request: Request):
         """The telebirr / bank receipt, uploaded in the app instead of sent in the chat."""
-        user, body = await _user(request, limit=MAX_UPLOAD_JSON)
+        user, body = await _user(request, limit=MAX_RECEIPT_JSON)
         if not user:
             return _no_user()
         lang = lang_of_user(user)
-        got = decode_upload(body.get("file"))
+        got = await asyncio.to_thread(decode_upload, body.get("file"))   # megabytes of base64: off the loop
         if not got or len(got[0]) > MAX_RECEIPT:
             return JSONResponse({"error": t(lang, "bad_file")}, 400)
         # Only a telebirr or CBE payment screen gets in: selfies, food photos and the like are turned away
@@ -546,11 +555,24 @@ def routes(app) -> list:
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
 
-    async def _waiting(request: Request, key: int, body: dict) -> None:
-        """Hold a long poll; note how long, so the slow-request log leaves the waiting out."""
+    held: dict[int, int] = {}   # long polls each person holds right now
+
+    async def _waiting(request: Request, key: int, body: dict, who: int) -> bool:
+        """Hold a long poll; note how long, so the slow-request log leaves the waiting out. At most
+        HOLD_EACH per person and HOLD_ALL in all (a held request is an open socket): past that, no wait.
+        False when the phone went away meanwhile (it gave up on this request): nothing left to build."""
+        if held.get(who, 0) >= HOLD_EACH or sum(held.values()) >= HOLD_ALL:
+            return True
+        held[who] = held.get(who, 0) + 1
         t0 = time.monotonic()
-        await bot.watch.wait(key, body.get("since"), _wait_of(body))
+        try:
+            await bot.watch.wait(key, body.get("since"), _wait_of(body))
+        finally:
+            held[who] -= 1
+            if not held[who]:
+                del held[who]
         request.state.waited = time.monotonic() - t0
+        return request.state.waited < 0.5 or not await request.is_disconnected()
 
     async def my_orders(request: Request):
         """The customer's recent orders. With since + wait: held until one of them changes (long poll)."""
@@ -558,7 +580,8 @@ def routes(app) -> list:
         if not user:
             return _no_user()
         uid = user["id"]
-        await _waiting(request, uid, body)
+        if not await _waiting(request, uid, body, uid):
+            return Response(status_code=204)
         v = bot.watch.version(uid)   # read before the orders: a change in between only means one more poll
         return JSONResponse({"orders": await asyncio.to_thread(bot.customer_orders, uid), "v": v})
 
@@ -577,7 +600,8 @@ def routes(app) -> list:
         user, role, body, err = await _staff(request)
         if err:
             return err
-        await _waiting(request, ANY_ORDER, body)
+        if not await _waiting(request, ANY_ORDER, body, user["id"]):
+            return Response(status_code=204)
         v = bot.watch.version(ANY_ORDER)
         return JSONResponse({**bot.board(user["id"], role), "v": v})
 
@@ -595,9 +619,11 @@ def routes(app) -> list:
             o = await bot.change_order(order_id, str(body.get("action", "")), actor, eta=eta, rider_id=rider,
                                        code=code or None, reason=body.get("reason"))
         except ActionError as e:
-            return JSONResponse({"error": str(e), "board": bot.board(user["id"], role)}, 409)
+            return JSONResponse({"error": str(e), "board": bot.board(user["id"], role),
+                                 "v": bot.watch.version(ANY_ORDER)}, 409)
+        v = bot.watch.version(ANY_ORDER)   # the board below already has this change: the app waits past it
         return JSONResponse({"ok": True, "order": bot.order_json(o, role, user["id"]),
-                             "board": bot.board(user["id"], role)})
+                             "board": bot.board(user["id"], role), "v": v})
 
     async def receipt(request: Request):
         _, _, body, err = await _staff(request, OWNER, ADMIN)
@@ -1100,7 +1126,7 @@ def routes(app) -> list:
 
     def r(path, endpoint, methods, **guard):
         return Route(path, guarded(endpoint), methods=methods,
-                     middleware=[Middleware(Guard, **guard), Middleware(GZipMiddleware, minimum_size=1000)])
+                     middleware=[Middleware(Guard, **guard), Middleware(GZipMiddleware, **gzip)])
 
     post = ["POST"]
     return [
@@ -1108,7 +1134,7 @@ def routes(app) -> list:
         Route("/app/", lambda _: RedirectResponse("/app"), methods=["GET"]),
         Route("/app/banner.jpg", guarded(banner), methods=["GET", "HEAD"], middleware=[Middleware(Guard)]),
         Mount("/app/static", StaticFiles(directory=WEBAPP_DIR), name="webapp",
-              middleware=[Middleware(Guard, cache="static"), Middleware(GZipMiddleware, minimum_size=1000)]),
+              middleware=[Middleware(Guard, cache="static"), Middleware(GZipMiddleware, **gzip)]),
         # a dish's cut-out is named after its photo: a new photo is a new name, so phones keep them a month
         Mount("/assets/cutouts", StaticFiles(directory=ASSETS_DIR / "cutouts", check_dir=False), name="cutouts",
               middleware=[Middleware(Guard, cache="public, max-age=2592000, immutable")]),

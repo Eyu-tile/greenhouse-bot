@@ -15,12 +15,18 @@ ANY_ORDER = 0
 MAX_WAIT = 25.0   # seconds; under the proxies' idle limits, and the app asks again at once
 
 
+COALESCE = 0.05   # seconds: saves this close together (one request saving twice) wake the waiting apps once
+
+
 class Watch:
     def __init__(self) -> None:
         self.boot = int(time.time() * 1000)
         self._seq = self.boot
         self._ver: dict[int, int] = {}
-        self._waiters: dict[int, set[asyncio.Future]] = {}
+        self._waiters: dict[int, dict[asyncio.Future, int]] = {}   # key -> {waiter: the version it has}
+        self._dirty: set[int] = set()
+        self._flush_due = False
+        self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: int | None = None
 
@@ -28,20 +34,40 @@ class Watch:
         return self._ver.get(key, self.boot)
 
     def changed(self, *keys: int) -> None:
-        """Something changed for these keys: wake whoever waits on them. Safe from any thread."""
+        """Something changed for these keys. The version moves at once (a reply built now carries it); the
+        apps waiting on them are woken a moment later, together, so one order saved three times in a row
+        wakes each phone once. Safe from any thread."""
+        with self._lock:
+            self._seq += 1
+            for k in keys:
+                self._ver[k] = self._seq
+            self._dirty.update(keys)
+            if self._flush_due:
+                return
+            self._flush_due = True
         loop = self._loop
-        if loop is not None and threading.get_ident() != self._loop_thread and not loop.is_closed():
-            loop.call_soon_threadsafe(self._bump, keys)
+        if loop is None or loop.is_closed():
+            self._flush()
+        elif threading.get_ident() == self._loop_thread:
+            loop.call_later(COALESCE, self._flush)
         else:
-            self._bump(keys)
+            loop.call_soon_threadsafe(loop.call_later, COALESCE, self._flush)
 
-    def _bump(self, keys) -> None:
-        self._seq += 1
+    def _flush(self) -> None:
+        with self._lock:
+            keys, self._dirty, self._flush_due = self._dirty, set(), False
         for k in keys:
-            self._ver[k] = self._seq
-            for f in self._waiters.pop(k, ()):
-                if not f.done():
-                    f.set_result(None)
+            waiting = self._waiters.get(k)
+            if not waiting:
+                continue
+            now = self.version(k)
+            for f, since in list(waiting.items()):
+                if since != now:          # one that came in after the change already has it: let it wait
+                    del waiting[f]
+                    if not f.done():
+                        f.set_result(None)
+            if not waiting:
+                self._waiters.pop(k, None)
 
     async def wait(self, key: int, since, timeout: float) -> None:
         """Return when `key` moves past version `since`, or after `timeout` seconds (at most MAX_WAIT).
@@ -52,7 +78,7 @@ class Watch:
         if not isinstance(since, int) or isinstance(since, bool) or since != self.version(key) or timeout <= 0:
             return
         f = loop.create_future()
-        self._waiters.setdefault(key, set()).add(f)
+        self._waiters.setdefault(key, {})[f] = since
         try:
             await asyncio.wait_for(f, min(float(timeout), MAX_WAIT))
         except asyncio.TimeoutError:
@@ -60,6 +86,6 @@ class Watch:
         finally:
             s = self._waiters.get(key)
             if s is not None:
-                s.discard(f)
+                s.pop(f, None)
                 if not s:
                     self._waiters.pop(key, None)

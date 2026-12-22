@@ -174,6 +174,10 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("sessions", "no_offers", "INTEGER DEFAULT 0"))   # 1: the customer turned offer messages off
 
 # made after the columns above exist (order_key is one of them)
+# order fields no board or app shows: saving only these wakes no one (the staff-group message id, alarm and
+# rating flags)
+QUIET_FIELDS = frozenset({"kitchen_msg_id", "rating_asked", "alarms"})
+
 INDEXES = (
     "CREATE INDEX IF NOT EXISTS ix_orders_user ON orders(user_id, id)",
     "CREATE INDEX IF NOT EXISTS ix_orders_status ON orders(status)",
@@ -182,6 +186,8 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS ix_orders_promo ON orders(promo)",
     "CREATE INDEX IF NOT EXISTS ix_sessions_chat ON sessions(chat_id)",
     "CREATE INDEX IF NOT EXISTS ix_payments_status ON payments(status, created_at)",
+    # receipts: the pictures sit in the rows; this lets the age cleanup and the fingerprint list skip them
+    "CREATE INDEX IF NOT EXISTS ix_receipts_created ON receipts(created_at, fp)",
     "CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_key ON orders(user_id, order_key) WHERE order_key IS NOT NULL",
 )
 PROMO_HOLD = 3 * 3600  # a pending online payment keeps its promo code reserved this long
@@ -641,8 +647,8 @@ class Store:
     def save_receipt(self, order_id: int, kind: str, data: bytes, fp: str = "") -> None:
         """A payment receipt uploaded in the app, kept here so it never has to pass through a chat.
         Receipts older than RECEIPT_KEEP_DAYS are cleared on the way."""
-        stmts = [("DELETE FROM receipts WHERE order_id = ? OR created_at < ?",
-                  (order_id, time.time() - RECEIPT_KEEP_DAYS * 86400)),
+        stmts = [("DELETE FROM receipts WHERE order_id = ?", (order_id,)),
+                 ("DELETE FROM receipts WHERE created_at < ?", (time.time() - RECEIPT_KEEP_DAYS * 86400,)),
                  ("INSERT INTO receipts (order_id, kind, data, created_at, fp) VALUES (?, ?, ?, ?, ?)",
                   (order_id, kind, data, time.time(), fp or ""))]
         remote = self._on_turso()
@@ -652,12 +658,23 @@ class Store:
             self._write_all(stmts)
             self._commit()
 
-    def receipt_fingerprints(self) -> list[tuple[int, str]]:
-        """(order id, fingerprint) of the kept receipts, newest first: small, the pictures stay put."""
+    def receipt_fingerprints(self, limit: int = 2000) -> list[tuple[int, str]]:
+        """(order id, fingerprint) of the newest kept receipts: small, the pictures stay put (the index has both)."""
         remote = self._on_turso()
-        sql = "SELECT order_id, fp FROM receipts WHERE fp IS NOT NULL AND fp != '' ORDER BY created_at DESC"
-        rows = (remote.execute(sql, ()) if remote is not None else self._q(sql, ())).fetchall()
+        sql = ("SELECT order_id, fp FROM receipts WHERE created_at IS NOT NULL AND fp != '' "
+               "ORDER BY created_at DESC LIMIT ?")
+        rows = (remote.execute(sql, (limit,)) if remote is not None else self._q(sql, (limit,))).fetchall()
         return [(row["order_id"], row["fp"]) for row in rows]
+
+    def clear_old_receipts(self) -> None:
+        """Receipts past RECEIPT_KEEP_DAYS go, even on days nobody uploads one (payment data kept no longer)."""
+        stmt = [("DELETE FROM receipts WHERE created_at < ?", (time.time() - RECEIPT_KEEP_DAYS * 86400,))]
+        remote = self._on_turso()
+        if remote is not None:
+            remote.transaction(stmt)
+        else:
+            self._write_all(stmt)
+            self._commit()
 
     def get_receipt(self, order_id: int) -> tuple[str, bytes] | None:
         remote = self._on_turso()
@@ -679,6 +696,7 @@ class Store:
 
     def update_order(self, order_id: int, **fields) -> Order:
         _check(fields, ORDER_FIELDS, "order")
+        quiet = fields.keys() <= QUIET_FIELDS
         fields = _order_values(fields)
         sets = "".join(f"{k} = ?, " for k in fields)
         self._q(
@@ -686,6 +704,8 @@ class Store:
             (*fields.values(), time.time(), order_id),
         )
         self._commit()
+        if quiet:   # bookkeeping no screen shows: no need to wake every phone
+            return self.get_order(order_id)
         return self._order_changed(self.get_order(order_id))
 
     def update_order_if(self, order_id: int, statuses: tuple, rider_id=_UNSET, **fields) -> Order | None:

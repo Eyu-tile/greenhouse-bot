@@ -28,7 +28,7 @@
   let reqSeq = 0, inFlight = false, actGen = 0;   // polls: one at a time, answers older than the last action are dropped
   let boardV = null, boardCtl = null;              // the server's version of the orders; the request waiting on it
   let offline = false;       // the last poll failed: keep the old board and say so
-  let receiptUrl = "";       // object URL of the receipt on screen (freed when the next one opens)
+  const receipts = new Map();  // order id -> {url, type}: the last receipts opened, so a second look is instant
   const store = G.store;
   // rider GPS while the app is open
   let watchId = null, pollId = null, lastSent = 0, lastFix = null, gpsError = "";
@@ -120,6 +120,7 @@
       if (boardCtl === ctl) boardCtl = null;
       if (seq === reqSeq) inFlight = false;
       if (seq !== reqSeq || gen !== actGen) return "old";
+      if (e.status === 429) return "skip";   // asked too often in a rush: not offline, just look again in a second
       // keep the last board on screen, say we're offline, and repaint fully once it works again
       lastSig = "";
       if (!B) { const sb = $("#staff-body"); if (sb) sb.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; }
@@ -169,6 +170,8 @@
     try {
       const r = await api("/api/staff/action", Object.assign({ id, action }, extra || {}));
       actGen++; B = r.board; haptic("ok");
+      if (r.v != null) boardV = r.v;           // this board already has the change: wait for the next one
+      if (boardCtl) boardCtl.abort();          // the poll in flight would only bring this same board again
     } catch (e) {
       haptic("heavy"); toast(e.message); unlock();
       busy = false;
@@ -1083,12 +1086,20 @@
   async function showReceipt(id) {
     G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">Receipt</h3><div class="empty">Loading…</div>');
     try {
-      const blob = await G.fetchBlob("/api/staff/receipt", { id });
-      if (receiptUrl) URL.revokeObjectURL(receiptUrl);
-      const url = receiptUrl = URL.createObjectURL(blob);
+      let got = receipts.get(id);
+      if (!got) {
+        const blob = await G.fetchBlob("/api/staff/receipt", { id });
+        got = { url: URL.createObjectURL(blob), type: blob.type };
+        receipts.set(id, got);
+        if (receipts.size > 10) {   // keep the newest ten
+          const [old, r] = receipts.entries().next().value;
+          URL.revokeObjectURL(r.url); receipts.delete(old);
+        }
+      }
+      const url = got.url;
       const o = B.orders.find((x) => x.id === id);
       G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">Receipt · ' + esc(o ? o.code : "") + "</h3>" +
-        (blob.type === "application/pdf" ? '<a class="btn" href="' + url + '" target="_blank">OPEN PDF</a>' : '<img class="receipt-img" src="' + url + '" alt="">') +
+        (got.type === "application/pdf" ? '<a class="btn" href="' + url + '" target="_blank">OPEN PDF</a>' : '<img class="receipt-img" src="' + url + '" alt="">') +
         (o ? '<p class="hint">Check it shows <b>' + money(o.total) + "</b> sent to the right account before accepting.</p>" : ""));
     } catch (err) {
       G.setSheet('<div class="grab"></div><div class="empty">' + esc(err.message) + "</div>");

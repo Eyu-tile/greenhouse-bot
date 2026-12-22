@@ -1,12 +1,14 @@
 """Files sent from the Mini App instead of the chat: the transfer receipt, and the rider sign-up form."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import time
 
 import httpx
+import pytest
 
 from bot import web_app
 import receipt_check
@@ -245,3 +247,87 @@ async def test_the_check_can_be_switched_off(tmp_path, monkeypatch):
         assert r.status_code == 200, r.text
         o = h.app.bot_data["restaurant_bot"].store.latest_order(CUSTOMER["id"])
         assert o.receipt_check == ""                                          # the cashier sees "not checked"
+
+
+def test_a_picture_bomb_is_turned_away_before_it_is_unpacked():
+    """A small PNG can unpack to gigabytes: the size is read from the header and refused first."""
+    import resource
+    from PIL import Image
+    bomb = io.BytesIO()
+    Image.new("1", (5000, 5000)).save(bomb, "PNG")          # 25 million pixels, a few KB on the wire
+    tall = io.BytesIO()
+    Image.new("RGB", (300, 2500), "white").save(tall, "PNG")  # far taller than any phone screen
+    tiff = io.BytesIO()
+    Image.new("RGB", (600, 1300), "white").save(tiff, "TIFF")  # not a screenshot format
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    for data in (bomb.getvalue(), tall.getvalue(), tiff.getvalue()):
+        t0 = time.perf_counter()
+        assert receipt_check.look(data) == (None, "")
+        assert time.perf_counter() - t0 < 0.5
+    assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 50_000   # KB: nothing big was decoded
+
+
+async def test_an_unchecked_app_receipt_is_accepted_only_on_the_board(tmp_path):
+    """Accepting a transfer marks it paid: a chat button (where the receipt isn't shown) can't do it."""
+    import screens
+    from staff import ActionError
+    async with Harness(tmp_path, transfer=True) as h, await _client(h) as c:
+        auth = sign_init_data(CUSTOMER, TOKEN)
+        bot = h.app.bot_data["restaurant_bot"]
+        await _transfer_order(c, auth)
+        assert (await c.post("/api/receipt", json={"initData": auth, "file": JPEG})).status_code == 200
+        o = bot.store.latest_order(CUSTOMER["id"])
+        buttons = [b.callback_data for row in screens.kitchen_buttons(bot.menu, o).inline_keyboard for b in row]
+        assert buttons == [f"k:rej:{o.id}"]                                  # no quick accept on the group card
+        actor = {"id": STAFF["id"], "role": bot.role_of(STAFF["id"]), "name": "Hana"}
+        with pytest.raises(ActionError, match="order board"):
+            await bot.change_order(o.id, "accept", actor, eta=15, from_chat=True)
+        assert not bot.store.get_order(o.id).paid
+        r = await c.post("/api/staff/action", json={"initData": sign_init_data(STAFF, TOKEN), "id": o.id,
+                                                    "action": "accept", "eta": 15})
+        assert r.status_code == 200, r.text                                  # on the board it goes through
+        assert bot.store.get_order(o.id).paid
+
+
+async def test_old_receipts_are_cleared_even_without_new_uploads(tmp_path, monkeypatch):
+    import db
+    async with Harness(tmp_path, transfer=True) as h, await _client(h) as c:
+        auth = sign_init_data(CUSTOMER, TOKEN)
+        bot = h.app.bot_data["restaurant_bot"]
+        await _transfer_order(c, auth)
+        assert (await c.post("/api/receipt", json={"initData": auth, "file": JPEG})).status_code == 200
+        o = bot.store.latest_order(CUSTOMER["id"])
+        assert bot.store.get_receipt(o.id) is not None
+        monkeypatch.setattr(db, "RECEIPT_KEEP_DAYS", -1)                     # as if it were 90 days later
+        await bot._clear_receipts(None)
+        assert bot.store.get_receipt(o.id) is None
+        assert bot.store.receipt_fingerprints() == []
+
+
+async def test_one_person_cannot_hold_many_waiting_requests(tmp_path, monkeypatch):
+    """Each held request is an open connection: past two per person, the answer comes at once."""
+    async with Harness(tmp_path) as h, await _client(h) as c:
+        auth = sign_init_data(CUSTOMER, TOKEN)
+        v = (await c.post("/api/my-orders", json={"initData": auth})).json()["v"]
+        ask = lambda: c.post("/api/my-orders", json={"initData": auth, "since": v, "wait": 1.5})
+        held = [asyncio.create_task(ask()) for _ in range(2)]
+        await asyncio.sleep(0.2)
+        t0 = time.perf_counter()
+        assert (await ask()).status_code == 200
+        assert time.perf_counter() - t0 < 0.5                                # the third isn't held
+        for task in held:
+            assert (await task).status_code == 200
+
+
+async def test_two_copies_uploaded_at_the_same_moment_still_meet(tmp_path):
+    """The duplicate check and the record of the new print happen in one step: no gap for a twin to slip by."""
+    second = {"id": 1009, "is_bot": False, "first_name": "Twin"}
+    async with Harness(tmp_path, transfer=True) as h, await _client(h) as c:
+        bot = h.app.bot_data["restaurant_bot"]
+        auths = [sign_init_data(u, TOKEN) for u in (CUSTOMER, second)]
+        for a in auths:
+            await _transfer_order(c, a)
+        rs = await asyncio.gather(*(c.post("/api/receipt", json={"initData": a, "file": JPEG}) for a in auths))
+        assert [r.status_code for r in rs] == [200, 200]
+        notes = [bot.store.latest_order(u["id"]).receipt_check for u in (CUSTOMER, second)]
+        assert sum("|same:" in n for n in notes) == 1, notes

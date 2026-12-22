@@ -290,8 +290,9 @@ class StaffMixin:
     # =========================================================================
     async def change_order(self, order_id: int, action: str, actor: dict, *, eta: int | None = None,
                            rider_id: int | None = None, from_group: bool = False, code: str | None = None,
-                           reason: str | None = None) -> Order:
-        """Apply a staff action and tell everyone who needs to know. Raises ActionError."""
+                           reason: str | None = None, from_chat: bool = False) -> Order:
+        """Apply a staff action and tell everyone who needs to know. Raises ActionError.
+        `from_chat`: a button in a Telegram chat (group or DM), where an app receipt isn't shown."""
         role = actor.get("role")
         lang = self.lang_for(actor["id"]) if role == "customer" else "en"
         if action not in ACTIONS:
@@ -308,6 +309,10 @@ class StaffMixin:
             raise ActionError(f"Order {o.code} is already {screens.STATUS_LABEL[o.status].lower()}.")
         if action in ("assign", "take", "out") and not o.is_delivery:
             raise ActionError("That's a pickup order.")
+        if (action == "accept" and from_chat and o.receipt_file == db.APP_RECEIPT and not o.paid
+                and o.payment.startswith("transfer")):
+            # accepting marks it paid: only on the board, where the receipt is shown
+            raise ActionError("Check the receipt on the order board first, and accept it there.")
         if role == RIDER:
             await self._rider_may(o, action, actor, from_group, code)
 
@@ -574,7 +579,7 @@ class StaffMixin:
         actor = {"id": user.id, "role": role, "name": self.staff_name(user.id, user.first_name)}
         eta = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and len(parts[3]) < 4 else None
         try:
-            o = await self.change_order(int(parts[2]), action, actor, eta=eta, from_group=in_group)
+            o = await self.change_order(int(parts[2]), action, actor, eta=eta, from_group=in_group, from_chat=True)
         except ActionError as e:
             await q.answer(str(e), show_alert=True)
             o = self.store.get_order(int(parts[2]))
