@@ -657,7 +657,7 @@
       '<label class="lbl">Message<textarea class="field" id="ann-text" maxlength="240" rows="3" placeholder="20% off all pizzas until Sunday 🍕">' + esc(D.text) + "</textarea></label>" +
       '<div class="hint" style="margin-top:10px">Photo (optional)</div>' +
       (D.preview ? '<div class="ann-thumb"><img src="' + esc(D.preview) + '" alt=""><button class="mini danger" data-annnophoto>Remove</button></div>' : "") +
-      '<label class="mini ann-file">📷 ' + (D.preview ? "Change photo" : "Add a photo") + '<input type="file" id="ann-photo" accept="image/*" hidden></label>' +
+      '<button class="mini ann-file" data-annphoto>📷 ' + (D.preview ? "Change photo" : "Add a photo") + "</button>" +
       '<div class="grid2" style="margin-top:10px"><label>Promo code<select class="field" id="ann-code">' + opt("", "None", D.code) + annData.codes.map((c) => opt(c, c, D.code)).join("") + "</select></label>" +
       '<label>Button<select class="field" id="ann-action">' + opt("menu", "Order now (menu)", D.action) + opt("code", "Use the code", D.action) +
         annData.categories.map((c) => opt("cat:" + c.id, "Open " + c.emoji + " " + c.name, D.action)).join("") + "</select></label></div>" +
@@ -736,9 +736,6 @@
       lastSig = ""; paint();
     } catch (e) { toast("That photo didn't work. Try another one."); } finally { URL.revokeObjectURL(url); }
   }
-  document.addEventListener("change", (e) => {
-    if (G._view === "staff" && e.target.id === "ann-photo" && e.target.files && e.target.files[0]) { annPhoto(e.target.files[0]); e.target.value = ""; }
-  });
 
   function exampleFee(d, km) {
     const base = d.base_fee == null ? shopRules.restaurant_fee : d.base_fee;
@@ -852,6 +849,7 @@
       lastSig = ""; paint(); return;
     }
     if (d.anntheme) { annCollect(); annDraft.theme = d.anntheme; annDraft.emoji = ""; lastSig = ""; paint(); haptic("light"); return; }
+    if (t.hasAttribute("data-annphoto")) { annCollect(); G.pickFile("image/*", "", annPhoto); return; }
     if (t.hasAttribute("data-annnophoto")) { annCollect(); annDraft.image = ""; annDraft.preview = ""; lastSig = ""; paint(); return; }
     if (d.annpreview) {
       if (d.annpreview === "live") return G.showAnnouncement(annData.live, "preview");
@@ -1100,7 +1098,7 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || G._view !== "staff") return;
     keepAwake();
-    refresh(true).finally(() => schedule());
+    refresh(!(MANAGER() && FORM_TABS.includes(tab))).finally(() => schedule());
   });
 
   // ---------------- open / close ----------------

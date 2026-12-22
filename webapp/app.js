@@ -1136,12 +1136,26 @@
       return { data: c.toDataURL("image/jpeg", 0.85) };
     } catch (e) { throw bad(); } finally { URL.revokeObjectURL(url); }
   }
-  document.addEventListener("change", (e) => {
-    const f = e.target.files && e.target.files[0];
-    if (e.target.id === "rc-file" && f) sendReceipt(f);
-    if (e.target.id === "rd-photo" && f) riderPhoto(f);
-    if (e.target.files) e.target.value = "";   // the same file can be picked again
-  });
+  // One file input for the whole app, kept outside the screens. Opening the phone's picker sends the app to the
+  // background, and coming back can redraw the screen: an input inside it would be replaced before the photo
+  // arrives, and the photo would be lost.
+  let picker = null, onPick = null;
+  function pickFile(accept, capture, cb) {
+    if (!picker) {
+      picker = document.createElement("input");
+      picker.type = "file"; picker.hidden = true; picker.id = "file-picker";
+      document.body.appendChild(picker);
+      picker.addEventListener("change", () => {
+        const f = picker.files && picker.files[0], then = onPick;
+        picker.value = "";   // the same file can be picked again
+        if (f && then) then(f);
+      });
+    }
+    picker.accept = accept;
+    if (capture) picker.setAttribute("capture", capture); else picker.removeAttribute("capture");
+    onPick = cb;
+    picker.click();
+  }
 
   // ---------------- the transfer receipt, uploaded here instead of in the chat ----------------
   let rcBusy = false, doneRes = null;
@@ -1192,7 +1206,7 @@
           '</span><span class="t"><b>' + T("veh_" + k) + '</b></span><span class="dot"></span></button>').join("") + "</div>" +
         (plate ? '<div class="card"><h3>' + T("rider_plate_h") + '</h3><input class="field" id="rd-plate" autocapitalize="characters" autocomplete="off" maxlength="15" placeholder="3-A12345" value="' + esc(rider.plate) + '"></div>' : "") +
         '<div class="card rd-photo"><h3>' + T("rider_photo_h") + "</h3>" + (rider.photo ? '<img class="rd-ph" src="' + rider.photo + '" alt="">' : "") +
-          '<p class="hint">' + T("rider_photo_s") + '</p><input type="file" id="rd-photo" accept="image/*" capture="user" hidden>' +
+          '<p class="hint">' + T("rider_photo_s") + '</p>' +
           '<button class="' + (rider.photo ? "ghost" : "btn block") + '" id="rd-photo-pick">' + (rider.photo ? T("rider_photo_change") : T("rider_photo_btn")) + "</button></div>" +
         '<div class="err" id="rd-err"' + (rider.err ? "" : " hidden") + ' style="margin:12px 20px 0">' + esc(rider.err) + "</div>" +
         '<div style="height:110px"></div>';
@@ -1318,7 +1332,7 @@
     $("#app").innerHTML = '<div class="done"><div class="check"><span>✓</span></div>' + body + receipt +
       (res.next === "receipt" ? '<button class="linkbtn" data-go="menu" style="margin-top:14px">' + T("back_menu") + "</button>" :
         '<button class="linkbtn" id="to-chat" style="margin-top:18px">' + T("back_chat") + "</button>") +
-      '</div><div class="dock">' + (res.next === "receipt" ? '<input type="file" id="rc-file" accept="image/*,application/pdf" hidden><button class="btn block" id="rc-pick">' + T("upload_receipt") + " <i>📎</i></button>" :
+      '</div><div class="dock">' + (res.next === "receipt" ? '<button class="btn block" id="rc-pick">' + T("upload_receipt") + " <i>📎</i></button>" :
         '<button class="btn block" data-go="track">' + T("track_my") + " <i>→</i></button>") + "</div>";
     kickLive();
     refreshMe();
@@ -1478,8 +1492,8 @@
       closeSheet(); haptic("ok"); renderCart(); return;
     }
     if (el.id === "to-chat") { if (tg) tg.close(); else go("menu"); return; }
-    if (el.id === "rc-pick") { const f = $("#rc-file"); if (f && !rcBusy) f.click(); return; }
-    if (el.id === "rd-photo-pick") { const f = $("#rd-photo"); if (f) f.click(); return; }
+    if (el.id === "rc-pick") { if (!rcBusy) pickFile("image/*,application/pdf", "", sendReceipt); return; }
+    if (el.id === "rd-photo-pick") { pickFile("image/*", "user", riderPhoto); return; }
     if (el.id === "rd-phone") return riderPhone();
     if (el.id === "rd-send") return riderSend();
     if (d.veh) { rider.vehicle = d.veh; rider.err = ""; haptic("light"); return renderRider(); }
@@ -1608,7 +1622,7 @@
     if (e.target.closest("#menu-retry")) { $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("loading") + "</div>"; start(); }
   });
   // shared with staff.js
-  window.GH = { tg, initData, $, esc, api, fetchBlob, store, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack, showAnnouncement,
+  window.GH = { tg, initData, $, esc, api, fetchBlob, store, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack, showAnnouncement, pickFile,
     mountMap, mark, sweep, fit, locate, kmText, distKm, JIMMA, maps: () => maps,
     setView: (v) => { view = v; },
     // staff sheets are dialogs too, and Telegram's back button closes them
