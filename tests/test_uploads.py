@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import time
 
@@ -198,6 +199,23 @@ async def test_a_picture_that_is_not_a_payment_is_turned_away(tmp_path):
         assert o.receipt_check == "cbe"
         board = (await c.post("/api/staff/board", json={"initData": sign_init_data(STAFF, TOKEN)})).json()
         assert [x["receipt_note"] for x in board["orders"] if x["id"] == o.id] == ["✓ CBE screen"]
+
+
+def test_the_album_finds_an_earlier_copy_of_a_screenshot_and_nothing_else():
+    """The duplicate check kept in memory: a re-saved copy points to the order that sent it first."""
+    from PIL import Image
+    first, other = pics.telebirr(1), pics.cbe(2)
+    album = receipt_check.Album([(7, receipt_check.fingerprint(first)), (8, receipt_check.fingerprint(other)),
+                                 (9, "a" * 512)])   # an old-style print: ignored
+    resaved = io.BytesIO()
+    Image.open(io.BytesIO(first)).resize((300, 500)).save(resaved, "JPEG", quality=40)
+    copy = receipt_check.fingerprint(resaved.getvalue())
+    assert album.find(copy, other_than=1) == 7
+    assert album.find(copy, other_than=7) is None                    # the order's own receipt doesn't count
+    assert album.find(receipt_check.fingerprint(pics.telebirr(3)), 1) is None
+    album.add(10, receipt_check.fingerprint(pics.telebirr(3)))
+    assert album.find(receipt_check.fingerprint(pics.telebirr(3)), 1) == 10
+    assert receipt_check.look(b"not a picture") == (None, "")
 
 
 async def test_the_same_screenshot_on_a_second_order_is_pointed_out(tmp_path):

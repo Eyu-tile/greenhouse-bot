@@ -515,14 +515,15 @@ def routes(app) -> list:
             return JSONResponse({"error": t(lang, "bad_file")}, 400)
         # Only a telebirr or CBE payment screen gets in: selfies, food photos and the like are turned away
         # here, in a few milliseconds and without keeping them. PDFs (the bank's receipt) go to the cashier.
-        check = "pdf"
+        check, fp = "pdf", ""
         if got[1] == "photo":
-            check = await asyncio.to_thread(receipt_check.kind, got[0]) or ""
+            seen = await asyncio.to_thread(receipt_check.look, got[0])   # one decode: the check and the fingerprint
+            check, fp = seen.kind or "", seen.fp
             if not check and RECEIPT_CHECK:
                 log.info("receipt refused by the check (chat %s)", user["id"])
                 return JSONResponse({"error": t(lang, "not_receipt")}, 400)
         try:
-            return JSONResponse(await bot.receipt_from_app(user, *got, check=check))
+            return JSONResponse(await bot.receipt_from_app(user, *got, check=check, fp=fp))
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
 

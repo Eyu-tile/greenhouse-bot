@@ -1,200 +1,299 @@
-"""Is an uploaded picture a telebirr or CBE payment screenshot? A light check, no OCR.
+"""Is an uploaded picture a telebirr / CBE payment screenshot? A light check, no OCR.
 
-Both apps end a payment on a screen with a fixed look, and that look is what we test:
+Both apps, and the USSD menus, end a payment on a screen with a fixed look, and that look is what we test:
   telebirr  white screen, a lime-green circle with a tick at the top centre ("Successful" under it)
   CBE       a purple band across the top, a purple circle with a tick at the top centre, in a white ring
   USSD      the bank's answer to *889# / *127# in the phone's own pop-up (Android: a grey panel of text on a
             darkened screen; iPhone: grey screen, text in the middle, white and black buttons at the bottom)
-The picture is shrunk to 120 px wide and scanned once: a few milliseconds, no model, no extra library.
-It stops selfies, food photos, memes and chat screenshots (a USSD pop-up is told apart by its shape,
-not its words, so a dark-mode dialog with several lines of text can pass for one). It does not prove the money arrived
-(an edited screenshot passes): the cashier still checks every receipt before accepting.
+It stops selfies, food photos, memes and chat screenshots. It does not prove the money arrived (an edited
+screenshot passes, and a USSD pop-up is told apart by its shape, not its words, so a dark-mode dialog with
+several lines of text can pass for one): the cashier still checks every receipt before accepting.
 
-`fingerprint` gives a small grey thumbnail of the picture, so the same screenshot sent again for
-another order can be pointed out to the cashier.
+Fast on purpose (about 1-2 ms of one core): the JPEG is decoded straight at 1/4 or 1/8 of its size, once;
+colour rules run as lookup tables over the whole image inside Pillow (C), and are counted with histograms;
+patches of the brand colour are found a row's run at a time, not a pixel at a time. `look` also returns a
+tiny grey thumbnail (the fingerprint); `Album` keeps the kept receipts' fingerprints in memory and checks a
+new one against 2000 of them in about 2 ms, so the same screenshot sent again for another order (even
+shrunk or saved again) can be pointed out to the cashier.
 """
 from __future__ import annotations
 
 import io
-from collections import deque
+import re
+from typing import NamedTuple
 
-from PIL import Image
+from PIL import Image, ImageChops
 
-W = 120                      # width the picture is scanned at
+W = 120                      # width the picture is checked at
+FP = (48, 96)                # fingerprint: a 48x96 grey thumbnail in 16 shades
+FP_CHANGED, FP_SAME = 5, 4   # same screenshot: at most 4 of its cells changed by more than 5 shades
+ALBUM = 2000                 # fingerprints kept in memory for the duplicate check
+COARSE = 4                   # the duplicate pre-check looks at 4x4 blocks of the fingerprint (12x24)
 TOP = 0.40                   # the tick circle sits in the top 40% of the screen
 
 
-def _telebirr(r: int, g: int, b: int) -> bool:   # lime green, about (141, 199, 63)
-    return 100 <= r <= 190 and 165 <= g <= 230 and b <= 120 and g - r >= 35 and g - b >= 85
+class Look(NamedTuple):
+    kind: str | None         # "telebirr", "cbe", "ussd", or None: not a payment screen
+    fp: str                  # the fingerprint ("" when the picture can't be read)
 
 
-def _cbe(r: int, g: int, b: int) -> bool:        # purple, about (123, 30, 161)
-    return 80 <= r <= 175 and g <= 90 and 120 <= b <= 215 and b - g >= 70 and r - g >= 40
+# ---- lookup tables: 0 / 255 per value, applied to a whole band at once ----
+def _lut(test) -> list[int]:
+    return [255 if test(v) else 0 for v in range(256)]
 
 
-def _white(r: int, g: int, b: int) -> bool:
-    return r >= 232 and g >= 232 and b >= 232
+_TB = (_lut(lambda v: 100 <= v <= 190), _lut(lambda v: 165 <= v <= 230), _lut(lambda v: v <= 120),
+       _lut(lambda v: v >= 35), _lut(lambda v: v >= 85))           # r, g, b, g-r, g-b  ~ (141, 199, 63)
+_CB = (_lut(lambda v: 80 <= v <= 175), _lut(lambda v: v <= 90), _lut(lambda v: 120 <= v <= 215),
+       _lut(lambda v: v >= 70), _lut(lambda v: v >= 40))           # r, g, b, b-g, r-g  ~ (123, 30, 161)
+_WHITE = _lut(lambda v: v >= 232)
+_DARK = bytes(1 if v < 22 else 0 for v in range(256))
+_Q6 = bytes(v // 6 for v in range(256))
 
 
-def _shrink(data: bytes) -> Image.Image | None:
+def _and(*imgs: Image.Image) -> Image.Image:
+    out = imgs[0]
+    for img in imgs[1:]:
+        out = ImageChops.darker(out, img)
+    return out
+
+
+def _decode(data: bytes) -> Image.Image | None:
     try:
         img = Image.open(io.BytesIO(data))
-        img.draft("RGB", (W * 2, W * 6))          # a JPEG decodes at a fraction of its size: cheap
-        img = img.convert("RGB")
+        if img.width < 200 or img.height < 300:   # too small to be a phone screenshot
+            return None
+        img.draft("RGB", (W, W))   # a JPEG decodes at 1/2, 1/4 or 1/8 of its size: most of the saving
+        return img.convert("RGB")
     except Exception:   # noqa: BLE001 - not a picture we can read
         return None
-    w, h = img.size
-    if w < 200 or h < 300:
-        return None
-    return img.resize((W, max(1, round(W * h / w))), Image.BILINEAR)
 
 
-def _tick_circle(px, w: int, h: int, colour) -> tuple[float, float] | None:
-    """Centre (as fractions of the width and height) of a filled circle of `colour` near the top centre."""
+def _fingerprint(grey: Image.Image) -> str:
+    """A 48x96 grey thumbnail (16 shades) without the phone's status bar and bottom edge, one hex digit a cell."""
+    w, h = grey.size
+    small = grey.crop((0, int(h * 0.05), w, int(h * 0.95))).resize(FP, Image.BOX).point(lambda v: v >> 4)
+    return small.tobytes().hex()[1::2]
+
+
+_RUN = re.compile(rb"\xff+")
+
+
+def _tick_circle(mask: Image.Image, w: int, h: int) -> tuple[float, float] | None:
+    """Centre (fractions of width and height) of a filled circle in the mask, near the top centre.
+    The patches of colour are found a run at a time (a row's stretch of coloured pixels, found in C), joined
+    to the runs they touch in the row above: a few hundred steps, not one per pixel."""
     rows = int(h * TOP)
-    seen = bytearray(w * rows)
-    for y0 in range(rows):
-        for x0 in range(w):
-            i = y0 * w + x0
-            if seen[i] or not colour(*px[x0, y0]):
-                continue
-            # one patch of the colour: flood it, keeping its box and size
-            seen[i] = 1
-            todo = deque([(x0, y0)])
-            n, x1, x2, y1, y2 = 0, x0, x0, y0, y0
-            while todo:
-                x, y = todo.popleft()
-                n += 1
-                x1, x2, y1, y2 = min(x1, x), max(x2, x), min(y1, y), max(y2, y)
-                for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
-                    if 0 <= nx < w and 0 <= ny < rows:
-                        j = ny * w + nx
-                        if not seen[j] and colour(*px[nx, ny]):
-                            seen[j] = 1
-                            todo.append((nx, ny))
-            bw, bh = x2 - x1 + 1, y2 - y1 + 1
-            cx = (x1 + x2) / 2 / w
-            # a circle a tenth to a third of the screen wide, round, in the middle, mostly filled (the tick is white)
-            if (0.08 * w <= bw <= 0.36 * w and 0.75 <= bw / bh <= 1.33 and 0.38 <= cx <= 0.62
-                    and 0.45 <= n / (bw * bh) <= 0.9):
-                return cx, (y1 + y2) / 2 / h
+    bits = mask.crop((0, 0, w, rows)).tobytes()
+    if bits.count(255) < 20:
+        return None
+    parent: list[int] = []
+    box: list[list[int]] = []      # per patch: x1, x2, y1, y2, pixels, where it starts
+    def root(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    above: list[tuple[int, int, int]] = []
+    for y in range(rows):
+        here, start = [], y * w
+        for run in _RUN.finditer(bits, start, start + w):
+            x1, x2 = run.start() - start, run.end() - 1 - start
+            patch = None
+            for a1, a2, a_patch in above:
+                if a1 <= x2 and a2 >= x1:             # touches it: the same patch
+                    r = root(a_patch)
+                    if patch is None:
+                        patch = r
+                    elif r != patch:                  # two patches meet: one now
+                        p, q = box[patch], box[r]
+                        box[patch] = [min(p[0], q[0]), max(p[1], q[1]), min(p[2], q[2]), max(p[3], q[3]),
+                                      p[4] + q[4], min(p[5], q[5])]
+                        parent[r] = patch
+            if patch is None:
+                patch = len(parent)
+                parent.append(patch)
+                box.append([x1, x2, y, y, 0, start + x1])
+            b = box[patch]
+            b[0], b[1], b[3], b[4] = min(b[0], x1), max(b[1], x2), y, b[4] + x2 - x1 + 1
+            here.append((x1, x2, patch))
+        above = here
+    patches = sorted((box[i] for i in range(len(parent)) if parent[i] == i), key=lambda b: b[5])
+    for x1, x2, y1, y2, n, _ in patches:
+        bw, bh = x2 - x1 + 1, y2 - y1 + 1
+        cx = (x1 + x2) / 2 / w
+        # a circle a tenth to a third of the screen wide, round, in the middle, mostly filled (white tick)
+        if (0.08 * w <= bw <= 0.36 * w and 0.75 <= bw / bh <= 1.33 and 0.38 <= cx <= 0.62
+                and 0.45 <= n / (bw * bh) <= 0.9):
+            return cx, (y1 + y2) / 2 / h
     return None
 
 
-def _share(px, w: int, y1: int, y2: int, colour) -> float:
-    total = hit = 0
-    for y in range(max(0, y1), min(y2, 10 ** 6)):
-        for x in range(w):
-            total += 1
-            hit += colour(*px[x, y])
-    return hit / total if total else 0.0
+def _count(mask: Image.Image) -> int:
+    return mask.histogram()[255]
 
 
 # ---- USSD answers (*889# CBE, *127# telebirr): the phone shows the bank's text in a plain pop-up ----
-# Android: the screen behind goes dark, and a grey panel nearly as wide as the screen holds several lines of
-#          light text, the reply box and "Cancel | Send" (a keyboard may follow: ignored).
-# iPhone:  the whole screen turns flat grey, the text sits in the middle, and two buttons sit at the bottom:
-#          a white one on the left ("Dismiss") and a black one on the right ("Reply").
-
-def _lum(p) -> int:
-    r, g, b = p
-    return (299 * r + 587 * g + 114 * b) // 1000
-
-
-def _grey(p) -> bool:
-    return max(p) - min(p) <= 28
-
-
-def _text_rows(L, w: int, y1: int, y2: int, bg: int, wide: bool) -> int:
-    """Rows between y1 and y2 crossed by light text on a darker background (`wide`: lines of a paragraph)."""
+def _text_rows(rows: list[bytes], w: int, bg: int, wide: bool) -> int:
+    """Rows crossed by light text on a darker background (`wide`: lines of a paragraph)."""
+    lit = bytes(1 if v >= bg + 50 else 0 for v in range(256))
     n = 0
-    for y in range(y1, y2):
-        lit = [x for x in range(w) if L[y][x] >= bg + 50]
-        if len(lit) >= w * 0.05 and (not wide or (lit[0] <= w * 0.3 and lit[-1] >= w * 0.6)):
+    for row in rows:
+        r = row.translate(lit)
+        if r.count(1) >= w * 0.05 and (not wide or (r.find(1) <= w * 0.3 and r.rfind(1) >= w * 0.6)):
             n += 1
     return n
 
 
-def _ussd(px, w: int, h: int) -> bool:
-    L = [[_lum(px[x, y]) for x in range(w)] for y in range(h)]
-    med = [sorted(row)[w // 2] for row in L]
-    # Android: the tallest run of rows whose commonest shade is the same flat grey (the panel; text, and
-    # up to three odd rows such as the reply box's line, are fine), with the dimmed screen dark above it. A keyboard below has keys
-    # and gaps in turn, so it never makes one run with the panel.
-    shade = []
-    for row in L:
-        bins: dict[int, int] = {}
-        for v in row:
-            bins[v // 6] = bins.get(v // 6, 0) + 1
-        shade.append(max(bins, key=bins.get) * 6 + 3)
-    best, start, gap = (0, 0), None, 0
-    for y in range(h + 1):
-        same = y < h and start is not None and abs(shade[y] - shade[start]) <= 6
-        if same:
-            gap = 0
-            continue
-        if start is not None and y < h and gap < 3:
-            gap += 1
-            continue
-        if start is not None:
-            end = y - gap
-            if end - start > best[1] - best[0]:
-                best = (start, end)
-        start, gap = (y if y < h and 22 <= shade[y] <= 90 else None), 0
-    top, bottom = best
-    if 0.15 * h <= bottom - top <= 0.5 * h and top >= 0.1 * h:
-        above = range(int(h * 0.08), top)
-        dark = sum(1 for y in above if med[y] < 22)
-        bg = shade[top]
-        if dark >= 0.7 * len(above) and _text_rows(L, w, top, bottom, bg, wide=True) >= 8:
-            return True
-    # iPhone: flat grey everywhere, the white | black buttons at the bottom, text in the middle
-    flat = sorted(v for row in L for v in row)
-    bg = flat[len(flat) // 2]
-    if not 60 <= bg <= 140 or sum(1 for v in flat if abs(v - bg) <= 12) < 0.6 * len(flat):
+def _ussd(grey: Image.Image) -> bool:
+    w, h = grey.size
+    data = grey.tobytes()
+    rows = [data[y * w:(y + 1) * w] for y in range(h)]
+    # Android: the screen behind the pop-up is dimmed, so the band just under the status bar is dark
+    band = range(int(h * 0.08), int(h * 0.10))
+    if sum(1 for y in band if rows[y].translate(_DARK).count(1) * 2 > w) >= 0.7 * len(band):
+        # the panel: the tallest run of rows whose commonest shade is one flat grey (text, and up to three
+        # odd rows such as the reply box's line, are fine). A keyboard below has keys and gaps in turn,
+        # so it never makes one run with the panel.
+        shade = []
+        for row in rows:
+            q = row.translate(_Q6)
+            shade.append(max(set(q), key=q.count) * 6 + 3)
+        best, start, gap = (0, 0), None, 0
+        for y in range(h + 1):
+            if y < h and start is not None and abs(shade[y] - shade[start]) <= 6:
+                gap = 0
+                continue
+            if start is not None and y < h and gap < 3:
+                gap += 1
+                continue
+            if start is not None and y - gap - start > best[1] - best[0]:
+                best = (start, y - gap)
+            start, gap = (y if y < h and 22 <= shade[y] <= 90 else None), 0
+        top, bottom = best
+        if 0.15 * h <= bottom - top <= 0.5 * h and top >= 0.1 * h:
+            above = range(int(h * 0.08), top)
+            dark = sum(1 for y in above if rows[y].translate(_DARK).count(1) * 2 > w)
+            if dark >= 0.7 * len(above) and _text_rows(rows[top:bottom], w, shade[top], wide=True) >= 8:
+                return True
         return False
-    left, right = range(int(w * 0.07), int(w * 0.45)), range(int(w * 0.57), int(w * 0.93))
+    # iPhone: flat grey everywhere, the white | black buttons at the bottom, text in the middle
+    hist = grey.histogram()
+    total, acc, bg = w * h, 0, 0
+    for v, c in enumerate(hist):
+        acc += c
+        if acc * 2 >= total:
+            bg = v
+            break
+    if not 60 <= bg <= 140 or sum(hist[max(0, bg - 12):bg + 13]) < 0.6 * total:
+        return False
+    x1, x2, x3, x4 = int(w * 0.07), int(w * 0.45), int(w * 0.57), int(w * 0.93)
+    white = bytes(1 if v >= 215 else 0 for v in range(256))
+    black = bytes(1 if v <= 40 else 0 for v in range(256))
     buttons = sum(1 for y in range(int(h * 0.8), int(h * 0.985))
-                  if sum(L[y][x] >= 215 for x in left) >= 0.8 * len(left)
-                  and sum(L[y][x] <= 40 for x in right) >= 0.8 * len(right))
-    return buttons >= 3 and _text_rows(L, w, int(h * 0.25), int(h * 0.8), bg, wide=False) >= 6
+                  if rows[y][x1:x2].translate(white).count(1) >= 0.8 * (x2 - x1)
+                  and rows[y][x3:x4].translate(black).count(1) >= 0.8 * (x4 - x3))
+    return buttons >= 3 and _text_rows(rows[int(h * 0.25):int(h * 0.8)], w, bg, wide=False) >= 6
+
+
+def look(data: bytes) -> Look:
+    """What the picture is, and its fingerprint: one decode for both."""
+    img = _decode(data)
+    if img is None:
+        return Look(None, "")
+    grey = img.convert("L")
+    fp = _fingerprint(grey)
+    w, h = img.size
+    if h < w * 1.2:              # a phone screen is tall; a landscape photo is not
+        return Look(None, fp)
+    img = img.resize((W, max(1, round(W * h / w))), Image.BILINEAR)
+    grey = img.convert("L")
+    w, h = img.size
+    r, g, b = img.split()
+    green = _and(r.point(_TB[0]), g.point(_TB[1]), b.point(_TB[2]),
+                 ImageChops.subtract(g, r).point(_TB[3]), ImageChops.subtract(g, b).point(_TB[4]))
+    if _tick_circle(green, w, h):
+        white = _and(r.point(_WHITE), g.point(_WHITE), b.point(_WHITE))
+        if _count(white) >= 0.45 * w * h:
+            return Look("telebirr", fp)
+    purple = _and(r.point(_CB[0]), g.point(_CB[1]), b.point(_CB[2]),
+                  ImageChops.subtract(b, g).point(_CB[3]), ImageChops.subtract(r, g).point(_CB[4]))
+    c = _tick_circle(purple, w, h)
+    if c and c[1] <= 0.32:
+        y1, y2 = int(h * 0.04), int(h * 0.10)
+        if _count(purple.crop((0, y1, w, y2))) >= 0.5 * w * (y2 - y1):
+            return Look("cbe", fp)
+    return Look("ussd" if _ussd(grey) else None, fp)
 
 
 def kind(data: bytes) -> str | None:
     """'telebirr', 'cbe', 'ussd', or None when the picture doesn't look like a payment screen."""
-    img = _shrink(data)
-    if img is None:
-        return None
-    w, h = img.size
-    if h < w * 1.2:              # a phone screen is tall; a landscape photo is not
-        return None
-    px = img.load()
-    if _tick_circle(px, w, h, _telebirr) and _share(px, w, 0, h, _white) >= 0.45:
-        return "telebirr"
-    c = _tick_circle(px, w, h, _cbe)
-    if c and c[1] <= 0.32 and _share(px, w, int(h * 0.04), int(h * 0.10), _cbe) >= 0.5:
-        return "cbe"
-    if _ussd(px, w, h):
-        return "ussd"
-    return None
+    return look(data).kind
 
 
 def fingerprint(data: bytes) -> str:
-    """A 16x32 grey thumbnail (16 shades) of the picture without the phone's status bar, as hex."""
-    try:
-        img = Image.open(io.BytesIO(data))
-        img.draft("L", (128, 256))
-        img = img.convert("L")
-    except Exception:   # noqa: BLE001
-        return ""
-    w, h = img.size
-    img = img.crop((0, int(h * 0.05), w, int(h * 0.95))).resize((16, 32), Image.BOX)
-    return "".join("%x" % (v >> 4) for v in img.tobytes())
+    return look(data).fp
+
+
+_HEX = bytes.maketrans(b"0123456789abcdef", bytes(range(16)))
+
+
+def _thumb(fp: str) -> Image.Image | None:
+    if len(fp) != FP[0] * FP[1] or fp.strip("0123456789abcdef"):   # empty, or made by an older version
+        return None
+    return Image.frombytes("L", FP, fp.encode().translate(_HEX))
+
+
+def _same(x: Image.Image, y: Image.Image) -> bool:
+    """Saving again blurs everything a little; another receipt (same app, same layout) changes a few places
+    a lot: its amount, time and ID. So count the cells that changed a lot (measured on real receipts, shrunk
+    and re-saved: a copy changes at most 2, two different receipts at least 8)."""
+    return sum(ImageChops.difference(x, y).histogram()[FP_CHANGED + 1:]) <= FP_SAME
 
 
 def same_picture(a: str, b: str) -> bool:
-    """True when two fingerprints are (nearly) the same screenshot."""
-    if not a or len(a) != len(b):
-        return False
-    diff = sum(abs(int(x, 16) - int(y, 16)) for x, y in zip(a, b))
-    return diff <= len(a) // 16   # on average less than one shade in 16 apart
+    """True when two fingerprints are the same screenshot, even shrunk or saved again at another quality."""
+    x, y = _thumb(a), _thumb(b)
+    return x is not None and y is not None and _same(x, y)
+
+
+_OFF = _lut(lambda v: v > 1)
+
+
+class Album:
+    """The fingerprints of the kept receipts, newest first, kept in memory so a new receipt is compared
+    without asking the database. First all of them at once on 12x24 blocks (one pass in C: a copy differs
+    in no block, another receipt in several), then in full only the few that pass."""
+
+    def __init__(self, rows: list[tuple[int, str]]) -> None:
+        self._seen: list[tuple[int, Image.Image, bytes]] = []   # order, fingerprint, its 12x24 blocks
+        for order_id, fp in rows[:ALBUM]:
+            self._put(len(self._seen), order_id, fp)
+        self._all: bytes | None = None
+
+    def _put(self, at: int, order_id: int, fp: str) -> None:
+        thumb = _thumb(fp)
+        if thumb is not None:
+            self._seen.insert(at, (order_id, thumb, thumb.reduce(COARSE).tobytes()))
+
+    def find(self, fp: str, other_than: int) -> int | None:
+        """The order that already sent this screenshot, if one did."""
+        thumb = _thumb(fp)
+        if thumb is None or not self._seen:
+            return None
+        small = thumb.reduce(COARSE)
+        size, n = len(small.tobytes()), len(self._seen)
+        if self._all is None:
+            self._all = b"".join(blocks for _, _, blocks in self._seen)
+        tall = (small.width, small.height * n)
+        off = ImageChops.difference(Image.frombytes("L", tall, self._all),
+                                    Image.frombytes("L", tall, small.tobytes() * n)).point(_OFF).tobytes()
+        for i, (order_id, seen, _) in enumerate(self._seen):
+            if off.count(255, i * size, (i + 1) * size) <= 3 and order_id != other_than and _same(thumb, seen):
+                return order_id
+        return None
+
+    def add(self, order_id: int, fp: str) -> None:
+        self._seen = [e for e in self._seen if e[0] != order_id][:ALBUM - 1]
+        self._put(0, order_id, fp)
+        self._all = None

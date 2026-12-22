@@ -22,6 +22,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 import weakref
 from dataclasses import dataclass, replace
@@ -145,7 +146,8 @@ class AppReceipt:
     """A payment receipt uploaded in the Mini App. It goes straight into our database, never through a chat."""
     data: bytes
     kind: str        # "photo" or "pdf"
-    check: str = ""  # what receipt_check saw: "telebirr", "cbe" or "pdf" ("" when the check is off)
+    check: str = ""  # what receipt_check saw: "telebirr", "cbe", "ussd" or "pdf" ("" when the check is off)
+    fp: str = ""     # its fingerprint (receipt_check), to spot the same screenshot sent for another order
 
 
 class RestaurantBot(StaffMixin, OpsMixin):
@@ -154,6 +156,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if saved.lstrip("-").isdigit():  # the group an owner picked with /setgroup
             cfg = replace(cfg, kitchen_chat_id=int(saved), support_chat_id=int(saved))
         self.cfg = cfg
+        self._album: receipt_check.Album | None = None   # fingerprints of kept receipts (duplicate check)
+        self._album_lock = threading.Lock()
         self._staff_chats = filters.Chat(chat_id=[c for c in {cfg.kitchen_chat_id, cfg.support_chat_id} if c])
         self.source = source
         self.store = store
@@ -846,15 +850,20 @@ class RestaurantBot(StaffMixin, OpsMixin):
         payment can honestly come back after a rejected order)."""
         note, fp = receipt.check, ""
         if receipt.kind == "photo":
-            fp = receipt_check.fingerprint(receipt.data)
-            for other, seen in self.store.receipt_fingerprints():
-                if other != order_id and receipt_check.same_picture(fp, seen):
-                    note += f"|same:{other}"
-                    break
+            fp = receipt.fp or receipt_check.fingerprint(receipt.data)
+            with self._album_lock:
+                if self._album is None:   # once per start: later receipts are added as they come
+                    self._album = receipt_check.Album(self.store.receipt_fingerprints())
+                other = self._album.find(fp, order_id)
+            if other is not None:
+                note += f"|same:{other}"
         self.store.save_receipt(order_id, receipt.kind, receipt.data, fp)
+        if fp:
+            with self._album_lock:
+                self._album.add(order_id, fp)
         return note
 
-    async def receipt_from_app(self, user: dict, data: bytes, kind: str, check: str = "") -> dict:
+    async def receipt_from_app(self, user: dict, data: bytes, kind: str, check: str = "", fp: str = "") -> dict:
         """A transfer receipt uploaded in the Mini App. It is saved with the order in our database (nothing is
         posted in any chat) and the cashier checks it on the order board before accepting.
         `kind` is "photo" or "pdf". Raises ValueError with a message for the customer."""
@@ -864,7 +873,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             if s.stage != "receipt" or not self.menu.cart_lines(s.cart):
                 raise ValueError(tr(lang, "receipt_none"))
             ctx = self.ctx
-            sent = AppReceipt(data, "pdf" if kind == "pdf" else "photo", check)   # kept in our database, not a chat
+            sent = AppReceipt(data, "pdf" if kind == "pdf" else "photo", check, fp)   # kept in our database, not a chat
             update = None
             pending = self._json_setting(f"pending:{s.user_id}", {})
             at = pending.get("at")
