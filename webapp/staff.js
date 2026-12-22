@@ -621,7 +621,7 @@
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Loyalty reward</h3><div class="hint">After every N delivered orders, the next one is cheaper.</div></div>' + tog("loyalty.enabled", R.loyalty.enabled) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>Every' + num("loyalty.every", R.loyalty.every, "orders") + "</label><label>Reward" + num("loyalty.reward", birr(R.loyalty.reward), "birr off") + "</label></div></div>" +
       (owner ? '<div style="margin:0 16px"><button class="btn block" data-saverules>SAVE SHOP RULES <i>✓</i></button></div>' : "") +
-      promosCard(owner) + '<div style="height:40px"></div>';
+      promosCard(owner) + paymentsCard() + '<div style="height:40px"></div>';
   }
   // ---------------- managers: the pop-up in the customer app ----------------
   const ANN_LOOKS = [["holiday", "🎉", "Holiday"], ["hot", "🔥", "Offer"], ["new", "🍔", "New dish"], ["info", "📢", "News"]];
@@ -756,6 +756,33 @@
         '<label>Value<input class="field" id="pr-value" inputmode="decimal" placeholder="10"></label><label>Min order (birr)<input class="field" id="pr-min" inputmode="decimal" placeholder="0"></label>' +
         '<label>Max uses (all)<input class="field" id="pr-max" inputmode="numeric" placeholder="no limit"></label><label>Valid for (days)<input class="field" id="pr-days" inputmode="numeric" placeholder="no end"></label></div>' +
         '<button class="btn block sm" style="margin-top:12px" data-addpromo>ADD CODE <i>＋</i></button></div>' : "");
+  }
+  // ---------------- owner: how customers pay (cash and the accounts they transfer to) ----------------
+  let payData = null;
+  function paymentsCard() {
+    if (!payData) { api("/api/staff/payments", {}).then((r) => { payData = r; lastSig = ""; paint(); }).catch(() => {}); return ""; }
+    const own = payData.can_edit, dis = own ? "" : " disabled";
+    const tog = (attr, on, label) => '<button class="toggle' + (on ? " on" : "") + '" ' + attr + ' aria-pressed="' + !!on + '" aria-label="' + esc(label) + '"' + dis + "><i></i></button>";
+    const rows = payData.accounts.map((a, i) => '<div class="card pay-acc">' +
+      '<div class="row-between"><b>' + esc(a.name || "New account") + (a.kind === "other" && a.name ? ' <small class="muted">· receipts checked by eye</small>' : "") + "</b>" +
+        '<span class="row-between" style="gap:8px"><small class="muted">' + (a.on ? "Shown" : "Hidden") + "</small>" + tog('data-paytog="' + i + '"', a.on, "Show " + (a.name || "account")) + "</span></div>" +
+      '<div class="grid2" style="margin-top:10px"><label>Name<input class="field" id="pa-name-' + i + '" maxlength="30" placeholder="Awash Bank" value="' + esc(a.name) + '"' + dis + "></label>" +
+        '<label>Account holder<input class="field" id="pa-hold-' + i + '" maxlength="60" placeholder="optional" value="' + esc(a.holder || "") + '"' + dis + "></label>" +
+        '<label style="grid-column:1/-1">Account number<input class="field" id="pa-acc-' + i + '" inputmode="tel" maxlength="34" placeholder="0912345678" value="' + esc(a.account) + '"' + dis + "></label></div>" +
+      (own ? '<div style="margin-top:10px;text-align:right"><button class="mini danger" data-paydel="' + i + '">Remove</button></div>' : "") + "</div>").join("");
+    return '<div class="sub-h">PAYMENT ACCOUNTS</div>' + (own ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
+      '<div class="card"><div class="row-between"><div><h3 style="margin:0">Cash</h3><div class="hint">Cash on delivery, or at pickup.</div></div>' + tog("data-paycash", payData.cash, "Cash") + "</div></div>" +
+      '<p class="hint" style="margin:0 16px 8px">Customers see every account that is shown, with its number, and send a receipt after paying. telebirr and CBE screenshots are checked automatically; for other banks and wallets the cashier checks the receipt by eye.</p>' +
+      (rows || '<div class="card"><span class="muted">No accounts yet: customers can only pay cash.</span></div>') +
+      (own ? '<div style="margin:0 16px">' + (payData.accounts.length < payData.max ? '<button class="ghost" style="width:100%;margin-bottom:12px" data-payadd>＋ Add another account (bank, wallet…)</button>' : "") +
+        '<button class="btn block sm" data-paysave>SAVE ACCOUNTS <i>✓</i></button></div>' : "");
+  }
+  function payCollect() {
+    if (!payData) return;
+    payData.accounts.forEach((a, i) => {
+      const v = (id) => { const el = document.getElementById(id + i); return el ? el.value : null; };
+      if (v("pa-name-") !== null) { a.name = v("pa-name-"); a.account = v("pa-acc-"); a.holder = v("pa-hold-"); }
+    });
   }
   async function loadRules() {
     try { shopRules = await api("/api/staff/rules", {}); } catch (e) { toast(e.message); return; }
@@ -1007,6 +1034,22 @@
     }
     if (t.hasAttribute("data-saverules")) {
       try { shopRules = await api("/api/staff/rules", { rules: readRules() }); haptic("ok"); toast("Saved ✅"); G.refreshMenu().catch(() => {}); } catch (err) { haptic("heavy"); toast(err.message); }
+      lastSig = ""; paint(); return;
+    }
+    if (t.hasAttribute("data-payadd")) { payCollect(); payData.accounts.push({ name: "", account: "", holder: "", on: true, kind: "other" }); lastSig = ""; paint(); return; }
+    if (d.paytog != null) { payCollect(); const a = payData.accounts[+d.paytog]; if (a) a.on = !a.on; lastSig = ""; paint(); return; }
+    if (t.hasAttribute("data-paycash")) { payCollect(); payData.cash = !payData.cash; lastSig = ""; paint(); return; }
+    if (d.paydel != null) {
+      payCollect();
+      const a = payData.accounts[+d.paydel];
+      if (!a) return;
+      if (!a.name && !a.account) { payData.accounts.splice(+d.paydel, 1); lastSig = ""; paint(); return; }
+      return confirmThen("Remove " + (a.name || "this account") + "? Press SAVE ACCOUNTS afterwards.", () => { payData.accounts.splice(+d.paydel, 1); lastSig = ""; paint(); });
+    }
+    if (t.hasAttribute("data-paysave")) {
+      payCollect();
+      try { payData = await api("/api/staff/payments", { save: { cash: payData.cash, accounts: payData.accounts } }); haptic("ok"); toast("Saved ✅ customers see it now"); G.refreshMenu().catch(() => {}); }
+      catch (err) { haptic("heavy"); toast(err.message); }
       lastSig = ""; paint(); return;
     }
     if (t.hasAttribute("data-addpromo")) {

@@ -4,6 +4,7 @@ All of them are kept as JSON in the `settings` table:
   rules       delivery zone and fee by distance, opening hours, order limits, alarms, loyalty
   promos      promo codes
   menu_edits  price changes, hidden dishes and extra dishes on top of the website menu
+  payments    cash on/off and the accounts customers transfer to (telebirr, banks, wallets)
   blocked     customers who may not order
 
 Money is in cents, like everywhere else in the bot.
@@ -200,6 +201,70 @@ def promo_discount(promo: dict, subtotal: int, fee: int) -> int:
     if promo["kind"] == "percent":
         return int(round(subtotal * promo["value"] / 100 / 100.0)) * 100
     return min(promo["value"], subtotal + fee)
+
+
+# ---- payment accounts --------------------------------------------------------------
+MAX_ACCOUNTS = 8
+_CONTROL = re.compile(r"[\x00-\x1f\x7f<>]")
+
+
+def account_kind(name: str) -> str:
+    """Which payment screen a receipt for this account should look like: 'telebirr' and 'cbe' screens are
+    recognised by the receipt check; any other bank or wallet is 'other' and the cashier checks it by eye."""
+    n = " ".join(str(name or "").lower().split())
+    if "telebirr" in n or n in ("tele birr", "tele"):
+        return "telebirr"
+    if n in ("cbe", "commercial bank", "commercial bank of ethiopia", "cbe mobile") or (n.startswith("cbe ") and "birr" not in n):
+        return "cbe"
+    return "other"
+
+
+def clean_accounts(raw) -> list[dict]:
+    """The owner's list of accounts, checked. Orders remember the account by its name, so names are unique."""
+    if not isinstance(raw, list):
+        raise ValueError("Check the accounts.")
+    if len(raw) > MAX_ACCOUNTS:
+        raise ValueError(f"At most {MAX_ACCOUNTS} accounts.")
+    out, seen = [], set()
+    for a in raw:
+        if not isinstance(a, dict):
+            raise ValueError("Check the accounts.")
+        name = " ".join(_CONTROL.sub("", str(a.get("name") or "")).split())[:30]
+        number = " ".join(str(a.get("account") or "").split())
+        holder = " ".join(_CONTROL.sub("", str(a.get("holder") or "")).split())[:60]
+        if not name and not number:
+            continue                                   # an empty row the owner added and left
+        if len(name) < 2:
+            raise ValueError("Each account needs a name, like telebirr or Awash Bank.")
+        if name.lower() in seen:
+            raise ValueError(f"Two accounts are called {name}: give each its own name.")
+        if not re.fullmatch(r"\+?[0-9][0-9 \-]{2,30}", number) or not 4 <= sum(c.isdigit() for c in number) <= 24:
+            raise ValueError(f"Check the account number for {name}: digits only (spaces and dashes are fine).")
+        seen.add(name.lower())
+        out.append({"name": name, "account": number, "holder": holder, "on": bool(a.get("on", True)),
+                    "kind": account_kind(name)})
+    return out
+
+
+def clean_payments(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("Check the payment settings.")
+    accounts = clean_accounts(raw.get("accounts", []))
+    cash = bool(raw.get("cash", True))
+    if not cash and not any(a["on"] for a in accounts):
+        raise ValueError("Customers need at least one way to pay: keep cash on, or show an account.")
+    return {"cash": cash, "accounts": accounts}
+
+
+def apply_payments(menu: Menu, payments: dict | None) -> Menu:
+    """The menu with the owner's payment settings in place of restaurant.json's (the base is not changed)."""
+    if not payments:
+        return menu
+    shown = [{"name": a["name"], "account": a["account"], "holder": a.get("holder", ""), "kind": a.get("kind", "other")}
+             for a in payments["accounts"] if a.get("on")]
+    out = copy.copy(menu)
+    out.restaurant = replace(menu.restaurant, cash=bool(payments["cash"]), transfer_accounts=shown)
+    return out
 
 
 # ---- menu edits ------------------------------------------------------------------

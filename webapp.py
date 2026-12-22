@@ -35,6 +35,7 @@ from urllib.parse import parse_qsl
 
 import db
 import receipt_check
+import rules as R
 from cards import photo_key
 from watch import ANY_ORDER, MAX_WAIT
 from i18n_extra import t
@@ -192,7 +193,8 @@ def menu_payload(bot) -> dict:
         },
         "payments": {
             "cash": r.cash,
-            "transfers": [{"index": n, "name": a["name"], "account": a["account"], "holder": a.get("holder", "")}
+            "transfers": [{"index": n, "name": a["name"], "account": a["account"], "holder": a.get("holder", ""),
+                           "kind": a.get("kind") or R.account_kind(a["name"])}
                           for n, a in enumerate(r.active_transfer_accounts)],
             "card": bool(bot.cfg.payment_provider_token),
             "chapa": bool(bot.chapa),
@@ -524,10 +526,15 @@ def routes(app) -> list:
             return JSONResponse({"error": t(lang, "bad_file")}, 400)
         # Only a telebirr or CBE payment screen gets in: selfies, food photos and the like are turned away
         # here, in a few milliseconds and without keeping them. PDFs (the bank's receipt) go to the cashier.
+        # Other banks and wallets the owner added have screens the check doesn't know: those go to the cashier.
         check, fp = "pdf", ""
         if got[1] == "photo":
             seen = await asyncio.to_thread(receipt_check.look, got[0])   # one decode: the check and the fingerprint
             check, fp = seen.kind or "", seen.fp
+            wait = bot.awaiting_receipt(user["id"])
+            known = not wait or (wait["account"].get("kind") or R.account_kind(wait["account"]["name"])) != "other"
+            if not check and not known:
+                check = "other"
             if not check and RECEIPT_CHECK:
                 log.info("receipt refused by the check (chat %s)", user["id"])
                 return JSONResponse({"error": t(lang, "not_receipt")}, 400)
@@ -997,6 +1004,23 @@ def routes(app) -> list:
         return JSONResponse({"promos": [{"code": c, **p, "used": bot.store.count_promo_uses(c)}
                                         for c, p in sorted(all_.items())]})
 
+    async def payments(request: Request):
+        """Cash on/off and the accounts customers transfer to. Managers see them; only the owner changes them,
+        because a changed account number sends customers' money somewhere else."""
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        if "save" in body:
+            if role != OWNER:
+                return JSONResponse({"error": "Only the owner can change the payment accounts."}, 403)
+            try:
+                await bot.save_payments(body["save"], user["id"])
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, 400)
+            bot.waiter.set_menu(bot.menu)
+        p = bot.payments
+        return JSONResponse({"cash": p["cash"], "accounts": p["accounts"], "can_edit": role == OWNER, "max": R.MAX_ACCOUNTS})
+
     async def block(request: Request):
         user, _, body, err = await _staff(request, OWNER, ADMIN)
         if err:
@@ -1173,6 +1197,7 @@ def routes(app) -> list:
         r("/api/staff/photo", photo, post),
         r("/api/staff/rules", rules_, post),
         r("/api/staff/promos", promos, post),
+        r("/api/staff/payments", payments, post),
         r("/api/staff/announcement", announcement, post),
         r("/api/staff/daily", daily, post),
         r("/api/staff/block", block, post),

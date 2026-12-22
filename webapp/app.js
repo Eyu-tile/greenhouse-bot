@@ -818,7 +818,7 @@
     const restricted = form.when || (discount() && !(q && q.promo === "LOYALTY"));   // the loyalty reward works with card too
     if (M.payments.cash) pays.push({ id: "cash", ic: "💵", t: t("cash"), s: form.fulfillment === "delivery" ? t("cash_rider") : t("cash_pickup") });
     if (M.payments.chapa) pays.push({ id: "chapa", ic: "⚡", t: t("chapa"), s: t("chapa_s") });
-    M.payments.transfers.forEach((a) => pays.push({ id: "tr:" + a.index, ic: a.name.toLowerCase().includes("tele") ? "📱" : "🏦", t: a.name, s: t("transfer_to", { acc: a.account }) }));
+    M.payments.transfers.forEach((a) => pays.push({ id: "tr:" + a.index, ic: a.kind === "telebirr" || /birr|pesa|wallet|tele/i.test(a.name) ? "📱" : "🏦", t: a.name, s: t("transfer_to", { acc: a.account }) }));
     if (M.payments.card && !restricted) pays.push({ id: "card", ic: "💳", t: t("card"), s: t("card_s") });
     return pays;
   }

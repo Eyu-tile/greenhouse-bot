@@ -153,6 +153,53 @@ class OpsMixin:
         self._save_json("rules", rules)
         return rules
 
+    # ---- how customers pay: cash on/off and the transfer accounts (owner only) ----
+    @property
+    def payments(self) -> dict:
+        """The owner's payment settings; until the owner saves any, the ones in restaurant.json."""
+        saved = self._json_setting("payments", {})
+        if saved.get("accounts") is not None:
+            try:
+                return R.clean_payments(saved)
+            except ValueError:
+                log.warning("saved payment settings unreadable: using restaurant.json")
+        r = self.source.menu.restaurant
+        accounts = [{"name": a.get("name", ""), "account": a.get("account", ""), "holder": a.get("holder", ""), "on": True}
+                    for a in r.transfer_accounts if a.get("account")]
+        try:
+            return {"cash": r.cash, "accounts": R.clean_accounts(accounts)}
+        except ValueError:
+            return {"cash": r.cash, "accounts": []}
+
+    async def save_payments(self, new: dict, by: int) -> dict:
+        """Save the owner's payment settings and tell every owner what changed: a changed account number
+        sends customers' money somewhere else, so no change goes unseen."""
+        old = self.payments
+        got = R.clean_payments(new)
+        self._save_json("payments", got)
+        log.info("payment settings changed by %s", by)
+        before = {a["name"]: a for a in old["accounts"]}
+        after = {a["name"]: a for a in got["accounts"]}
+        lines = []
+        if old["cash"] != got["cash"]:
+            lines.append("💵 Cash: " + ("on" if got["cash"] else "off"))
+        for name, a in after.items():
+            b = before.get(name)
+            shown = "" if a["on"] else " (hidden)"
+            if not b:
+                lines.append(f"➕ {escape(name)}: <code>{escape(a['account'])}</code>{shown}")
+            elif (b["account"], b["holder"], b["on"]) != (a["account"], a["holder"], a["on"]):
+                if b["account"] != a["account"]:
+                    lines.append(f"✏️ {escape(name)}: <code>{escape(b['account'])}</code> → <code>{escape(a['account'])}</code>{shown}")
+                else:
+                    lines.append(f"✏️ {escape(name)}" + (f": holder {escape(a['holder'] or '-')}" if b["holder"] != a["holder"] else "")
+                                 + (" now shown" if a["on"] and not b["on"] else " now hidden" if b["on"] and not a["on"] else ""))
+        lines += [f"➖ {escape(name)} removed" for name in before if name not in after]
+        if lines:
+            await self._quietly(self.dm(self.ctx, self.ids_with_role(OWNER), f"💳 {escape(self.staff_name(by))} changed "
+                                        "the payment accounts customers see:\n" + "\n".join(lines)), "payment change note")
+        return got
+
     @property
     def promos(self) -> dict:
         return self._json_setting("promos", {})

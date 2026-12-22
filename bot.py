@@ -184,9 +184,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
     def menu(self) -> Menu:
         """The website menu, with the owner's edits from the staff app (prices, hidden dishes, extras)."""
         base = self.source.menu
-        key = (id(base), self.store.get_setting("menu_edits", ""))
+        key = (id(base), self.store.get_setting("menu_edits", ""), self.store.get_setting("payments", ""))
         if key != self._menu_key:
-            self._menu = apply_menu_edits(base, self.menu_edits)
+            self._menu = R.apply_payments(apply_menu_edits(base, self.menu_edits), self.payments if key[2] else None)
             self._menu_key = key
         return self._menu
 
@@ -841,7 +841,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         for n, a in enumerate(self.menu.restaurant.active_transfer_accounts):
             if a["name"] == s.pay_method:
                 return {"total": total, "account": {"index": n, "name": a["name"], "account": a["account"],
-                                                    "holder": a.get("holder", "")}}
+                                                    "holder": a.get("holder", ""), "kind": a.get("kind") or R.account_kind(a["name"])}}
         return None
 
     def _keep_receipt(self, order_id: int, receipt: AppReceipt) -> str:
