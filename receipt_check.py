@@ -3,8 +3,11 @@
 Both apps end a payment on a screen with a fixed look, and that look is what we test:
   telebirr  white screen, a lime-green circle with a tick at the top centre ("Successful" under it)
   CBE       a purple band across the top, a purple circle with a tick at the top centre, in a white ring
+  USSD      the bank's answer to *889# / *127# in the phone's own pop-up (Android: a grey panel of text on a
+            darkened screen; iPhone: grey screen, text in the middle, white and black buttons at the bottom)
 The picture is shrunk to 120 px wide and scanned once: a few milliseconds, no model, no extra library.
-It stops selfies, food photos, memes and chat screenshots. It does not prove the money arrived
+It stops selfies, food photos, memes and chat screenshots (a USSD pop-up is told apart by its shape,
+not its words, so a dark-mode dialog with several lines of text can pass for one). It does not prove the money arrived
 (an edited screenshot passes): the cashier still checks every receipt before accepting.
 
 `fingerprint` gives a small grey thumbnail of the picture, so the same screenshot sent again for
@@ -87,8 +90,78 @@ def _share(px, w: int, y1: int, y2: int, colour) -> float:
     return hit / total if total else 0.0
 
 
+# ---- USSD answers (*889# CBE, *127# telebirr): the phone shows the bank's text in a plain pop-up ----
+# Android: the screen behind goes dark, and a grey panel nearly as wide as the screen holds several lines of
+#          light text, the reply box and "Cancel | Send" (a keyboard may follow: ignored).
+# iPhone:  the whole screen turns flat grey, the text sits in the middle, and two buttons sit at the bottom:
+#          a white one on the left ("Dismiss") and a black one on the right ("Reply").
+
+def _lum(p) -> int:
+    r, g, b = p
+    return (299 * r + 587 * g + 114 * b) // 1000
+
+
+def _grey(p) -> bool:
+    return max(p) - min(p) <= 28
+
+
+def _text_rows(L, w: int, y1: int, y2: int, bg: int, wide: bool) -> int:
+    """Rows between y1 and y2 crossed by light text on a darker background (`wide`: lines of a paragraph)."""
+    n = 0
+    for y in range(y1, y2):
+        lit = [x for x in range(w) if L[y][x] >= bg + 50]
+        if len(lit) >= w * 0.05 and (not wide or (lit[0] <= w * 0.3 and lit[-1] >= w * 0.6)):
+            n += 1
+    return n
+
+
+def _ussd(px, w: int, h: int) -> bool:
+    L = [[_lum(px[x, y]) for x in range(w)] for y in range(h)]
+    med = [sorted(row)[w // 2] for row in L]
+    # Android: the tallest run of rows whose commonest shade is the same flat grey (the panel; text, and
+    # up to three odd rows such as the reply box's line, are fine), with the dimmed screen dark above it. A keyboard below has keys
+    # and gaps in turn, so it never makes one run with the panel.
+    shade = []
+    for row in L:
+        bins: dict[int, int] = {}
+        for v in row:
+            bins[v // 6] = bins.get(v // 6, 0) + 1
+        shade.append(max(bins, key=bins.get) * 6 + 3)
+    best, start, gap = (0, 0), None, 0
+    for y in range(h + 1):
+        same = y < h and start is not None and abs(shade[y] - shade[start]) <= 6
+        if same:
+            gap = 0
+            continue
+        if start is not None and y < h and gap < 3:
+            gap += 1
+            continue
+        if start is not None:
+            end = y - gap
+            if end - start > best[1] - best[0]:
+                best = (start, end)
+        start, gap = (y if y < h and 22 <= shade[y] <= 90 else None), 0
+    top, bottom = best
+    if 0.15 * h <= bottom - top <= 0.5 * h and top >= 0.1 * h:
+        above = range(int(h * 0.08), top)
+        dark = sum(1 for y in above if med[y] < 22)
+        bg = shade[top]
+        if dark >= 0.7 * len(above) and _text_rows(L, w, top, bottom, bg, wide=True) >= 8:
+            return True
+    # iPhone: flat grey everywhere, the white | black buttons at the bottom, text in the middle
+    flat = sorted(v for row in L for v in row)
+    bg = flat[len(flat) // 2]
+    if not 60 <= bg <= 140 or sum(1 for v in flat if abs(v - bg) <= 12) < 0.6 * len(flat):
+        return False
+    left, right = range(int(w * 0.07), int(w * 0.45)), range(int(w * 0.57), int(w * 0.93))
+    buttons = sum(1 for y in range(int(h * 0.8), int(h * 0.985))
+                  if sum(L[y][x] >= 215 for x in left) >= 0.8 * len(left)
+                  and sum(L[y][x] <= 40 for x in right) >= 0.8 * len(right))
+    return buttons >= 3 and _text_rows(L, w, int(h * 0.25), int(h * 0.8), bg, wide=False) >= 6
+
+
 def kind(data: bytes) -> str | None:
-    """'telebirr', 'cbe', or None when the picture doesn't look like either payment screen."""
+    """'telebirr', 'cbe', 'ussd', or None when the picture doesn't look like a payment screen."""
     img = _shrink(data)
     if img is None:
         return None
@@ -101,6 +174,8 @@ def kind(data: bytes) -> str | None:
     c = _tick_circle(px, w, h, _cbe)
     if c and c[1] <= 0.32 and _share(px, w, int(h * 0.04), int(h * 0.10), _cbe) >= 0.5:
         return "cbe"
+    if _ussd(px, w, h):
+        return "ussd"
     return None
 
 

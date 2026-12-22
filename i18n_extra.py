@@ -34,7 +34,8 @@ T_EXTRA = {
         "receipt_from_app": "🧾 Your payment receipt, sent from the app.",
         "bad_file": "Please choose a photo (or PDF) of the receipt, smaller than 3 MB.",
         "not_receipt": "This doesn't look like a telebirr or CBE payment. Please upload the full screenshot of "
-                       "the \"Successful\" screen from your telebirr or CBE app, not a photo or a cut-out part.",
+                       "the \"Successful\" screen in your telebirr or CBE app, or of the USSD message "
+                       "(*889# / *127#): not a photo or a cut-out part.",
         "bad_photo": "Please choose a photo of yourself, smaller than 3 MB.",
         "rider_already": "You're already on the GREEN HOUSE team.",
         "rider_pending": "Your rider application is already with the team. We'll message you soon.",
@@ -76,7 +77,8 @@ T_EXTRA = {
         "receipt_from_app": "🧾 ከመተግበሪያው የተላከ የክፍያ ደረሰኝዎ።",
         "bad_file": "እባክዎ ከ3 MB ያነሰ የደረሰኝ ፎቶ (ወይም PDF) ይምረጡ።",
         "not_receipt": "ይህ የቴሌብር ወይም የCBE ክፍያ አይመስልም። እባክዎ ከቴሌብር ወይም ከCBE መተግበሪያዎ "
-                       "የ\"Successful\" ገጹን ሙሉ ስክሪንሾት ይላኩ፤ ፎቶ ወይም የተቆረጠ ክፍል አይሁን።",
+                       "የ\"Successful\" ገጹን ወይም የUSSD መልእክቱን (*889# / *127#) ሙሉ ስክሪንሾት ይላኩ፤ "
+                       "ፎቶ ወይም የተቆረጠ ክፍል አይሁን።",
         "bad_photo": "እባክዎ ከ3 MB ያነሰ የራስዎን ፎቶ ይምረጡ።",
         "rider_already": "አስቀድመው የGREEN HOUSE ቡድን አባል ነዎት።",
         "rider_pending": "የአሽከርካሪ ማመልከቻዎ አስቀድሞ ለቡድኑ ደርሷል። በቅርቡ መልእክት እንልክልዎታለን።",
@@ -119,7 +121,8 @@ T_EXTRA = {
         "receipt_from_app": "🧾 Nagahee kaffaltii keessanii, appii irraa ergame.",
         "bad_file": "Maaloo suuraa (ykn PDF) nagahee 3 MB gadi ta'e filadhaa.",
         "not_receipt": "Kun kaffaltii telebirr ykn CBE hin fakkaatu. Maaloo screenshot guutuu fuula \"Successful\" "
-                       "appii telebirr ykn CBE keessanii ergaa; suuraa ykn kutaa muraame miti.",
+                       "appii telebirr ykn CBE keessanii, ykn ergaa USSD (*889# / *127#) ergaa; suuraa ykn kutaa "
+                       "muraame miti.",
         "bad_photo": "Maaloo suuraa keessanii 5 MB gadi ta'e filadhaa.",
         "rider_already": "Duraanuu garee GREEN HOUSE keessa jirtu.",
         "rider_pending": "Iyyannoon geessaa keessanii duraanuu garee biratti argama. Dhiyootti isin quunnamna.",

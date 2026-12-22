@@ -775,7 +775,7 @@ class StaffMixin:
         if not o.receipt_check:
             return ""
         kind, _, same = o.receipt_check.partition("|same:")
-        note = {"telebirr": "✓ telebirr screen", "cbe": "✓ CBE screen", "pdf": "PDF"}.get(kind, "⚠️ not checked")
+        note = {"telebirr": "✓ telebirr screen", "cbe": "✓ CBE screen", "ussd": "✓ USSD message", "pdf": "PDF"}.get(kind, "⚠️ not checked")
         other = self.store.get_order(int(same)) if same.isdigit() else None
         if other:
             note += f" · ⚠️ same screenshot as {other.code}"

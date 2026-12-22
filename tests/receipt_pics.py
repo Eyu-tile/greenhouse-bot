@@ -5,7 +5,7 @@ import base64
 import io
 import random
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 LIME, PURPLE = (141, 199, 63), (123, 30, 161)
 
@@ -51,6 +51,42 @@ def cbe(seed: int = 1) -> bytes:
     _tick(d, w // 2, 225, 66, PURPLE)
     d.rounded_rectangle((30, 360, w - 30, 1060), 18, fill=(242, 242, 242))
     _lines(d, w, 440, 8, seed)
+    return _jpeg(img)
+
+
+def _say(d: ImageDraw.ImageDraw, x: int, y: int, lines: int, colour, centre: int = 0) -> None:
+    font = ImageFont.load_default(size=30)
+    text = "Completed ETB830.61 transfer From Abebe Kebede to Green House on 21/12/2026 FT26355H0BYK"
+    for k in range(lines):
+        line = text[k * 34:(k + 1) * 34] or "Service Charge"
+        at = centre - int(d.textlength(line, font=font)) // 2 if centre else x
+        d.text((at, y + k * 40), line, fill=colour, font=font)
+
+
+def ussd_android() -> bytes:
+    """The USSD answer on Android: a grey panel of text on the darkened screen, then the keyboard."""
+    w, h = 591, 1280
+    img = Image.new("RGB", (w, h), (8, 8, 8))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((15, 330, w - 15, 715), 40, fill=(40, 40, 40))
+    _say(d, 50, 370, 5, (235, 235, 235))
+    d.line((60, 600, w - 60, 600), fill=(230, 230, 230), width=3)                  # the reply box
+    d.text((130, 640), "Cancel", fill="white", font=ImageFont.load_default(size=30))
+    d.text((380, 640), "Send", fill="white", font=ImageFont.load_default(size=30))
+    for r in range(5):                                                              # the keyboard
+        for c in range(10):
+            d.rounded_rectangle((12 + c * 57, 820 + r * 80, 60 + c * 57, 880 + r * 80), 10, fill=(60, 60, 60))
+    return _jpeg(img)
+
+
+def ussd_iphone() -> bytes:
+    """The USSD answer on an iPhone: flat grey, the text in the middle, Dismiss (white) | Reply (black)."""
+    w, h = 591, 1280
+    img = Image.new("RGB", (w, h), (92, 92, 92))
+    d = ImageDraw.Draw(img)
+    _say(d, 0, 530, 4, (240, 240, 240), centre=w // 2)
+    d.rounded_rectangle((22, 1132, 288, 1222), 8, fill="white")
+    d.rounded_rectangle((302, 1132, 568, 1222), 8, fill="black")
     return _jpeg(img)
 
 
