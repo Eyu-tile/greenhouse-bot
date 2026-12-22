@@ -71,8 +71,8 @@ async def test_transfer_order_waits_for_receipt(tmp_path):
                                              "fulfillment": "pickup", "payment": "tr:0"})
         res = r.json()
         assert res["next"] == "receipt" and res["account"]["account"] == "0917000000" and res["total"] == 118000
-        assert "0917000000" in h.all_text() and not h.all_text(STAFF_CHAT)
-        # the screenshot in the chat completes it, exactly like a chat order
+        assert "0917000000" not in h.all_text() and not h.all_text(STAFF_CHAT)   # the app shows it, not the chat
+        # a screenshot sent in the chat still completes it, for someone who does that anyway
         await h.send(photo=[{"file_id": "p1", "file_unique_id": "u1", "width": 10, "height": 10}])
         assert "#GH-201" in h.all_text(STAFF_CHAT)
 

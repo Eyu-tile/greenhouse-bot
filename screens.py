@@ -417,7 +417,8 @@ def kitchen_card(menu: Menu, o: Order) -> Screen:
     elif o.payment.startswith("transfer"):
         method = o.payment.partition(":")[2] or "transfer"
         pay = (f"📱 {escape(method)} — {menu.money(o.total)} ✅ verified" if o.paid else
-               f"📱 {escape(method)} — {menu.money(o.total)} · ⚠️ CHECK RECEIPT BELOW before accepting")
+               f"📱 {escape(method)} — {menu.money(o.total)} · ⚠️ CHECK RECEIPT "
+               + ("ON THE ORDER BOARD" if o.receipt_file == db.APP_RECEIPT else "BELOW") + " before accepting")
     elif o.payment == "chapa":
         pay = f"✅ PAID ONLINE (Chapa) {menu.money(o.total)}"
     elif o.paid:

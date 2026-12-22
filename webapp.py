@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qsl
 
+import db
 from cards import photo_key
 from i18n_extra import t
 from menu import slug
@@ -45,6 +46,7 @@ STAFF_MAX_AGE = 12 * 3600  # staff sessions last one shift; reopen the app after
 MAX_JSON = 1 << 20    # 1 MB is plenty for any request the apps send
 PRE_AUTH_JSON = 64 << 10   # read before knowing who sent it (no sign-in header): small requests only
 MAX_FILE = 5 << 20    # a receipt or rider photo uploaded in the app
+MAX_RECEIPT = 3 << 20  # a receipt is kept in the database: a phone photo is ~0.3 MB once the app shrinks it
 MAX_UPLOAD_JSON = MAX_FILE * 4 // 3 + (64 << 10)   # that file as base64, plus the rest of the request
 SLOW_REQUEST = 1.0    # seconds; slower requests are logged
 MAX_PRICE = 10_000_000_00  # cents
@@ -494,7 +496,7 @@ def routes(app) -> list:
             return _no_user()
         lang = lang_of_user(user)
         got = decode_upload(body.get("file"))
-        if not got:
+        if not got or len(got[0]) > MAX_RECEIPT:
             return JSONResponse({"error": t(lang, "bad_file")}, 400)
         try:
             return JSONResponse(await bot.receipt_from_app(user, *got))
@@ -565,6 +567,14 @@ def routes(app) -> list:
         o = bot.store.get_order(as_int(body.get("id") or 0))
         if not o or not o.receipt_file:
             return JSONResponse({"error": "No receipt for this order."}, 404)
+        if o.receipt_file == db.APP_RECEIPT:   # uploaded in the app: kept in our database
+            got = await asyncio.to_thread(bot.store.get_receipt, o.id)
+            if not got:
+                return JSONResponse({"error": "No receipt for this order."}, 404)
+            kind, data = got
+            media = ("application/pdf" if kind == "pdf" else "image/png" if data[:4] == b"\x89PNG"
+                     else "image/webp" if data[:4] == b"RIFF" else "image/jpeg")
+            return Response(data, media_type=media, headers={"Cache-Control": "private, max-age=3600"})
         try:
             f = await app.bot.get_file(o.receipt_file)
             data = bytes(await f.download_as_bytearray())

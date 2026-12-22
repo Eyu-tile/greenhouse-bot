@@ -1090,7 +1090,7 @@
   }
   async function prepFile(file, side, pdfOk) {
     if (pdfOk && (file.type === "application/pdf" || /\.pdf$/i.test(file.name || ""))) {
-      if (file.size > 5 * 1024 * 1024) throw new Error(t("bad_file"));
+      if (file.size > 3 * 1024 * 1024) throw new Error(t("bad_file"));
       return { data: await readAs(file), pdf: true };
     }
     const bad = () => new Error(t(pdfOk ? "bad_file" : "bad_photo"));
@@ -1285,7 +1285,7 @@
       res.lines.map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.r.name) + "</span><span>" + money(l.qty * l.r.price) + "</span></div>").join("") +
       '<div class="sum total"><span>' + T("total") + "</span><b>" + money(res.total) + "</b></div></div>" : "";
     $("#app").innerHTML = '<div class="done"><div class="check"><span>✓</span></div>' + body + receipt +
-      (res.next === "receipt" ? '<button class="linkbtn" id="to-chat" style="margin-top:14px">' + T("or_chat") + '</button><button class="linkbtn" data-go="menu">' + T("back_menu") + "</button>" :
+      (res.next === "receipt" ? '<button class="linkbtn" data-go="menu" style="margin-top:14px">' + T("back_menu") + "</button>" :
         '<button class="linkbtn" id="to-chat" style="margin-top:18px">' + T("back_chat") + "</button>") +
       '</div><div class="dock">' + (res.next === "receipt" ? '<input type="file" id="rc-file" accept="image/*,application/pdf" hidden><button class="btn block" id="rc-pick">' + T("upload_receipt") + " <i>📎</i></button>" :
         '<button class="btn block" data-go="track">' + T("track_my") + " <i>→</i></button>") + "</div>";

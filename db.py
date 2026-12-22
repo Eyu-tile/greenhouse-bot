@@ -116,6 +116,12 @@ CREATE TABLE IF NOT EXISTS cash_handovers (
     by_id      INTEGER,
     at         REAL
 );
+CREATE TABLE IF NOT EXISTS receipts (
+    order_id    INTEGER PRIMARY KEY,
+    kind        TEXT DEFAULT 'photo',
+    data        BLOB,
+    created_at  REAL
+);
 CREATE TABLE IF NOT EXISTS payments (
     tx_ref      TEXT PRIMARY KEY,
     user_id     INTEGER NOT NULL,
@@ -128,7 +134,7 @@ CREATE TABLE IF NOT EXISTS payments (
 """
 # Same tables for Postgres: Telegram ids need 64-bit columns.
 PG_SCHEMA = (SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
-             .replace("INTEGER", "BIGINT").replace("REAL", "DOUBLE PRECISION"))
+             .replace("INTEGER", "BIGINT").replace("REAL", "DOUBLE PRECISION").replace("BLOB", "BYTEA"))
 # columns added after the first version
 LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFAULT ''"),
                  ("orders", "rating_asked", "INTEGER DEFAULT 0"),
@@ -302,6 +308,9 @@ class Order:
     @property
     def is_delivery(self) -> bool:
         return self.fulfillment == "delivery"
+
+
+APP_RECEIPT = "app"   # orders.receipt_file when the receipt is in the receipts table (uploaded in the app)
 
 
 class Store:
@@ -607,6 +616,19 @@ class Store:
     def get_order(self, order_id: int) -> Order | None:
         row = self._q("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
         return self._order(row) if row else None
+
+    def save_receipt(self, order_id: int, kind: str, data: bytes) -> None:
+        """A payment receipt uploaded in the app, kept here so it never has to pass through a chat."""
+        self._q("DELETE FROM receipts WHERE order_id = ?", (order_id,))
+        self._q("INSERT INTO receipts (order_id, kind, data, created_at) VALUES (?, ?, ?, ?)",
+                (order_id, kind, data, time.time()))
+        self._commit()
+
+    def get_receipt(self, order_id: int) -> tuple[str, bytes] | None:
+        row = self._q("SELECT kind, data FROM receipts WHERE order_id = ?", (order_id,)).fetchone()
+        if not row or row["data"] is None:
+            return None
+        return row["kind"] or "photo", bytes(row["data"])
 
     def latest_order(self, user_id: int) -> Order | None:
         row = self._q(

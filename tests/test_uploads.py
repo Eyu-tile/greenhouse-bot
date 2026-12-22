@@ -51,9 +51,16 @@ async def test_receipt_uploaded_in_the_app_places_the_order(tmp_path):
         assert res["next"] == "done" and res["code"] == "#GH-201" and res["total"] == 118000
         bot = h.app.bot_data["restaurant_bot"]
         o = bot.store.latest_order(CUSTOMER["id"])
-        assert o.payment == "transfer:telebirr" and o.receipt_file == "p"   # Telegram's copy of the photo
-        assert "#GH-201" in h.all_text(STAFF_CHAT)
-        assert "receipt" in h.all_text().lower()                              # the customer keeps a copy in the chat
+        # the receipt is kept in our database: nothing is posted in the customer's chat or the staff group
+        assert o.payment == "transfer:telebirr" and o.receipt_file == "app"
+        assert bot.store.get_receipt(o.id) == ("photo", base64.b64decode(JPEG.split(",", 1)[1]))
+        assert not [s for s in h.fake.log if s.method in ("sendPhoto", "sendDocument", "copyMessage")]
+        assert "0917000000" not in h.all_text()                               # no payment instructions in the chat
+        assert "#GH-201" in h.all_text(STAFF_CHAT) and "ON THE ORDER BOARD" in h.all_text(STAFF_CHAT)
+        # the cashier opens it on the order board
+        got = await c.post("/api/staff/receipt", json={"initData": sign_init_data(STAFF, TOKEN), "id": o.id})
+        assert got.status_code == 200 and got.headers["content-type"] == "image/jpeg"
+        assert got.content == base64.b64decode(JPEG.split(",", 1)[1])
         # done: nothing waits any more, and a second upload can't make a second order
         assert (await c.post("/api/me", json={"initData": auth})).json()["awaiting_receipt"] is None
         again = await c.post("/api/receipt", json={"initData": auth, "file": JPEG})
@@ -66,6 +73,8 @@ async def test_pdf_receipt_works_too(tmp_path):
         await _transfer_order(c, auth)
         r = await c.post("/api/receipt", json={"initData": auth, "file": PDF})
         assert r.status_code == 200 and r.json()["code"] == "#GH-201", r.text
+        bot = h.app.bot_data["restaurant_bot"]
+        assert bot.store.get_receipt(bot.store.latest_order(CUSTOMER["id"]).id)[0] == "pdf"
 
 
 async def test_receipt_without_a_transfer_or_after_it_expired(tmp_path):
@@ -83,7 +92,9 @@ async def test_receipt_without_a_transfer_or_after_it_expired(tmp_path):
         assert r.status_code == 400 and "expired" in err and "refund" in err and "<" not in err
         assert bot.store.latest_order(CUSTOMER["id"]) is None
         # they may have paid: the team gets the receipt to check
-        assert "sent a payment receipt" in h.all_text(STAFF_CHAT) and "<copy of" in h.all_text(STAFF_CHAT)
+        assert "sent a payment receipt" in h.all_text(STAFF_CHAT)
+        assert [s for s in h.fake.log if s.method == "sendPhoto" and s.chat_id == STAFF_CHAT]
+        assert "refund" not in h.all_text().lower()   # the app told the customer; nothing in their chat
 
 
 async def test_receipt_too_big_is_refused_before_reading_it(tmp_path):

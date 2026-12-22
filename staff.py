@@ -443,11 +443,13 @@ class StaffMixin:
         managers = self.ids_with_role(*MANAGERS)
         if not managers:
             return
+        check_receipt = o.payment.startswith("transfer") and not o.paid
         pay = "💵 Cash" if o.payment == "cash" else (
             f"📱 {escape(o.payment.partition(':')[2] or 'Transfer')} — check the receipt" if
             o.payment.startswith("transfer") else "💳 Paid")
-        rows = list(screens.kitchen_buttons(self.menu, o).inline_keyboard)
-        app = self.staff_app_button("📋 Open the order board")
+        app = self.staff_app_button("🧾 Check the receipt and accept" if check_receipt else "📋 Open the order board")
+        # an unpaid transfer is accepted on the board, where the receipt is: no quick accept without seeing it
+        rows = [] if check_receipt and app else list(screens.kitchen_buttons(self.menu, o).inline_keyboard)
         if app:
             rows += app.inline_keyboard
         await self.dm(ctx, managers, f"🔔 <b>New order</b> {self._brief(o)}\n{pay}", Kb(rows))

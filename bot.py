@@ -24,7 +24,7 @@ import logging
 import re
 import time
 import weakref
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from html import escape, unescape
 from pathlib import Path
 
@@ -135,6 +135,13 @@ def _to_int(value, default: int | None = None) -> int | None:
 def _same_phone(a: str, b: str) -> bool:
     da, db_ = re.sub(r"\D", "", a or ""), re.sub(r"\D", "", b or "")
     return bool(da) and da[-9:] == db_[-9:]
+
+
+@dataclass
+class AppReceipt:
+    """A payment receipt uploaded in the Mini App. It goes straight into our database, never through a chat."""
+    data: bytes
+    kind: str   # "photo" or "pdf"
 
 
 class RestaurantBot(StaffMixin, OpsMixin):
@@ -733,14 +740,17 @@ class RestaurantBot(StaffMixin, OpsMixin):
             return await self._refuse_receipt(update, ctx, s, tr(s.lang, "receipt_expired"), msg)
         await self.finalize(update, ctx, s, payment=f"transfer:{s.pay_method}", paid=False, receipt=msg)
 
-    async def _refuse_receipt(self, update: Update, ctx: Ctx, s: Session, reason: str, receipt: Message) -> None:
-        """A receipt we can't turn into an order: the customer may already have paid, so the team gets it."""
+    async def _refuse_receipt(self, update: Update | None, ctx: Ctx, s: Session, reason: str,
+                              receipt: Message | AppReceipt) -> None:
+        """A receipt we can't turn into an order: the customer may already have paid, so the team gets it.
+        From the app, the app shows the customer why; from the chat, the chat does."""
         lang = s.lang or "en"
         r = self.menu.restaurant
         s.stage = "idle"
         self.store.save_session(s)
-        await self.send(ctx, s.chat_id, tr(lang, "receipt_refused", reason=reason, phone=escape(r.phone)))
-        await self.render(_without_query(update), ctx, screens.cart(self.menu, s.cart, s.notes))
+        if not isinstance(receipt, AppReceipt):
+            await self.send(ctx, s.chat_id, tr(lang, "receipt_refused", reason=reason, phone=escape(r.phone)))
+            await self.render(_without_query(update), ctx, screens.cart(self.menu, s.cart, s.notes))
         note = (f'⚠️ <a href="tg://user?id={s.user_id}">{escape(s.name or "A customer")}</a> sent a payment receipt, '
                 f"but the order could not be placed:\n{reason}\nPlease check it and refund if they paid."
                 + (f" 📞 {escape(s.phone)}" if s.phone else ""))
@@ -748,12 +758,16 @@ class RestaurantBot(StaffMixin, OpsMixin):
         for chat in targets:
             if await self.send(ctx, chat, note):
                 try:
-                    await tg_retry(ctx.bot.copy_message, chat, receipt.chat_id, receipt.message_id)
+                    if isinstance(receipt, AppReceipt):
+                        send = ctx.bot.send_document if receipt.kind == "pdf" else ctx.bot.send_photo
+                        await tg_retry(send, chat, receipt.data)
+                    else:
+                        await tg_retry(ctx.bot.copy_message, chat, receipt.chat_id, receipt.message_id)
                 except TelegramError as e:
                     log.warning("could not copy the receipt to %s: %s", chat, e)
 
-    async def finalize(self, update: Update, ctx: Ctx, s: Session, payment: str, paid: bool,
-                       receipt: Message | None = None) -> Order | str | None:
+    async def finalize(self, update: Update | None, ctx: Ctx, s: Session, payment: str, paid: bool,
+                       receipt: Message | AppReceipt | None = None) -> Order | str | None:
         """Place the order. Gives the order, or the reason (HTML) a receipt was refused, or None."""
         lang = s.lang or "en"
         m = self.menu
@@ -785,7 +799,14 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if payment.startswith("transfer"):
             self._set_pending(s.user_id, None)
         order = await self.create_order_from(s, payment, paid, q, scheduled_for)
-        if receipt is not None:
+        if isinstance(receipt, AppReceipt):
+            try:
+                self.store.save_receipt(order.id, receipt.kind, receipt.data)
+                order = self.store.update_order(order.id, receipt_file=db.APP_RECEIPT)
+            except Exception:  # the order stands; the team is told to ask for the receipt
+                log.exception("could not save the receipt of %s", order.code)
+                warning = (warning + "\n" if warning else "") + "⚠️ The receipt could not be saved: ask the customer for it."
+        elif receipt is not None:
             file_id = (receipt.photo[-1].file_id if receipt.photo else
                        receipt.document.file_id if receipt.document else "")
             if file_id:
@@ -793,7 +814,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
         s.reset_order()
         self.store.save_session(s)
         # the order is saved: from here on, one failing message must not stop the next
-        await self.later(("chat", order.id), ("order confirmation", self.render(update, ctx, screens.confirmed(m, order, lang))))
+        confirm = screens.confirmed(m, order, lang)
+        await self.later(("chat", order.id), ("order confirmation", self.send(ctx, s.chat_id, confirm) if update is None
+                                               else self.render(update, ctx, confirm)))
         await self.later(("group", order.id), ("kitchen ticket", self.post_to_kitchen(ctx, order, receipt, warning)))
         return order
 
@@ -812,7 +835,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
         return None
 
     async def receipt_from_app(self, user: dict, data: bytes, kind: str) -> dict:
-        """A transfer receipt uploaded in the Mini App: the same as sending the screenshot in the chat.
+        """A transfer receipt uploaded in the Mini App. It is saved with the order in our database (nothing is
+        posted in any chat) and the cashier checks it on the order board before accepting.
         `kind` is "photo" or "pdf". Raises ValueError with a message for the customer."""
         async with self._user_lock(user["id"]):
             s = self.store.get_session(user["id"], user["id"])
@@ -820,20 +844,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
             if s.stage != "receipt" or not self.menu.cart_lines(s.cart):
                 raise ValueError(tr(lang, "receipt_none"))
             ctx = self.ctx
-            caption = tr(lang, "receipt_from_app")
-            try:  # into their own chat: it gives Telegram's copy of the file, and the customer keeps a record
-                if kind == "pdf":
-                    sent = await tg_retry(ctx.bot.send_document, s.chat_id, data, filename="receipt.pdf",
-                                          caption=caption)
-                else:
-                    sent = await tg_retry(ctx.bot.send_photo, s.chat_id, data, caption=caption)
-            except TelegramError as e:
-                log.warning("could not upload a receipt for %s: %s", user["id"], e)
-                raise ValueError(tr(lang, "oops"))
-            update = Update(0, message=sent)
-            s = self.store.get_session(user["id"], user["id"])  # fresh, after the upload
-            if s.stage != "receipt":
-                raise ValueError(tr(lang, "receipt_none"))
+            sent = AppReceipt(data, "pdf" if kind == "pdf" else "photo")   # kept in our database, not a chat
+            update = None
             pending = self._json_setting(f"pending:{s.user_id}", {})
             at = pending.get("at")
             if not isinstance(at, (int, float)) or time.time() - at > RECEIPT_HOURS * 3600:
@@ -979,9 +991,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
                                           "total": total})
             account = accounts[n]
             s.stage, s.pay_method = "receipt", account["name"]
-            self.store.save_session(s)
-            await self._safely("transfer instructions", self.send_screen(
-                ctx, s.chat_id, screens.transfer_instructions(m, account, total, lang)))
+            self.store.save_session(s)   # the app shows where to pay and takes the receipt: nothing in the chat
             return {"ok": True, "next": "receipt", "total": total, "account": account}
         if method == "card" and self.cfg.payment_provider_token:
             if scheduled_for or (q["discount"] and q["promo"] != "LOYALTY"):
@@ -1176,7 +1186,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 self.store.update_order(o.id, kitchen_msg_id=sent.message_id)
             except Exception:
                 log.exception("could not save the staff group card id of %s", o.code)
-            if receipt is not None:
+            if receipt is not None and not isinstance(receipt, AppReceipt):   # an app receipt stays in the app
                 try:
                     await tg_retry(ctx.bot.copy_message, self.cfg.kitchen_chat_id, receipt.chat_id,
                                    receipt.message_id, reply_to_message_id=sent.message_id,
