@@ -159,6 +159,8 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "code_fails", "INTEGER DEFAULT 0"),
                  ("orders", "feedback", "TEXT DEFAULT ''"),     # the customer's words after the order
                  ("orders", "reject_reason", "TEXT DEFAULT ''"),  # "rr:<key>" (a preset) or what the admin wrote
+                 ("orders", "receipt_check", "TEXT DEFAULT ''"),  # "telebirr" / "cbe" / "pdf", "|same:<order id>"
+                 ("receipts", "fp", "TEXT DEFAULT ''"),           # a tiny thumbnail, to spot the same screenshot twice
                  ("staff", "phone", "TEXT DEFAULT ''"),
                  ("staff", "on_duty", "INTEGER DEFAULT 1"),
                  ("staff", "vehicle", "TEXT DEFAULT ''"),
@@ -189,7 +191,7 @@ _UNSET = object()
 ORDER_FIELDS = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id", "rider_name",
                 "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon", "alarms", "drop_code",
                 "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment", "items",
-                "code_fails", "feedback", "reject_reason"}
+                "code_fails", "feedback", "reject_reason", "receipt_check"}
 
 
 def _check(fields, allowed, what: str) -> None:
@@ -306,6 +308,7 @@ class Order:
     code_fails: int = 0
     feedback: str = ""         # what the customer wrote after the order (quick tags, then their words)
     reject_reason: str = ""    # why the team rejected it: "rr:<key>" for a preset, or their own words
+    receipt_check: str = ""    # what the app's receipt check saw: "telebirr" / "cbe" / "pdf", "|same:<order id>"
 
     @property
     def is_delivery(self) -> bool:
@@ -635,19 +638,26 @@ class Store:
         """Turso itself, past the in-memory copy (for the tables the copy leaves out), or None."""
         return getattr(self.conn, "remote", self.conn) if self.turso else None
 
-    def save_receipt(self, order_id: int, kind: str, data: bytes) -> None:
+    def save_receipt(self, order_id: int, kind: str, data: bytes, fp: str = "") -> None:
         """A payment receipt uploaded in the app, kept here so it never has to pass through a chat.
         Receipts older than RECEIPT_KEEP_DAYS are cleared on the way."""
         stmts = [("DELETE FROM receipts WHERE order_id = ? OR created_at < ?",
                   (order_id, time.time() - RECEIPT_KEEP_DAYS * 86400)),
-                 ("INSERT INTO receipts (order_id, kind, data, created_at) VALUES (?, ?, ?, ?)",
-                  (order_id, kind, data, time.time()))]
+                 ("INSERT INTO receipts (order_id, kind, data, created_at, fp) VALUES (?, ?, ?, ?, ?)",
+                  (order_id, kind, data, time.time(), fp or ""))]
         remote = self._on_turso()
         if remote is not None:
             remote.transaction(stmts)
         else:
             self._write_all(stmts)
             self._commit()
+
+    def receipt_fingerprints(self) -> list[tuple[int, str]]:
+        """(order id, fingerprint) of the kept receipts, newest first: small, the pictures stay put."""
+        remote = self._on_turso()
+        sql = "SELECT order_id, fp FROM receipts WHERE fp IS NOT NULL AND fp != '' ORDER BY created_at DESC"
+        rows = (remote.execute(sql, ()) if remote is not None else self._q(sql, ())).fetchall()
+        return [(row["order_id"], row["fp"]) for row in rows]
 
     def get_receipt(self, order_id: int) -> tuple[str, bytes] | None:
         remote = self._on_turso()
@@ -731,7 +741,7 @@ class Store:
             promo=row["promo"] or "", scheduled_for=row["scheduled_for"], rider_rating=row["rider_rating"],
             cash_handover=row["cash_handover"], items=_json(row["items"], []), order_key=row["order_key"] or "",
             code_fails=row["code_fails"] or 0, feedback=row["feedback"] or "",
-            reject_reason=row["reject_reason"] or "",
+            reject_reason=row["reject_reason"] or "", receipt_check=row["receipt_check"] or "",
         )
 
     def board_orders(self, since: float) -> list[Order]:

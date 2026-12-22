@@ -26,12 +26,14 @@ import hmac
 import json
 import logging
 import math
+import os
 import re
 import time
 from pathlib import Path
 from urllib.parse import parse_qsl
 
 import db
+import receipt_check
 from cards import photo_key
 from watch import ANY_ORDER, MAX_WAIT
 from i18n_extra import t
@@ -47,6 +49,9 @@ STAFF_MAX_AGE = 12 * 3600  # staff sessions last one shift; reopen the app after
 MAX_JSON = 1 << 20    # 1 MB is plenty for any request the apps send
 PRE_AUTH_JSON = 64 << 10   # read before knowing who sent it (no sign-in header): small requests only
 MAX_FILE = 5 << 20    # a receipt or rider photo uploaded in the app
+# RECEIPT_CHECK=off in the server's settings lets any picture through again (if an app update changes
+# its payment screen before we update the check); the cashier still sees what the check made of it
+RECEIPT_CHECK = os.environ.get("RECEIPT_CHECK", "on").strip().lower() not in ("off", "0", "no", "false")
 MAX_RECEIPT = 3 << 20  # a receipt is kept in the database: a phone photo is ~0.3 MB once the app shrinks it
 MAX_UPLOAD_JSON = MAX_FILE * 4 // 3 + (64 << 10)   # that file as base64, plus the rest of the request
 SLOW_REQUEST = 1.0    # seconds; slower requests are logged
@@ -508,8 +513,16 @@ def routes(app) -> list:
         got = decode_upload(body.get("file"))
         if not got or len(got[0]) > MAX_RECEIPT:
             return JSONResponse({"error": t(lang, "bad_file")}, 400)
+        # Only a telebirr or CBE payment screen gets in: selfies, food photos and the like are turned away
+        # here, in a few milliseconds and without keeping them. PDFs (the bank's receipt) go to the cashier.
+        check = "pdf"
+        if got[1] == "photo":
+            check = await asyncio.to_thread(receipt_check.kind, got[0]) or ""
+            if not check and RECEIPT_CHECK:
+                log.info("receipt refused by the check (chat %s)", user["id"])
+                return JSONResponse({"error": t(lang, "not_receipt")}, 400)
         try:
-            return JSONResponse(await bot.receipt_from_app(user, *got))
+            return JSONResponse(await bot.receipt_from_app(user, *got, check=check))
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
 

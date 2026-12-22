@@ -78,7 +78,8 @@
     if ((o.payment || "").startsWith("transfer")) {
       const name = o.payment.split(":")[1] || "Transfer";
       return '<span class="pay-tag ' + (o.paid ? "ok" : "warn") + '">📱 ' + esc(name) + " · " + money(o.total) + (o.paid ? " ✓" : " · check receipt") + "</span>" +
-        (o.has_receipt ? '<button class="mini" data-receipt="' + o.id + '">🧾 View receipt</button>' : "");
+        (o.has_receipt ? '<button class="mini" data-receipt="' + o.id + '">🧾 View receipt</button>' : "") +
+        (o.receipt_note ? '<span class="rc-note' + (o.receipt_note.includes("⚠️") ? " warn" : "") + '">' + esc(o.receipt_note) + "</span>" : "");
     }
     return '<span class="pay-tag ok">💳 Paid · ' + money(o.total) + "</span>";
   }

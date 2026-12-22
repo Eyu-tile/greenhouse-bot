@@ -8,11 +8,14 @@ import time
 import httpx
 
 from bot import web_app
+import receipt_check
+import webapp
+from tests import receipt_pics as pics
 from tests.test_flow import CUSTOMER, STAFF, STAFF_CHAT, Harness
 from webapp import MAX_FILE, decode_upload, sign_init_data
 
 TOKEN = "123:TEST"
-JPEG = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xe0" + b"\0" * 200).decode()
+JPEG = pics.data_url(pics.telebirr())   # a telebirr "Successful" screen
 PDF = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4 receipt").decode()
 
 
@@ -156,3 +159,69 @@ async def test_rider_on_foot_needs_no_plate_or_photo(tmp_path):
         assert r.status_code == 200, r.text
         a = bot.store.application(CUSTOMER["id"])
         assert a["plate"] == "" and a["photo_file"] == ""
+
+
+def test_the_check_knows_telebirr_and_cbe_screens_and_nothing_else():
+    assert receipt_check.kind(pics.telebirr()) == "telebirr"
+    assert receipt_check.kind(pics.cbe()) == "cbe"
+    assert receipt_check.kind(pics.photo()) is None                       # a camera picture
+    assert receipt_check.kind(b"\xff\xd8\xff\xe0" + b"\0" * 200) is None    # not a readable picture
+    from PIL import Image
+    import io
+    wide = io.BytesIO()
+    Image.open(io.BytesIO(pics.telebirr())).rotate(90, expand=True).save(wide, "JPEG")
+    assert receipt_check.kind(wide.getvalue()) is None                    # sideways: not a phone screen
+    blank = io.BytesIO()
+    Image.new("RGB", (591, 1280), "white").save(blank, "JPEG")
+    assert receipt_check.kind(blank.getvalue()) is None                   # a white screen alone is not enough
+    # the same screenshot twice is spotted; two different receipts are not mixed up
+    one, two = receipt_check.fingerprint(pics.telebirr(1)), receipt_check.fingerprint(pics.telebirr(2))
+    assert receipt_check.same_picture(one, receipt_check.fingerprint(pics.telebirr(1)))
+    assert not receipt_check.same_picture(one, two) and not receipt_check.same_picture(one, "")
+
+
+async def test_a_picture_that_is_not_a_payment_is_turned_away(tmp_path):
+    async with Harness(tmp_path, transfer=True) as h, await _client(h) as c:
+        auth = sign_init_data(CUSTOMER, TOKEN)
+        await _transfer_order(c, auth)
+        r = await c.post("/api/receipt", json={"initData": auth, "file": pics.data_url(pics.photo())})
+        assert r.status_code == 400 and "telebirr or CBE" in r.json()["error"]
+        bot = h.app.bot_data["restaurant_bot"]
+        assert bot.store.latest_order(CUSTOMER["id"]) is None                 # no order, nothing kept
+        assert not [s for s in h.fake.log if s.chat_id == STAFF_CHAT]         # the team isn't bothered
+        assert (await c.post("/api/me", json={"initData": auth})).json()["awaiting_receipt"]   # they can try again
+        r = await c.post("/api/receipt", json={"initData": auth, "file": pics.data_url(pics.cbe())})
+        assert r.status_code == 200, r.text
+        o = bot.store.latest_order(CUSTOMER["id"])
+        assert o.receipt_check == "cbe"
+        board = (await c.post("/api/staff/board", json={"initData": sign_init_data(STAFF, TOKEN)})).json()
+        assert [x["receipt_note"] for x in board["orders"] if x["id"] == o.id] == ["✓ CBE screen"]
+
+
+async def test_the_same_screenshot_on_a_second_order_is_pointed_out(tmp_path):
+    async with Harness(tmp_path, transfer=True) as h, await _client(h) as c:
+        auth = sign_init_data(CUSTOMER, TOKEN)
+        bot = h.app.bot_data["restaurant_bot"]
+        await _transfer_order(c, auth)
+        assert (await c.post("/api/receipt", json={"initData": auth, "file": JPEG})).status_code == 200
+        first = bot.store.latest_order(CUSTOMER["id"])
+        assert first.receipt_check == "telebirr"
+        await _transfer_order(c, auth)
+        r = await c.post("/api/receipt", json={"initData": auth, "file": JPEG})
+        assert r.status_code == 200, r.text                                   # a hint for the cashier, not a refusal
+        second = bot.store.latest_order(CUSTOMER["id"])
+        assert second.id != first.id and second.receipt_check == f"telebirr|same:{first.id}"
+        board = (await c.post("/api/staff/board", json={"initData": sign_init_data(STAFF, TOKEN)})).json()
+        note = [x["receipt_note"] for x in board["orders"] if x["id"] == second.id][0]
+        assert note == f"✓ telebirr screen · ⚠️ same screenshot as {first.code}"
+
+
+async def test_the_check_can_be_switched_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(webapp, "RECEIPT_CHECK", False)
+    async with Harness(tmp_path, transfer=True) as h, await _client(h) as c:
+        auth = sign_init_data(CUSTOMER, TOKEN)
+        await _transfer_order(c, auth)
+        r = await c.post("/api/receipt", json={"initData": auth, "file": pics.data_url(pics.photo())})
+        assert r.status_code == 200, r.text
+        o = h.app.bot_data["restaurant_bot"].store.latest_order(CUSTOMER["id"])
+        assert o.receipt_check == ""                                          # the cashier sees "not checked"

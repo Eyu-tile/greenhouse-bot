@@ -770,6 +770,17 @@ class StaffMixin:
     # =========================================================================
     # data for the staff app
     # =========================================================================
+    def _receipt_note(self, o: Order) -> str:
+        """What the app's receipt check made of the screenshot, for the cashier next to "View receipt"."""
+        if not o.receipt_check:
+            return ""
+        kind, _, same = o.receipt_check.partition("|same:")
+        note = {"telebirr": "✓ telebirr screen", "cbe": "✓ CBE screen", "pdf": "PDF"}.get(kind, "⚠️ not checked")
+        other = self.store.get_order(int(same)) if same.isdigit() else None
+        if other:
+            note += f" · ⚠️ same screenshot as {other.code}"
+        return note
+
     def order_json(self, o: Order, role: str, viewer: int | None = None) -> dict:
         m = self.menu
         lines = []
@@ -797,7 +808,7 @@ class StaffMixin:
             return out
         out.update(customer=o.customer_name, user_id=o.user_id, address=o.address, phone=o.phone,
                    total=o.total, delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid,
-                   has_receipt=bool(o.receipt_file), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
+                   has_receipt=bool(o.receipt_file), receipt_note=self._receipt_note(o), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
                    rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked,
                    reject_reason=reject_reason_text(o.reject_reason))
         if role in MANAGERS:

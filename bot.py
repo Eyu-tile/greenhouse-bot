@@ -56,6 +56,7 @@ from telegram.ext import (
 )
 
 import db
+import receipt_check
 import rules as R
 import screens
 from ai import Interpretation, Waiter
@@ -143,7 +144,8 @@ def _same_phone(a: str, b: str) -> bool:
 class AppReceipt:
     """A payment receipt uploaded in the Mini App. It goes straight into our database, never through a chat."""
     data: bytes
-    kind: str   # "photo" or "pdf"
+    kind: str        # "photo" or "pdf"
+    check: str = ""  # what receipt_check saw: "telebirr", "cbe" or "pdf" ("" when the check is off)
 
 
 class RestaurantBot(StaffMixin, OpsMixin):
@@ -805,8 +807,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
         order = await self.create_order_from(s, payment, paid, q, scheduled_for)
         if isinstance(receipt, AppReceipt):
             try:
-                await asyncio.to_thread(self.store.save_receipt, order.id, receipt.kind, receipt.data)
-                order = self.store.update_order(order.id, receipt_file=db.APP_RECEIPT)
+                note = await asyncio.to_thread(self._keep_receipt, order.id, receipt)
+                order = self.store.update_order(order.id, receipt_file=db.APP_RECEIPT, receipt_check=note)
             except Exception:  # the order stands; the team is told to ask for the receipt
                 log.exception("could not save the receipt of %s", order.code)
                 warning = (warning + "\n" if warning else "") + "⚠️ The receipt could not be saved: ask the customer for it."
@@ -838,7 +840,21 @@ class RestaurantBot(StaffMixin, OpsMixin):
                                                     "holder": a.get("holder", "")}}
         return None
 
-    async def receipt_from_app(self, user: dict, data: bytes, kind: str) -> dict:
+    def _keep_receipt(self, order_id: int, receipt: AppReceipt) -> str:
+        """Save an app receipt; return the note the cashier sees: the check's verdict, and the order that
+        already sent the same screenshot, if one did (a hint for the cashier, never a refusal: the same
+        payment can honestly come back after a rejected order)."""
+        note, fp = receipt.check, ""
+        if receipt.kind == "photo":
+            fp = receipt_check.fingerprint(receipt.data)
+            for other, seen in self.store.receipt_fingerprints():
+                if other != order_id and receipt_check.same_picture(fp, seen):
+                    note += f"|same:{other}"
+                    break
+        self.store.save_receipt(order_id, receipt.kind, receipt.data, fp)
+        return note
+
+    async def receipt_from_app(self, user: dict, data: bytes, kind: str, check: str = "") -> dict:
         """A transfer receipt uploaded in the Mini App. It is saved with the order in our database (nothing is
         posted in any chat) and the cashier checks it on the order board before accepting.
         `kind` is "photo" or "pdf". Raises ValueError with a message for the customer."""
@@ -848,7 +864,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             if s.stage != "receipt" or not self.menu.cart_lines(s.cart):
                 raise ValueError(tr(lang, "receipt_none"))
             ctx = self.ctx
-            sent = AppReceipt(data, "pdf" if kind == "pdf" else "photo")   # kept in our database, not a chat
+            sent = AppReceipt(data, "pdf" if kind == "pdf" else "photo", check)   # kept in our database, not a chat
             update = None
             pending = self._json_setting(f"pending:{s.user_id}", {})
             at = pending.get("at")

@@ -292,6 +292,8 @@ img { display: block; }
 .pay-tag { font-weight: 700; font-size: 12px; padding: 5px 9px; border-radius: 10px; background: var(--tile); }
 .pay-tag.cash { background: #FFF4D6; color: #6B4E00; }
 .pay-tag.ok { background: #D8F0E2; color: var(--deep); }
+.rc-note { font-size: 12px; font-weight: 600; color: var(--deep); padding: 5px 2px; }
+.rc-note.warn { color: #9A3412; }
 .pay-tag.warn { background: #FDE7E3; color: #B4382B; }
 .mini { display: inline-flex; align-items: center; min-height: 40px; padding: 0 12px; border-radius: 20px; background: var(--tile); color: var(--deep); font-weight: 700; font-size: 12px; text-decoration: none; }
 .mini.danger, .ghost.danger { color: #B4382B; }
