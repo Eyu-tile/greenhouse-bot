@@ -805,7 +805,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         order = await self.create_order_from(s, payment, paid, q, scheduled_for)
         if isinstance(receipt, AppReceipt):
             try:
-                self.store.save_receipt(order.id, receipt.kind, receipt.data)
+                await asyncio.to_thread(self.store.save_receipt, order.id, receipt.kind, receipt.data)
                 order = self.store.update_order(order.id, receipt_file=db.APP_RECEIPT)
             except Exception:  # the order stands; the team is told to ask for the receipt
                 log.exception("could not save the receipt of %s", order.code)

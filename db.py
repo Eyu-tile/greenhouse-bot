@@ -312,6 +312,7 @@ class Order:
         return self.fulfillment == "delivery"
 
 
+RECEIPT_KEEP_DAYS = 90   # payment receipts uploaded in the app are kept this long
 APP_RECEIPT = "app"   # orders.receipt_file when the receipt is in the receipts table (uploaded in the app)
 
 
@@ -630,15 +631,28 @@ class Store:
                 pass
         return o
 
+    def _on_turso(self):
+        """Turso itself, past the in-memory copy (for the tables the copy leaves out), or None."""
+        return getattr(self.conn, "remote", self.conn) if self.turso else None
+
     def save_receipt(self, order_id: int, kind: str, data: bytes) -> None:
-        """A payment receipt uploaded in the app, kept here so it never has to pass through a chat."""
-        self._q("DELETE FROM receipts WHERE order_id = ?", (order_id,))
-        self._q("INSERT INTO receipts (order_id, kind, data, created_at) VALUES (?, ?, ?, ?)",
-                (order_id, kind, data, time.time()))
-        self._commit()
+        """A payment receipt uploaded in the app, kept here so it never has to pass through a chat.
+        Receipts older than RECEIPT_KEEP_DAYS are cleared on the way."""
+        stmts = [("DELETE FROM receipts WHERE order_id = ? OR created_at < ?",
+                  (order_id, time.time() - RECEIPT_KEEP_DAYS * 86400)),
+                 ("INSERT INTO receipts (order_id, kind, data, created_at) VALUES (?, ?, ?, ?)",
+                  (order_id, kind, data, time.time()))]
+        remote = self._on_turso()
+        if remote is not None:
+            remote.transaction(stmts)
+        else:
+            self._write_all(stmts)
+            self._commit()
 
     def get_receipt(self, order_id: int) -> tuple[str, bytes] | None:
-        row = self._q("SELECT kind, data FROM receipts WHERE order_id = ?", (order_id,)).fetchone()
+        remote = self._on_turso()
+        sql, args = "SELECT kind, data FROM receipts WHERE order_id = ?", (order_id,)
+        row = (remote.execute(sql, args) if remote is not None else self._q(sql, args)).fetchone()
         if not row or row["data"] is None:
             return None
         return row["kind"] or "photo", bytes(row["data"])

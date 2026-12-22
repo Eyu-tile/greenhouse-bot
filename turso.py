@@ -49,8 +49,9 @@ def _value(v: dict):
         return float(v["value"])
     if t == "text":
         return v["value"]
-    if t == "blob":
-        return base64.b64decode(v.get("base64", ""))
+    if t == "blob":   # Turso (Hrana) sends blobs as base64 without the "=" padding
+        raw = v.get("base64", "") or ""
+        return base64.b64decode(raw + "=" * (-len(raw) % 4))
     return None
 
 
@@ -174,6 +175,11 @@ BATCH_STATEMENTS = 300        # writes sent to Turso in one round trip, at most
 QUIET_TRIES = 3               # loads of the copy that may be dropped for a write made meanwhile, before pausing writes
 RETRY_WAITS = (0.5, 1, 2, 5, 10)
 _DDL = ("CREATE", "ALTER", "DROP")
+
+
+# tables kept on Turso only, never in the in-memory copy: big files (payment receipts) that are read one
+# at a time, when someone opens one. The Store reads and writes them on Turso directly.
+NOT_COPIED = ("receipts",)
 
 
 class Replica:
@@ -543,7 +549,7 @@ class Replica:
         db = sqlite3.connect(":memory:", check_same_thread=False, isolation_level="DEFERRED")
         schema = [i for i in remote.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL "
                                             "AND name NOT LIKE 'sqlite_%' ORDER BY type = 'index'").rows
-                  if i["tbl_name"] != SYNC_TABLE]
+                  if i["tbl_name"] != SYNC_TABLE and i["tbl_name"] not in NOT_COPIED]
         for item in schema:
             db.execute(item["sql"])
         total = 0

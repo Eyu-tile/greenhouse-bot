@@ -117,7 +117,8 @@ def ready(store: Store, timeout: float = 5) -> None:
 
 def dump(conn) -> dict:
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
-                                         f"AND name != '{turso.SYNC_TABLE}' ORDER BY name")]
+                                         f"AND name != '{turso.SYNC_TABLE}' ORDER BY name")
+              if r[0] not in turso.NOT_COPIED]
     return {t: sorted(map(repr, conn.execute(f"SELECT {'' if t == 'sqlite_sequence' else 'rowid, '}* FROM {t}").fetchall()))
             for t in tables}
 
@@ -318,3 +319,32 @@ def test_close_saves_everything_still_waiting(behind):
         store.set_setting(f"k{i}", str(i))
     assert store.close()
     assert behind.execute("SELECT COUNT(*) FROM settings WHERE key LIKE 'k%'").fetchone()[0] == 20
+
+
+def test_receipts_stay_on_turso_and_out_of_the_copy(remote):
+    store = open_store()
+    big = b"\xff\xd8\xff" + bytes(range(256)) * 1200   # ~300 KB, like a phone screenshot
+    store.save_receipt(7, "photo", big)
+    ready(store)
+    # read straight from Turso, the bytes intact; the in-memory copy has no such table
+    assert store.get_receipt(7) == ("photo", big)
+    assert remote.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 1
+    assert not store.conn.local.execute("SELECT name FROM sqlite_master WHERE name = 'receipts'").fetchall()
+    # a second upload for the same order replaces it; old ones are cleared on the way
+    remote.execute("INSERT INTO receipts (order_id, kind, data, created_at) VALUES (8, 'photo', x'00', ?)",
+                   (time.time() - (db.RECEIPT_KEEP_DAYS + 1) * 86400,))
+    store.save_receipt(7, "pdf", b"%PDF-1.4")
+    assert store.get_receipt(7) == ("pdf", b"%PDF-1.4") and store.get_receipt(8) is None
+    # a reload of the copy works with receipts on Turso, and the copy still equals Turso
+    assert store.refresh_copy()
+    assert dump(store.conn.local) == dump(remote)
+    store.close()
+
+
+def test_turso_blobs_decode_with_or_without_padding():
+    import base64
+    for data in (b"", b"a", b"ab", b"abc", b"abcd", bytes(range(256)) * 3):
+        enc = base64.b64encode(data).decode()
+        assert turso._value({"type": "blob", "base64": enc.rstrip("=")}) == data   # how Turso sends them
+        assert turso._value({"type": "blob", "base64": enc}) == data
+        assert turso._value(turso._arg(data)) == data
