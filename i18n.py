@@ -211,11 +211,14 @@ T = {
     # ---- bank / telebirr transfer (screens.transfer_instructions) ----
     "transfer": {
         "en": "📱 <b>Pay with {name}</b>\n\nSend <b>{total}</b> to:\n<code>{account}</code>{holder}\n\n"
-              "Then send a <b>screenshot of the receipt</b> here 📸\nWe'll check it and start cooking right away.",
+              "Then send a <b>screenshot of the receipt</b> here 📸\nWe'll check it and start cooking right away.\n\n"
+              "🔒 Pay only to this account. GREEN HOUSE never asks you to pay to another number by call or message.",
         "am": "📱 <b>በ{name} ይክፈሉ</b>\n\n<b>{total}</b> ወደዚህ ይላኩ:\n<code>{account}</code>{holder}\n\n"
-              "ከዚያ የደረሰኙን <b>ስክሪንሾት</b> እዚህ ይላኩ 📸\nአረጋግጠን ወዲያው ማብሰል እንጀምራለን።",
+              "ከዚያ የደረሰኙን <b>ስክሪንሾት</b> እዚህ ይላኩ 📸\nአረጋግጠን ወዲያው ማብሰል እንጀምራለን።\n\n"
+              "🔒 ወደዚህ ሂሳብ ብቻ ይክፈሉ። GREEN HOUSE በስልክ ወይም በመልዕክት ወደ ሌላ ቁጥር እንዲከፍሉ በፍጹም አይጠይቅም።",
         "om": "📱 <b>{name}n kaffalaa</b>\n\n<b>{total}</b> gara kanaatti ergaa:\n<code>{account}</code>{holder}\n\n"
-              "Sana booda <b>suuraa nagahee</b> asitti ergaa 📸\nMirkaneessinee battalumatti bilcheessuu jalqabna.",
+              "Sana booda <b>suuraa nagahee</b> asitti ergaa 📸\nMirkaneessinee battalumatti bilcheessuu jalqabna.\n\n"
+              "🔒 Herrega kana qofatti kaffalaa. GREEN HOUSE bilbilaan yookaan ergaan lakkoofsa biraatti akka kaffaltan gonkumaa isin hin gaafatu.",
     },
     "btn_other_pay": {"en": "← Other payment options", "am": "← ሌላ የክፍያ መንገድ", "om": "← Karaa kaffaltii biraa"},
 

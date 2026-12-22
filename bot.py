@@ -417,6 +417,15 @@ class RestaurantBot(StaffMixin, OpsMixin):
 
         if data == "noop":
             return
+        if data.startswith(("payok:", "payno:")):   # the owner confirming new payment accounts
+            said = await self.confirm_payments(data[6:], update.effective_user.id, data.startswith("payok:"))
+            self.waiter.set_menu(self.menu)
+            if not self.__dict__.get("_pay_pending"):   # settled: take the buttons away
+                try:
+                    await q.edit_message_reply_markup(None)
+                except TelegramError:
+                    pass
+            return await self.send(ctx, q.message.chat_id, escape(said))
         if data == "home":
             s.stage = "idle"
             self.store.save_session(s)

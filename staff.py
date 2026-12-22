@@ -28,6 +28,7 @@ from telegram import Message, Update, WebAppInfo
 from telegram.error import BadRequest, TelegramError
 
 import db
+import rules as R
 import screens
 from db import Order
 from i18n import tr
@@ -65,7 +66,7 @@ def clean_reject_reason(raw) -> str:
     raw = raw.strip()
     if raw.startswith("rr:"):
         return raw if raw[3:] in REJECT_REASONS else ""
-    return re.sub(r"\s+", " ", raw)[:REJECT_REASON_MAX]
+    return R.hide_numbers(re.sub(r"\s+", " ", raw))[:REJECT_REASON_MAX]   # no "pay to 09..." in a reason
 
 
 def reject_reason_text(reason: str, lang: str = "en") -> str:
@@ -157,6 +158,8 @@ class StaffMixin:
     # who is who
     # =========================================================================
     def role_of(self, user_id: int) -> str | None:
+        """Owners come only from the hosting settings (OWNER_IDS), never from the database: someone who got
+        into the database, or an owner taken off OWNER_IDS, is not an owner."""
         if user_id in self.cfg.owner_ids:
             return OWNER
         cache = self.__dict__.setdefault("_roles", {})
@@ -164,7 +167,7 @@ class StaffMixin:
         if hit and time.time() - hit[1] < ROLE_CACHE_SECONDS:
             return hit[0]
         member = self.store.staff_member(user_id)
-        role = member["role"] if member and member["role"] in ROLES else None
+        role = member["role"] if member and member["role"] in ROLES and member["role"] != OWNER else None
         cache[user_id] = (role, time.time())
         return role
 
@@ -241,7 +244,8 @@ class StaffMixin:
 
     def team(self) -> list[dict]:
         """Everyone on the team, owners from OWNER_IDS included."""
-        people = {m["user_id"]: m for m in self.store.list_staff()}
+        people = {m["user_id"]: m for m in self.store.list_staff()
+                  if m["role"] != OWNER or m["user_id"] in self.cfg.owner_ids}
         for uid in self.cfg.owner_ids:
             people.setdefault(uid, {"user_id": uid, "role": OWNER, "name": "", "username": "", "phone": ""})
             people[uid]["role"] = OWNER

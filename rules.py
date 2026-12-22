@@ -256,6 +256,42 @@ def clean_payments(raw) -> dict:
     return {"cash": cash, "accounts": accounts}
 
 
+def account_key(a: dict) -> tuple:
+    """What makes two accounts the same for a customer paying into them: name, digits, holder."""
+    return (a["name"].casefold(), re.sub(r"\D", "", a["account"]), (a.get("holder") or "").casefold())
+
+
+def new_payees(old: dict, new: dict) -> list[dict]:
+    """Accounts customers would be shown after this change that weren't saved before (with this exact
+    name, number and holder). Only these can send money somewhere new: they need the owner's OK in Telegram.
+    Hiding, removing and switching cash need none."""
+    known = {account_key(a) for a in old.get("accounts", [])}
+    return [a for a in new["accounts"] if a["on"] and account_key(a) not in known]
+
+
+_NUMBER_LIKE = re.compile(r"(?<![\d])\+?\d[\d \-.]{6,}\d(?![\d])")
+ACCOUNT_IN_TEXT = ("Phone and account numbers can only be given to customers by the owner (in Payment accounts): "
+                   "take the number out.")
+
+
+def has_account_number(text) -> bool:
+    """True if the text holds a number a customer could pay into or call: 8 or more digits in a row
+    (spaces, dashes and dots between them count too). Staff texts that reach customers may not carry one,
+    so a stolen staff login can't tell customers to pay somewhere else."""
+    if isinstance(text, dict):
+        return any(has_account_number(v) for k, v in text.items() if k != "initData")
+    if isinstance(text, (list, tuple)):
+        return any(has_account_number(v) for v in text)
+    if not isinstance(text, str) or len(text) > 2000:   # photos travel as long base64 strings
+        return False
+    return any(len(re.sub(r"\D", "", m.group())) >= 8 for m in _NUMBER_LIKE.finditer(text))
+
+
+def hide_numbers(text: str) -> str:
+    """The text with any phone or account number blanked out."""
+    return _NUMBER_LIKE.sub(lambda m: "•••" if len(re.sub(r"\D", "", m.group())) >= 8 else m.group(), text)
+
+
 def apply_payments(menu: Menu, payments: dict | None) -> Menu:
     """The menu with the owner's payment settings in place of restaurant.json's (the base is not changed)."""
     if not payments:

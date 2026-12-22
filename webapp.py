@@ -61,10 +61,15 @@ MAX_RECEIPT_JSON = MAX_RECEIPT * 4 // 3 + (64 << 10)   # a receipt: refused whil
 SLOW_REQUEST = 1.0    # seconds; slower requests are logged
 MAX_PRICE = 10_000_000_00  # cents
 # requests per user: (bucket size, refills per second)
-LIMITS = {"order": (10, 10 / 60), "quote": (30, 30 / 60), "upload": (10, 10 / 60), "default": (60, 6.0)}
+LIMITS = {"order": (10, 10 / 60), "quote": (30, 30 / 60), "upload": (10, 10 / 60), "default": (60, 6.0),
+          "payments": (6, 6 / 600)}
+PAY_FRESH = 3600   # payment accounts change only from an app opened in the last hour (a copied old sign-in won't do)
 CSP = ("default-src 'self'; script-src 'self' https://telegram.org; img-src 'self' data: blob: https:; "
        "style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; "
-       "frame-ancestors https://web.telegram.org https://*.telegram.org")
+       "frame-ancestors https://web.telegram.org https://*.telegram.org; "
+       "object-src 'none'; base-uri 'none'; form-action 'self'")
+# the app needs location (delivery pin) and nothing else from the phone
+PERMISSIONS = "camera=(), microphone=(), payment=(), usb=(), serial=(), bluetooth=(), interest-cohort=(), geolocation=(self)"
 
 
 def verify_init_data(init_data: str, bot_token: str, max_age: int = MAX_AGE) -> dict | None:
@@ -88,6 +93,15 @@ def verify_init_data(init_data: str, bot_token: str, max_age: int = MAX_AGE) -> 
     except ValueError:
         return None
     return user if isinstance(user, dict) and isinstance(user.get("id"), int) else None
+
+
+def _signed_at(request, body: dict) -> int:
+    """When Telegram signed this app session (its signature is checked before this is read)."""
+    raw = request.headers.get("x-init-data") or (body.get("initData") if isinstance(body.get("initData"), str) else "")
+    try:
+        return int(dict(parse_qsl(raw or "", keep_blank_values=True)).get("auth_date", "0") or 0)
+    except ValueError:
+        return 0
 
 
 def verify_signed(data: str, bot_token: str, max_age: int = 3600) -> dict | None:
@@ -351,7 +365,13 @@ class Guard:
                            if not (self.cache and k.lower() == b"cache-control")]
                 headers += [(b"x-content-type-options", b"nosniff"),
                             (b"referrer-policy", b"strict-origin-when-cross-origin"),
-                            (b"strict-transport-security", b"max-age=31536000; includeSubDomains")]
+                            (b"strict-transport-security", b"max-age=31536000; includeSubDomains"),
+                            (b"permissions-policy", PERMISSIONS.encode()),
+                            (b"x-permitted-cross-domain-policies", b"none")]
+                # answers with people's details (phone, address, orders) are never kept by a browser or proxy
+                if (not self.cache and scope.get("path", "").startswith("/api/")
+                        and not any(k.lower() == b"cache-control" for k, _ in headers)):
+                    headers.append((b"cache-control", b"no-store"))
                 if self.page:
                     headers.append((b"content-security-policy", CSP.encode()))
                 if self.cache == "static":  # app files carry ?v=<version>: a new version is a new URL
@@ -912,6 +932,8 @@ def routes(app) -> list:
         user, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
+        if body.get("save") is not None and role != OWNER and R.has_account_number(body["save"]):
+            return JSONResponse({"error": R.ACCOUNT_IN_TEXT}, 400)
         if body.get("save") is not None:
             try:
                 bot.save_announcement(body["save"], user["id"])
@@ -936,6 +958,8 @@ def routes(app) -> list:
         user, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
+        if body.get("save") is not None and role != OWNER and R.has_account_number(body["save"]):
+            return JSONResponse({"error": R.ACCOUNT_IN_TEXT}, 400)
         if body.get("save") is not None:
             try:
                 bot.save_daily(dict(body["save"]), user["id"])
@@ -1010,16 +1034,25 @@ def routes(app) -> list:
         user, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
+        live = True
         if "save" in body:
             if role != OWNER:
+                log.warning("SECURITY: %s (%s) tried to change the payment accounts", user["id"], role)
                 return JSONResponse({"error": "Only the owner can change the payment accounts."}, 403)
+            if time.time() - _signed_at(request, body) > PAY_FRESH:
+                return JSONResponse({"error": "For safety, close the app and open it again from the bot, then save."}, 401)
+            if not limiter.allow(user["id"], "payments"):
+                return JSONResponse({"error": "Too many changes: wait a few minutes."}, 429)
             try:
-                await bot.save_payments(body["save"], user["id"])
+                live = (await bot.save_payments(body["save"], user["id"]))["live"]
             except ValueError as e:
                 return JSONResponse({"error": str(e)}, 400)
             bot.waiter.set_menu(bot.menu)
         p = bot.payments
-        return JSONResponse({"cash": p["cash"], "accounts": p["accounts"], "can_edit": role == OWNER, "max": R.MAX_ACCOUNTS})
+        wait = bot.pending_payments(user["id"]) if role == OWNER else None
+        return JSONResponse({"cash": p["cash"], "accounts": p["accounts"], "can_edit": role == OWNER, "max": R.MAX_ACCOUNTS,
+                             "live": live, "waiting": {"cash": wait["data"]["cash"], "accounts": wait["data"]["accounts"]}
+                             if wait else None})
 
     async def block(request: Request):
         user, _, body, err = await _staff(request, OWNER, ADMIN)
@@ -1075,6 +1108,8 @@ def routes(app) -> list:
         user, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
+        if role != OWNER and R.has_account_number({k: v for k, v in body.items() if k not in ("item", "price")}):
+            return JSONResponse({"error": R.ACCOUNT_IN_TEXT}, 400)
         from rules import new_custom_id
         edits = bot.menu_edits
         edits.setdefault("items", {})

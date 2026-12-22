@@ -759,8 +759,10 @@
   }
   // ---------------- owner: how customers pay (cash and the accounts they transfer to) ----------------
   let payData = null;
+  // a change waiting for the owner's Confirm in Telegram: show what they typed, not the live accounts
+  const payFrom = (r) => (r.waiting ? Object.assign({}, r, { cash: r.waiting.cash, accounts: r.waiting.accounts }) : r);
   function paymentsCard() {
-    if (!payData) { api("/api/staff/payments", {}).then((r) => { payData = r; lastSig = ""; paint(); }).catch(() => {}); return ""; }
+    if (!payData) { api("/api/staff/payments", {}).then((r) => { payData = payFrom(r); lastSig = ""; paint(); }).catch(() => {}); return ""; }
     const own = payData.can_edit, dis = own ? "" : " disabled";
     const tog = (attr, on, label) => '<button class="toggle' + (on ? " on" : "") + '" ' + attr + ' aria-pressed="' + !!on + '" aria-label="' + esc(label) + '"' + dis + "><i></i></button>";
     const rows = payData.accounts.map((a, i) => '<div class="card pay-acc">' +
@@ -771,6 +773,9 @@
         '<label style="grid-column:1/-1">Account number<input class="field" id="pa-acc-' + i + '" inputmode="tel" maxlength="34" placeholder="0912345678" value="' + esc(a.account) + '"' + dis + "></label></div>" +
       (own ? '<div style="margin-top:10px;text-align:right"><button class="mini danger" data-paydel="' + i + '">Remove</button></div>' : "") + "</div>").join("");
     return '<div class="sub-h">PAYMENT ACCOUNTS</div>' + (own ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
+      (payData.waiting ? '<div class="card" style="border:2px solid #E0A100"><b>🔐 Waiting for your OK in Telegram</b><div class="hint" style="margin:6px 0 10px">' +
+        "Open your chat with the GREEN HOUSE bot and tap <b>Confirm</b> (within 10 minutes). Customers keep seeing the old accounts until you do. " +
+        'If you didn\'t make this change, tap Cancel there.</div><button class="mini" data-payreload>↻ I confirmed it</button></div>' : "") +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Cash</h3><div class="hint">Cash on delivery, or at pickup.</div></div>' + tog("data-paycash", payData.cash, "Cash") + "</div></div>" +
       '<p class="hint" style="margin:0 16px 8px">Customers see every account that is shown, with its number, and send a receipt after paying. telebirr and CBE screenshots are checked automatically; for other banks and wallets the cashier checks the receipt by eye.</p>' +
       (rows || '<div class="card"><span class="muted">No accounts yet: customers can only pay cash.</span></div>') +
@@ -1046,9 +1051,15 @@
       if (!a.name && !a.account) { payData.accounts.splice(+d.paydel, 1); lastSig = ""; paint(); return; }
       return confirmThen("Remove " + (a.name || "this account") + "? Press SAVE ACCOUNTS afterwards.", () => { payData.accounts.splice(+d.paydel, 1); lastSig = ""; paint(); });
     }
+    if (t.hasAttribute("data-payreload")) { payData = null; lastSig = ""; paint(); G.refreshMenu().catch(() => {}); return; }
     if (t.hasAttribute("data-paysave")) {
       payCollect();
-      try { payData = await api("/api/staff/payments", { save: { cash: payData.cash, accounts: payData.accounts } }); haptic("ok"); toast("Saved ✅ customers see it now"); G.refreshMenu().catch(() => {}); }
+      try {
+        const r = await api("/api/staff/payments", { save: { cash: payData.cash, accounts: payData.accounts } });
+        payData = payFrom(r); haptic("ok");
+        toast(r.live ? "Saved ✅ customers see it now" : "🔐 Almost: tap Confirm in your Telegram chat with the bot");
+        if (r.live) G.refreshMenu().catch(() => {});
+      }
       catch (err) { haptic("heavy"); toast(err.message); }
       lastSig = ""; paint(); return;
     }

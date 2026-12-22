@@ -1317,6 +1317,7 @@
       const a = res.account;
       body = '<div class="kicker">' + T("almost") + '</div><h1 class="display">' + T("send_amt", { total: money(res.total) }) + "</h1><p>" + T("transfer_text") + "</p>" +
         '<div class="acct"><small>' + esc(a.name) + (a.holder ? " · " + esc(a.holder) : "") + '</small><div class="num">' + esc(a.account) + '</div><button class="linkbtn" data-copy="' + esc(a.account) + '">' + T("copy_num") + "</button></div>" +
+        '<p class="hint" style="margin:8px 0 0">' + T("pay_only") + "</p>" +
         '<div class="rc-box" id="rc-box"><small>' + T("receipt_hint") + '</small><div class="err" id="rc-err" hidden></div></div>';
       doneRes = res;
     } else if (res.next === "paid") {

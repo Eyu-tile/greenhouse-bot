@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
+import hmac
 import io
 import json
 import logging
 import math
 import re
+import secrets
 import time
 from collections import Counter, defaultdict
 from html import escape
@@ -154,15 +157,19 @@ class OpsMixin:
         return rules
 
     # ---- how customers pay: cash on/off and the transfer accounts (owner only) ----
-    @property
-    def payments(self) -> dict:
-        """The owner's payment settings; until the owner saves any, the ones in restaurant.json."""
-        saved = self._json_setting("payments", {})
-        if saved.get("accounts") is not None:
-            try:
-                return R.clean_payments(saved)
-            except ValueError:
-                log.warning("saved payment settings unreadable: using restaurant.json")
+    # ---- payment accounts: where customers send money, so the best-guarded setting ----
+    # Saved with a seal (HMAC) made from the bot token, which only the server has: a value written into
+    # the database by anyone else (a leaked database token) is ignored and the owners are told. An account
+    # customers haven't been shown before goes live only when the owner who made the change taps Confirm in
+    # their own Telegram chat with the bot: a stolen app session alone can't redirect money.
+    PAY_CONFIRM_SECONDS = 10 * 60
+
+    def _pay_seal(self, p: dict) -> str:
+        key = hmac.new(self.cfg.bot_token.encode(), b"greenhouse payment accounts v1", hashlib.sha256).digest()
+        body = json.dumps({"cash": p["cash"], "accounts": p["accounts"]}, sort_keys=True, separators=(",", ":"))
+        return hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
+
+    def _default_payments(self) -> dict:
         r = self.source.menu.restaurant
         accounts = [{"name": a.get("name", ""), "account": a.get("account", ""), "holder": a.get("holder", ""), "on": True}
                     for a in r.transfer_accounts if a.get("account")]
@@ -171,13 +178,42 @@ class OpsMixin:
         except ValueError:
             return {"cash": r.cash, "accounts": []}
 
-    async def save_payments(self, new: dict, by: int) -> dict:
-        """Save the owner's payment settings and tell every owner what changed: a changed account number
-        sends customers' money somewhere else, so no change goes unseen."""
-        old = self.payments
-        got = R.clean_payments(new)
-        self._save_json("payments", got)
-        log.info("payment settings changed by %s", by)
+    @property
+    def payments(self) -> dict:
+        """The owner's payment settings; until the owner saves any (or if the saved ones lost their seal),
+        the ones in restaurant.json."""
+        saved = self._json_setting("payments", {})
+        if saved.get("accounts") is not None:
+            try:
+                got = R.clean_payments(saved)
+                if hmac.compare_digest(str(saved.get("seal", "")), self._pay_seal(got)):
+                    return got
+                self._pay_tampered(saved)
+            except ValueError:
+                log.warning("saved payment settings unreadable: using restaurant.json")
+        return self._default_payments()
+
+    def _pay_tampered(self, saved: dict) -> None:
+        """Saved accounts without a good seal: not from this server. Once per value, warn every owner."""
+        mark = hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest()
+        if self.__dict__.get("_pay_alerted") == mark:
+            return
+        self.__dict__["_pay_alerted"] = mark
+        log.warning("SECURITY: payment accounts in the database carry no valid seal; ignored")
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._quietly(self.dm(self.ctx, self.ids_with_role(OWNER),
+            "🚨 <b>Security alert</b>\nThe payment accounts saved in the database were changed outside GREEN HOUSE "
+            "(not through the staff app). They are <b>ignored</b>: customers see the accounts from the original "
+            "settings.\n\nOpen the staff app → Shop → Payment accounts, check them and save again. Then change "
+            "the database password (Turso token)."), "payment tamper alert"))
+
+    def _store_payments(self, got: dict) -> None:
+        self._save_json("payments", {**got, "seal": self._pay_seal(got)})
+
+    def _pay_lines(self, old: dict, got: dict) -> list[str]:
         before = {a["name"]: a for a in old["accounts"]}
         after = {a["name"]: a for a in got["accounts"]}
         lines = []
@@ -187,7 +223,8 @@ class OpsMixin:
             b = before.get(name)
             shown = "" if a["on"] else " (hidden)"
             if not b:
-                lines.append(f"➕ {escape(name)}: <code>{escape(a['account'])}</code>{shown}")
+                lines.append(f"➕ {escape(name)}: <code>{escape(a['account'])}</code>"
+                             + (f" ({escape(a['holder'])})" if a["holder"] else "") + shown)
             elif (b["account"], b["holder"], b["on"]) != (a["account"], a["holder"], a["on"]):
                 if b["account"] != a["account"]:
                     lines.append(f"✏️ {escape(name)}: <code>{escape(b['account'])}</code> → <code>{escape(a['account'])}</code>{shown}")
@@ -195,10 +232,73 @@ class OpsMixin:
                     lines.append(f"✏️ {escape(name)}" + (f": holder {escape(a['holder'] or '-')}" if b["holder"] != a["holder"] else "")
                                  + (" now shown" if a["on"] and not b["on"] else " now hidden" if b["on"] and not a["on"] else ""))
         lines += [f"➖ {escape(name)} removed" for name in before if name not in after]
+        return lines
+
+    async def _apply_payments(self, old: dict, got: dict, by: int) -> None:
+        self._store_payments(got)
+        log.info("payment settings changed by %s", by)
+        lines = self._pay_lines(old, got)
         if lines:
             await self._quietly(self.dm(self.ctx, self.ids_with_role(OWNER), f"💳 {escape(self.staff_name(by))} changed "
                                         "the payment accounts customers see:\n" + "\n".join(lines)), "payment change note")
-        return got
+
+    def pending_payments(self, by: int) -> dict | None:
+        """The change this owner saved and hasn't confirmed in Telegram yet (and that hasn't expired)."""
+        p = self.__dict__.get("_pay_pending")
+        if p and p["by"] == by and time.time() - p["at"] < self.PAY_CONFIRM_SECONDS:
+            return p
+        return None
+
+    async def save_payments(self, new: dict, by: int) -> dict:
+        """Check the owner's change. Hiding or removing accounts and switching cash apply at once; an account
+        customers haven't been shown before waits for the owner's Confirm in Telegram.
+        Returns {"live": bool}: False while it waits."""
+        old = self.payments
+        got = R.clean_payments(new)
+        fresh = R.new_payees(old, got)
+        if not fresh:
+            await self._apply_payments(old, got, by)
+            self.__dict__.pop("_pay_pending", None)
+            return {"live": True}
+        token = secrets.token_urlsafe(12)
+        text = ("🔐 <b>Confirm the payment accounts</b>\nSomeone using your GREEN HOUSE staff app wants customers "
+                "to pay into:\n" + "\n".join(f"• <b>{escape(a['name'])}</b>: <code>{escape(a['account'])}</code>"
+                                               + (f" ({escape(a['holder'])})" if a["holder"] else "") for a in fresh)
+                + "\n\nAll changes:\n" + "\n".join(self._pay_lines(old, got))
+                + "\n\nNothing changes for customers until you tap <b>Confirm</b> (within 10 minutes). "
+                "<b>If this wasn't you, tap Cancel</b>: someone has your staff app.")
+        kb = Kb([[Btn("✅ Confirm", callback_data=f"payok:{token}"), Btn("✖ Cancel", callback_data=f"payno:{token}")]])
+        if not await self.dm(self.ctx, [by], text, kb):
+            raise ValueError("Open the bot chat in Telegram and press Start first: new accounts are confirmed there.")
+        self.__dict__["_pay_pending"] = {"token": token, "by": by, "at": time.time(), "data": got,
+                                         "base": self._pay_seal(old)}
+        log.info("payment change by %s waits for confirmation", by)
+        return {"live": False}
+
+    async def confirm_payments(self, token: str, user_id: int, yes: bool) -> str:
+        """The owner's tap on Confirm or Cancel in Telegram. Returns what to tell them. A tap by anyone else
+        changes nothing and leaves the request open for the owner."""
+        p = self.__dict__.get("_pay_pending")
+        if not p or not hmac.compare_digest(p["token"], token or ""):
+            return "This request is no longer open. Nothing was changed."
+        if p["by"] != user_id or self.role_of(user_id) != OWNER:
+            log.warning("SECURITY: payment confirmation tapped by %s, not by the owner who asked", user_id)
+            return "Only the owner who made this change can confirm it."
+        self.__dict__.pop("_pay_pending", None)
+        if not yes:
+            log.info("payment change cancelled by %s", user_id)
+            await self._quietly(self.dm(self.ctx, self.ids_with_role(OWNER), f"🛑 {escape(self.staff_name(user_id))} "
+                                        "cancelled a change to the payment accounts. Nothing changed for customers.",
+                                        skip=user_id), "payment cancel note")
+            return "Cancelled. Customers still see the same accounts.\nIf you didn't start this, remove the staff " \
+                   "app's access: close it on other phones, and ask us to change the bot token."
+        if time.time() - p["at"] >= self.PAY_CONFIRM_SECONDS:
+            return "Too late: this request expired. Save it again in the staff app."
+        old = self.payments
+        if not hmac.compare_digest(self._pay_seal(old), p["base"]):
+            return "The accounts changed since this request. Save it again in the staff app."
+        await self._apply_payments(old, p["data"], user_id)
+        return "✅ Done: customers see the new payment accounts now."
 
     @property
     def promos(self) -> dict:
