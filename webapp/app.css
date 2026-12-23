@@ -604,3 +604,60 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .rr { padding: 9px 13px; border-radius: 18px; background: var(--card); border: 1.5px solid rgba(16,41,30,.12); font-weight: 600; font-size: 13.5px; color: var(--ink-2); }
 .rr[aria-pressed="true"] { background: #B4382B; border-color: #B4382B; color: #fff; }
 .btn.danger-btn { background: #B4382B; }
+
+/* ---------- build your burger ---------- */
+.bcard { display: flex; align-items: center; justify-content: space-between; width: calc(100% - 32px); margin: 14px 16px 4px; padding: 16px 8px 16px 20px; border-radius: var(--radius);
+  background: linear-gradient(120deg, #173D2D 0%, #1E7A4C 100%); color: #fff; text-align: left; box-shadow: 0 18px 30px -18px rgba(15,42,31,.9); overflow: hidden; }
+.bcard-t { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.bcard-t small { font: 700 10px Orbitron; letter-spacing: 2px; color: #9FE3BC; }
+.bcard-t b { font: 800 19px Orbitron; letter-spacing: -.3px; line-height: 1.15; }
+.bcard-t span { font-size: 13px; opacity: .8; }
+.bcard-img { flex: none; width: 118px; height: 104px; display: grid; place-items: center; }
+.bcard-img img { width: 100%; height: 100%; object-fit: contain; filter: drop-shadow(0 10px 12px rgba(0,0,0,.35)); }
+.btitle { margin: 4px 18px 0; font: 800 26px Orbitron; letter-spacing: -.5px; color: var(--ink); }
+.btitle em { font-style: normal; color: var(--green); }
+.bstage { position: relative; margin: 0 auto; width: 100%; overflow: hidden; }
+.bplate { position: absolute; left: 50%; bottom: 10px; width: min(360px, 88vw); height: 64px; transform: translateX(-50%); border-radius: 50%;
+  background: radial-gradient(ellipse at 50% 40%, #3B6B55 0%, #1F4A37 55%, #0E2A1F 100%); box-shadow: 0 16px 22px -12px rgba(15,42,31,.7), inset 0 -4px 0 rgba(0,0,0,.25), inset 0 3px 0 rgba(255,255,255,.12); }
+.bstack { position: absolute; left: 50%; bottom: 40px; width: 0; height: 0; transform: scale(var(--k)); transform-origin: 0 100%; transition: transform .35s ease; }
+.blayer { position: absolute; left: 0; max-width: none; transition: bottom .35s cubic-bezier(.2,.9,.3,1.1); filter: drop-shadow(0 3px 3px rgba(0,0,0,.22)); pointer-events: none; }
+.blayer.drop { animation: bdrop .62s cubic-bezier(.3,.1,.4,1) both; }
+@keyframes bdrop { 0% { transform: translateY(-70vh); } 62% { transform: translateY(0); } 76% { transform: translateY(-14px); } 88% { transform: translateY(0); } 94% { transform: translateY(-4px); } 100% { transform: none; } }
+.btabs { display: flex; gap: 8px; overflow-x: auto; padding: 6px 16px 10px; scrollbar-width: none; }
+.btabs::-webkit-scrollbar { display: none; }
+.bbadge { min-width: 20px; height: 20px; border-radius: 10px; background: var(--green-2); color: #fff; font-size: 11px; display: inline-grid; place-items: center; padding: 0 5px; }
+.chip.on .bbadge { background: #fff; color: var(--deep); }
+.bchips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px 8px; padding: 4px 14px calc(100px + var(--safe-b)); }
+.bchip { position: relative; }
+.bpick { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 4px; background: none; }
+.bimg { width: 70px; height: 70px; border-radius: 50%; background: radial-gradient(circle at 50% 45%, #fff, #E6ECE4); display: grid; place-items: center; overflow: hidden; box-shadow: 0 6px 14px -10px rgba(16,41,30,.6); border: 2px solid transparent; transition: border-color .2s, transform .15s; }
+.bpick:active .bimg { transform: scale(.92); }
+.bchip.on .bimg { border-color: var(--green); }
+.bimg img { width: 88%; height: 88%; object-fit: contain; }
+.bname { font-size: 12px; font-weight: 600; color: var(--ink-2); line-height: 1.15; text-align: center; max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.bpick small { font-size: 11px; color: var(--green); font-weight: 700; }
+.bcount { position: absolute; top: -2px; right: calc(50% - 40px); min-width: 24px; height: 24px; border-radius: 12px; padding: 0 6px; background: var(--green); color: #fff; font-size: 12px; display: grid; place-items: center; box-shadow: 0 0 0 2px var(--bg); }
+.bminus { position: absolute; top: -2px; left: calc(50% - 40px); width: 24px; height: 24px; border-radius: 12px; background: #fff; color: var(--ink); font: 700 16px/1 sans-serif; box-shadow: 0 2px 6px rgba(15,42,31,.3); }
+.bbar .go[disabled] { opacity: .55; }
+.bdone { text-align: center; color: var(--ink-2); font-weight: 600; margin: 4px 0 14px; animation: fade .4s .45s both; }
+.bacts { display: flex; gap: 10px; padding: 0 16px calc(24px + var(--safe-b)); animation: fade .4s .5s both; }
+.bbtn { flex: 1; height: 52px; border-radius: 26px; background: var(--deep); color: #fff; font: 700 12px Orbitron; letter-spacing: 1.2px; }
+.bbtn.ghost { background: var(--card); color: var(--deep); box-shadow: inset 0 0 0 2px var(--deep); }
+.bthumb { position: relative; width: 54px; height: 54px; display: block; }
+.bthumb img, .line .th .bthumb img { position: absolute; left: 50%; width: auto; height: auto; padding: 0; object-fit: fill; transform-origin: 0 100%; }
+.bthumb { transform: scale(var(--k)); transform-origin: 50% 90%; }
+/* staff: burger builder editor */
+.bed-row { display: grid; grid-template-columns: 44px 1fr 92px; grid-template-areas: "pic name price" "pic look acts"; gap: 6px 8px; align-items: center; padding: 10px 0; border-top: 1px solid var(--tile); }
+.bed-row:first-of-type { margin-top: 8px; }
+.bed-row.off { opacity: .55; }
+.bed-row img { grid-area: pic; width: 44px; height: 44px; object-fit: contain; align-self: start; }
+.bed-row input[id^="bp-name"] { grid-area: name; padding: 10px 12px; }
+.bed-row select { grid-area: look; padding: 10px 12px; font-size: 13px; }
+.bed-price { grid-area: price; position: relative; }
+.bed-price input { padding: 10px 36px 10px 10px; text-align: right; }
+.bed-price small { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); font-size: 10px; color: var(--ink-2); opacity: .6; }
+.bed-acts { grid-area: acts; display: flex; gap: 6px; justify-content: flex-end; align-items: center; }
+.bed-acts .mini { min-height: 32px; padding: 0 10px; }
+.bed-lim { display: flex; gap: 8px; }
+.bed-lim label { display: flex; flex-direction: column; font-size: 10px; color: var(--ink-2); }
+.bed-lim input { width: 54px; padding: 6px 8px; text-align: center; }

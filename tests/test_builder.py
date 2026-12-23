@@ -136,3 +136,16 @@ def bot_menu_with_builder():
     m = copy.copy(load_menu_file(load_restaurant(ROOT / "restaurant.json"), ROOT / "menu_snapshot.json"))
     m.builder = _on()
     return m
+
+
+def test_every_piece_style_has_its_picture():
+    import json
+    import pathlib
+    folder = pathlib.Path(__file__).parent.parent / "webapp" / "build"
+    sizes = json.loads((folder / "looks.js").read_text().split("window.GHLooks = ", 1)[1].rstrip().rstrip(";"))
+    for group, looks in B.LOOKS.items():
+        for look in looks:
+            for name in ([look + "-top", look + "-bottom"] if group == "bun" else [look]):
+                assert (folder / f"{name}.webp").is_file(), name
+                assert 0 < sizes[name] < 2, name
+    assert (folder / "hero.webp").is_file()

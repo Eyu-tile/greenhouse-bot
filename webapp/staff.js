@@ -621,7 +621,7 @@
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Loyalty reward</h3><div class="hint">After every N delivered orders, the next one is cheaper.</div></div>' + tog("loyalty.enabled", R.loyalty.enabled) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>Every' + num("loyalty.every", R.loyalty.every, "orders") + "</label><label>Reward" + num("loyalty.reward", birr(R.loyalty.reward), "birr off") + "</label></div></div>" +
       (owner ? '<div style="margin:0 16px"><button class="btn block" data-saverules>SAVE SHOP RULES <i>✓</i></button></div>' : "") +
-      promosCard(owner) + paymentsCard() + '<div style="height:40px"></div>';
+      promosCard(owner) + builderCard() + paymentsCard() + '<div style="height:40px"></div>';
   }
   // ---------------- managers: the pop-up in the customer app ----------------
   const ANN_LOOKS = [["holiday", "🎉", "Holiday"], ["hot", "🔥", "Offer"], ["new", "🍔", "New dish"], ["info", "📢", "News"]];
@@ -756,6 +756,73 @@
         '<label>Value<input class="field" id="pr-value" inputmode="decimal" placeholder="10"></label><label>Min order (birr)<input class="field" id="pr-min" inputmode="decimal" placeholder="0"></label>' +
         '<label>Max uses (all)<input class="field" id="pr-max" inputmode="numeric" placeholder="no limit"></label><label>Valid for (days)<input class="field" id="pr-days" inputmode="numeric" placeholder="no end"></label></div>' +
         '<button class="btn block sm" style="margin-top:12px" data-addpromo>ADD CODE <i>＋</i></button></div>' : "");
+  }
+  // ---------------- owner and admins: "build your burger" pieces and prices ----------------
+  let bData = null;
+  const B_GROUPS = [["bun", "Buns", "bun"], ["patty", "Patties", "patty"], ["cheese", "Cheese", "cheese"], ["topping", "Toppings", "topping"], ["sauce", "Sauces", "sauce"]];
+  const LOOK_NAMES = { "bun-sesame": "Sesame bun", "bun-brioche": "Brioche bun", "bun-wheat": "Whole wheat bun", "patty-beef": "Beef patty",
+    "patty-chicken": "Crispy chicken", "patty-veg": "Veggie patty", "cheese-yellow": "Yellow cheese", "cheese-white": "White cheese",
+    lettuce: "Lettuce", tomato: "Tomato", onion: "Red onion", pickles: "Pickles", egg: "Fried egg", avocado: "Avocado", bacon: "Bacon",
+    jalapeno: "Jalapeño", mushroom: "Mushrooms", "onion-rings": "Onion rings", "sauce-red": "Red sauce", "sauce-yellow": "Yellow sauce",
+    "sauce-white": "White sauce", "sauce-brown": "Brown sauce", "sauce-hot": "Hot sauce" };
+  const bPic = (p) => "/app/static/build/" + p.look + (p.group === "bun" ? "-top" : "") + ".webp?v=" + G.ver;
+  function builderCard() {
+    if (!bData) { api("/api/staff/builder", {}).then((r) => { bData = r; lastSig = ""; paint(); }).catch(() => {}); return ""; }
+    const birrOf = (c) => (c / 100).toString();
+    const groups = B_GROUPS.map(([g, label, one]) => {
+      const lim = bData.groups[g], cap = bData.limits[g];
+      const rows = bData.pieces.map((p, i) => p.group !== g ? "" :
+        '<div class="bed-row' + (p.on ? "" : " off") + '"><img alt="" src="' + bPic(p) + '">' +
+        '<input class="field" id="bp-name-' + i + '" maxlength="30" value="' + esc(p.name) + '" aria-label="Name">' +
+        '<label class="bed-price"><input class="field" id="bp-birr-' + i + '" inputmode="decimal" value="' + esc(p.birr != null ? p.birr : birrOf(p.price)) + '" aria-label="Price for ' + esc(p.name) + '"><small>birr</small></label>' +
+        '<select class="field" id="bp-look-' + i + '" aria-label="Picture">' + bData.looks[g].map((l) => '<option value="' + l + '"' + (l === p.look ? " selected" : "") + ">" + esc(LOOK_NAMES[l] || l) + "</option>").join("") + "</select>" +
+        '<span class="bed-acts"><button class="toggle' + (p.on ? " on" : "") + '" data-bptog="' + i + '" aria-pressed="' + p.on + '" aria-label="Show ' + esc(p.name) + '"><i></i></button>' +
+        '<button class="mini danger" data-bpdel="' + i + '" aria-label="Remove ' + esc(p.name) + '">✕</button></span></div>').join("");
+      return '<div class="card"><div class="row-between"><h3 style="margin:0">' + label + "</h3>" +
+        (g === "bun" ? '<small class="muted">each burger has one</small>' :
+          '<span class="bed-lim"><label>least<input class="field" id="bg-min-' + g + '" type="number" min="' + cap[0] + '" max="' + cap[1] + '" value="' + lim.min + '"></label>' +
+          '<label>most<input class="field" id="bg-max-' + g + '" type="number" min="1" max="' + cap[1] + '" value="' + lim.max + '"></label></span>') + "</div>" +
+        (rows || '<div class="muted" style="margin-top:8px">None yet.</div>') +
+        '<button class="ghost" style="width:100%;margin-top:10px" data-bpadd="' + g + '">＋ Add a ' + one + "</button></div>";
+    }).join("");
+    return '<div class="sub-h">BUILD YOUR BURGER</div>' +
+      '<div class="card"><div class="row-between"><div><h3 style="margin:0">Customers build their own burger</h3><div class="hint">They stack the pieces on a plate; the price is the base plus each piece. ' +
+        "It's ordered, paid and cooked like any dish.</div></div>" + '<button class="toggle' + (bData.on ? " on" : "") + '" data-bon aria-pressed="' + bData.on + '" aria-label="Build your burger"><i></i></button></div>' +
+        '<div class="grid2" style="margin-top:10px"><label>Base price<input class="field" id="b-base" inputmode="decimal" value="' + esc(bData.base_birr != null ? bData.base_birr : birrOf(bData.base)) + '"><small class="muted">birr, added to every built burger</small></label></div></div>' +
+      groups + '<div style="margin:0 16px"><button class="btn block sm" data-bsave>SAVE BURGER BUILDER <i>✓</i></button></div>';
+  }
+  // read what was typed into bData before a repaint or a save
+  function bCollect() {
+    if (!bData) return;
+    const v = (id) => { const el = document.getElementById(id); return el ? el.value : null; };
+    bData.pieces.forEach((p, i) => {
+      if (v("bp-name-" + i) === null) return;
+      p.name = v("bp-name-" + i); p.look = v("bp-look-" + i); p.birr = v("bp-birr-" + i);
+    });
+    if (v("b-base") !== null) bData.base_birr = v("b-base");
+    B_GROUPS.forEach(([g]) => { if (v("bg-min-" + g) !== null) bData.groups[g] = { min: Number(v("bg-min-" + g)), max: Number(v("bg-max-" + g)) }; });
+  }
+  const bRepaint = () => { lastSig = ""; paint(); };
+  async function bClick(t, d) {
+    if (t.hasAttribute("data-bon")) { bCollect(); bData.on = !bData.on; bRepaint(); return true; }
+    if (d.bptog != null) { bCollect(); const p = bData.pieces[+d.bptog]; if (p) p.on = !p.on; bRepaint(); return true; }
+    if (d.bpadd) { bCollect(); bData.pieces.push({ id: "", group: d.bpadd, name: "", birr: "", price: 0, look: bData.looks[d.bpadd][0], on: true }); bRepaint(); return true; }
+    if (d.bpdel != null) {
+      bCollect();
+      const p = bData.pieces[+d.bpdel];
+      if (!p) return true;
+      confirmThen("Remove " + (p.name || "this piece") + "? Press SAVE BURGER BUILDER afterwards.", () => { bData.pieces.splice(+d.bpdel, 1); bRepaint(); });
+      return true;
+    }
+    if (t.hasAttribute("data-bsave")) {
+      bCollect();
+      const save = { on: bData.on, base_birr: bData.base_birr != null ? bData.base_birr : bData.base / 100, groups: bData.groups,
+        pieces: bData.pieces.map((p) => ({ id: p.id, group: p.group, name: p.name, look: p.look, on: p.on, birr: p.birr != null ? p.birr : p.price / 100 })) };
+      try { bData = await api("/api/staff/builder", { save }); haptic("ok"); toast(bData.on ? "Saved ✅ customers can build burgers" : "Saved ✅ (switched off: customers don't see it)"); G.refreshMenu().catch(() => {}); }
+      catch (err) { haptic("heavy"); toast(err.message); }
+      bRepaint(); return true;
+    }
+    return false;
   }
   // ---------------- owner: how customers pay (cash and the accounts they transfer to) ----------------
   let payData = null;
@@ -1041,6 +1108,7 @@
       try { shopRules = await api("/api/staff/rules", { rules: readRules() }); haptic("ok"); toast("Saved ✅"); G.refreshMenu().catch(() => {}); } catch (err) { haptic("heavy"); toast(err.message); }
       lastSig = ""; paint(); return;
     }
+    if (await bClick(t, d)) return;
     if (t.hasAttribute("data-payadd")) { payCollect(); payData.accounts.push({ name: "", account: "", holder: "", on: true, kind: "other" }); lastSig = ""; paint(); return; }
     if (d.paytog != null) { payCollect(); const a = payData.accounts[+d.paytog]; if (a) a.on = !a.on; lastSig = ""; paint(); return; }
     if (t.hasAttribute("data-paycash")) { payCollect(); payData.cash = !payData.cash; lastSig = ""; paint(); return; }

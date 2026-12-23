@@ -60,6 +60,7 @@
     return cur + " " + v;
   }
   function resolve(key) {
+    if (key.indexOf("build:") === 0) return window.GHBuild ? window.GHBuild.resolve(key) : null;   // a burger the customer built
     const [id, vid] = key.split(":");
     const it = items[id];
     if (!it) return null;
@@ -134,6 +135,7 @@
   // ---------------- images ----------------
   // size: "thumb" (menu tiles, cart lines: the light 320 px file) or "full" (the dish sheet)
   function img(it, cls = "", size = "thumb") {
+    if (it.build) return window.GHBuild.thumb(it.id);
     if (!it.image) return '<span style="font-size:40px">' + esc(catOf(it).emoji || "🍽") + "</span>";
     const src = size === "full" ? it.image : (it.thumb || it.image);
     // menu pictures load just before they scroll into view (phones on mobile data pay for every byte)
@@ -382,7 +384,7 @@
         '<div class="grid">' + its.map(tile).join("") + "</div></section>";
     }).join("");
     const r = M.restaurant;
-    $("#app").innerHTML = topBar() + closedBanner() + liveStrip() + loyaltyCard() + hero(best) +
+    $("#app").innerHTML = topBar() + closedBanner() + liveStrip() + loyaltyCard() + hero(best) + buildCard() +
       '<label class="search">' + ICON_SEARCH + '<input id="q" placeholder="' + T("search_ph") + '" aria-label="' + T("search_ph") + '" value="' + esc(query) + '" autocomplete="off"></label>' +
       '<nav class="chips" id="chips">' + M.categories.map((c) => '<button class="chip" data-cat="' + esc(c.id) + '">' + esc(c.emoji) + " " + esc(c.name) + "</button>").join("") + "</nav>" +
       sections + '<div class="empty" id="no-match" hidden></div>' +
@@ -393,6 +395,12 @@
     bindMenu();
   }
 
+  // "Build your own burger": shown while the owner has it switched on
+  function buildCard() {
+    if (!M.builder || !window.GHBuild) return "";
+    return '<button class="bcard" data-go="build"><span class="bcard-t"><small>' + T("build_new") + "</small><b>" + T("build_card") + "</b><span>" + T("build_card_sub") +
+      '</span></span><span class="bcard-img"><img alt="" src="/app/static/build/hero.webp?v=' + VER + '"></span></button>';
+  }
   function hero(best) {
     if (!best.length) return "";
     const slides = best.map((i, n) =>
@@ -808,7 +816,7 @@
     document.documentElement.lang = lang;
     if (initData) api("/api/lang", { lang }).catch(() => {});
     closeSheet();
-    go(["cart", "track", "history", "chapa", "rider"].includes(view) ? view : "menu");
+    go(["cart", "track", "history", "chapa", "rider", "build"].includes(view) ? view : "menu");
   }
 
   // ---------------- render: cart / checkout ----------------
@@ -1371,6 +1379,7 @@
     else if (v === "history") renderHistory();
     else if (v === "chapa") renderChapa();
     else if (v === "rider") renderRider();
+    else if (v === "build" && window.GHBuild && M.builder) window.GHBuild.open();
     else { view = "menu"; renderMenu(); }
     if (v !== "track" && was === "staff") schedLive();   // back from the team screens: the customer poll resumes
     window.scrollTo(0, 0);
@@ -1378,7 +1387,7 @@
   }
   function syncBack() {
     if (!tg || !tg.BackButton) return;
-    if (sheetItem || ["cart", "track", "history", "chapa", "rider"].includes(view) || (view === "staff" && window.GHStaff && window.GHStaff.canGoBack())) tg.BackButton.show(); else tg.BackButton.hide();
+    if (sheetItem || ["cart", "track", "history", "chapa", "rider", "build"].includes(view) || (view === "staff" && window.GHStaff && window.GHStaff.canGoBack())) tg.BackButton.show(); else tg.BackButton.hide();
   }
   function toast(msg) {
     const el = $("#toast"); el.textContent = msg; el.hidden = false;
@@ -1593,7 +1602,7 @@
     if (!initData && route !== "web" && tgLink()) return location.replace(tgLink(route));
     // screens a team member opens as a customer: their own order, a rating, the menu itself
     const dish = /^dish-/.test(route || "") && items[route.slice(5)] ? route.slice(5) : "";   // from the daily message
-    const asCustomer = ["menu", "track", "rate", "web"].includes(route) || !!dish || pendingPay();
+    const asCustomer = ["menu", "track", "rate", "web", "build"].includes(route) || !!dish || pendingPay();
     const joining = /^join-[A-Za-z0-9]{6,40}$/.test(route || "") ? route.slice(5) : "";   // a team invite link
     const wantStaff = !!joining || route === "staff" || (crew(store.get("gh_role")) && !asCustomer);
     if (joining) $("#app").innerHTML = '<div class="empty" style="padding-top:120px">💚 Joining the GREEN HOUSE team…</div>';
@@ -1613,6 +1622,7 @@
     if (me.role && !asCustomer) return go("staff");
     if (pendingPay()) go("chapa");   // back from the payment page
     else if (route === "track") go("track");
+    else if (route === "build" && M.builder) go("build");
     else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });
     else if (view === "menu") renderMenu();
     if (liveNow) liveNow.finally(() => schedLive()); else kickLive();
@@ -1629,6 +1639,8 @@
     // staff sheets are dialogs too, and Telegram's back button closes them
     setSheet: (html) => { $("#sheet").innerHTML = html; sheetItem = sheetItem || { other: true, staff: true }; showSheet(); syncBack(); },
     closeSheet: () => { closeSheet(); },
+    lang: () => lang, ver: VER, count, view: () => view, isOpen: () => me.open || laterOnly(), icons: { bag: ICON_BAG },
+    addToCart: (key, n) => add(key, n),
     refreshMenu: async () => { setMenu(await api("/api/menu")); cacheMenu(M); offline = false; } };
   start();
 })();

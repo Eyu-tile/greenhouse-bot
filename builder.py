@@ -17,13 +17,13 @@ import re
 GROUPS = ("bun", "patty", "cheese", "topping", "sauce")      # bottom to top, as the kitchen builds it
 GROUP_LIMITS = {"bun": (1, 1), "patty": (0, 4), "cheese": (0, 4), "topping": (0, 10), "sauce": (0, 4)}
 # the drawings the app has, per group
+# the pictures a piece can use: one per file in webapp/build/ (buns have a -top and a -bottom picture)
 LOOKS = {
-    "bun": ("bun-sesame", "bun-brioche", "bun-wheat", "bun-dark"),
-    "patty": ("patty-beef", "patty-chicken", "patty-veg", "patty-fish"),
-    "cheese": ("cheese-yellow", "cheese-white", "cheese-orange"),
-    "topping": ("lettuce", "tomato", "onion", "pickles", "egg", "avocado", "bacon", "jalapeno", "mushroom",
-                "onion-rings", "coleslaw", "pepper", "pineapple"),
-    "sauce": ("sauce-red", "sauce-yellow", "sauce-white", "sauce-brown", "sauce-hot", "sauce-green"),
+    "bun": ("bun-sesame", "bun-brioche", "bun-wheat"),
+    "patty": ("patty-beef", "patty-chicken", "patty-veg"),
+    "cheese": ("cheese-yellow", "cheese-white"),
+    "topping": ("lettuce", "tomato", "onion", "pickles", "egg", "avocado", "bacon", "jalapeno", "mushroom", "onion-rings"),
+    "sauce": ("sauce-red", "sauce-yellow", "sauce-white", "sauce-brown", "sauce-hot"),
 }
 MAX_PIECES = 60
 MAX_EACH = 3           # the same piece at most this many times (three patties, double cheese...)
