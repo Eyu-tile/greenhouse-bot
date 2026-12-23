@@ -32,7 +32,7 @@
 
   // order: the burger from the plate up, as picked (order[0] is the bun: the bottom half, and the top half once
   // `capped`); every other pick lands on top of the last one
-  let B = null, order = [], undo = [], tab = "bun", done = false, capped = false, dropped = -1, dropTop = false;
+  let B = null, order = [], undo = [], tab = "bun", done = false, capped = false, preview = false, dropped = -1, dropTop = false;
 
   const piece = (id) => B.pieces.find((p) => p.id === id);
   const inGroup = (g) => order.filter((id) => piece(id).group === g).length;
@@ -120,17 +120,16 @@
     paint(true);
   }
   function start() {
-    order = []; undo = []; done = false; capped = false; tab = "bun"; dropped = -1; dropTop = false;
+    order = []; undo = []; done = false; capped = false; preview = false; tab = "bun"; dropped = -1; dropTop = false;
     const bun = B.pieces.find((p) => p.group === "bun");
     if (bun) order.push(bun.id);
-    const patty = B.pieces.find((p) => p.group === "patty");
-    if (patty && (B.groups.find((g) => g.id === "patty") || {}).min) order.push(patty.id);
+    tab = B.pieces.some((p) => p.group === "patty") ? "patty" : "bun";   // the bun is on the plate: next, a patty
   }
   function stackHTML() {
-    const list = layers(done || capped), W = Math.min(300, window.innerWidth * .74);
+    const list = done ? [] : layers(capped), W = Math.min(300, window.innerWidth * .74);   // added: the plate is empty
     const pos = place(list, W);
     const top = pos.length ? Math.max(...pos.map((p) => p.bottom + p.h)) : 0;
-    const room = Math.max(220, Math.min(380, window.innerHeight * .44)), k = Math.min(1, (room - 78) / Math.max(1, top));
+    const room = preview ? Math.max(260, Math.min(460, window.innerHeight * .5)) : Math.max(220, Math.min(380, window.innerHeight * .44)), k = Math.min(1, (room - 78) / Math.max(1, top));
     return '<div class="bstage" style="height:' + room + 'px"><div class="bplate"></div><div class="bstack" style="--k:' + k.toFixed(3) + '">' +
       pos.map((p, i) => {
         const fresh = (dropped >= 0 && p.f.endsWith("#" + dropped)) || (dropTop && p.f.endsWith("#top"));
@@ -158,19 +157,35 @@
       '<h1 class="btitle">' + T("build_title_a") + " <em>" + T("build_title_b") + "</em></h1>" +
       '<div id="bstage">' + stackHTML() + "</div>" +
       (done ? '<div class="bdone">' + T("build_added") + '</div><div class="bacts"><button class="bbtn ghost" data-bagain="1">' + T("build_again") + '</button><button class="bbtn" data-go="cart">' + T("view_cart") + "</button></div>" :
+        preview ? previewHTML() :
         '<nav class="btabs">' + groups.map((g) => '<button class="chip' + (g.id === tab ? " on" : "") + '" data-btab="' + g.id + '">' + T("g_" + g.id) +
           (inGroup(g.id) ? ' <b class="bbadge">' + inGroup(g.id) + "</b>" : "") + "</button>").join("") + "</nav>" +
         (tab === "bun" && order.length > 1 && !capped ? '<p class="bhint">' + T("build_cap_hint") + "</p>" : "") +
         '<div class="bchips" id="bchips">' + chipsHTML() + "</div>" +
         '<div class="bar show bbar"><div class="l"><small>' + (need ? esc(need) : T("your_burger")) + "</small><b>" + esc(G.money(price())) + "</b></div>" +
-          // first the customer closes the burger and sees it whole, then adds it
-          (capped || need ? '<button class="go" data-badd="1"' + (need || !G.isOpen() ? " disabled" : "") + ">" + T("build_add") + "</button>"
-            : '<button class="go" data-bcap="1">' + T("build_cap") + "</button>") + "</div>");
+          // the customer closes the burger, sees it whole on the preview, and adds it from there
+          (need ? '<button class="go" disabled>' + T("build_cap") + "</button>" :
+            capped ? '<button class="go" data-bprev="1">' + T("build_preview") + "</button>" : '<button class="go" data-bcap="1">' + T("build_cap") + "</button>") + "</div>");
     if (first) window.scrollTo(0, 0);
     document.querySelectorAll(".blayer.drop").forEach((el) => el.addEventListener("animationend", () => haptic(el.src.indexOf("-top.") > 0 ? "medium" : "light"), { once: true }));
     dropped = -1; dropTop = false;
   }
-  function snapshot() { undo.push({ order: order.slice(), capped }); if (undo.length > 40) undo.shift(); }
+  // the finished burger: every piece from the bun up with its price, the total, then add it or keep building
+  function previewHTML() {
+    const runs = [];
+    order.forEach((id) => { const r = runs[runs.length - 1]; if (r && r[0] === id) r[1]++; else runs.push([id, 1]); });
+    const rows = runs.map(([id, n], i) => {
+      const p = piece(id);
+      return '<div class="bprow"><span>' + esc(p.name) + (i === 0 ? ' <small class="muted">' + T("build_both_halves") + "</small>" : "") + (n > 1 ? " <b>×" + n + "</b>" : "") +
+        "</span><span>" + esc(G.money(p.price * n)) + "</span></div>";
+    }).reverse().join("");
+    return '<div class="bprev"><div class="bprev-h">' + T("build_ready") + "</div>" + rows +
+      (B.base ? '<div class="bprow"><span>' + T("build_base") + "</span><span>" + esc(G.money(B.base)) + "</span></div>" : "") +
+      '<div class="bprow total"><span>' + T("total") + "</span><span>" + esc(G.money(price())) + "</span></div></div>" +
+      '<div class="bacts"><button class="bbtn ghost" data-bedit="1">' + T("build_keep") + '</button><button class="bbtn" data-badd="1"' + (G.isOpen() ? "" : " disabled") + ">" +
+      T("build_add") + " · " + esc(G.money(price())) + "</button></div>";
+  }
+  function snapshot() { undo.push({ order: order.slice(), capped, preview }); if (undo.length > 40) undo.shift(); }
   function pick(id) {
     const p = piece(id), g = B.groups.find((x) => x.id === p.group);
     if (p.group === "bun") {
@@ -181,7 +196,7 @@
       }
       if (capped && order[0] === id) return;
       snapshot();                       // fillings on it: this bun closes the burger (both halves are this bun)
-      order[0] = id; capped = true; dropTop = true;
+      order[0] = id; capped = true; dropTop = true; preview = true;
       return paint();
     }
     const c = counts();
@@ -199,13 +214,24 @@
     haptic("soft");
     paint();
   }
+  // only from the preview: the burger shrinks into the cart, the plate is left empty
   function addToCart() {
-    if (missing()) return;
-    if (!capped) dropTop = true;        // the top bun goes on as it's added
-    done = true; capped = true;
-    haptic("light");
+    if (missing() || !capped || !preview) return;
+    const stack = document.querySelector(".bstack"), cart = document.querySelector('.cart-pill[data-go="cart"]');
     G.addToCart(keyOf(order), 1);
-    paint();
+    done = true; preview = false;
+    haptic("medium");
+    const finish = () => { paint(); const c = document.querySelector('.cart-pill[data-go="cart"]'); if (c) c.classList.add("bump"); };
+    if (!stack || !cart || !stack.animate) return finish();
+    const a = stack.getBoundingClientRect(), b = cart.getBoundingClientRect();
+    const fly = stack.cloneNode(true);
+    fly.style.cssText = "position:fixed;left:" + a.left + "px;top:" + a.bottom + "px;bottom:auto;z-index:60;transform:scale(" + getComputedStyle(stack).getPropertyValue("--k") + ")";
+    document.body.appendChild(fly);
+    stack.style.visibility = "hidden";
+    const k = parseFloat(getComputedStyle(stack).getPropertyValue("--k")) || 1;
+    fly.animate([{ transform: "translate(0,0) scale(" + k + ")", opacity: 1 },
+      { transform: "translate(" + (b.left + b.width / 2 - a.left) + "px," + (b.top + b.height / 2 - a.bottom) + "px) scale(.06)", opacity: .6 }],
+      { duration: 650, easing: "cubic-bezier(.5,-.2,.7,1)" }).onfinish = () => { fly.remove(); finish(); };
   }
 
   document.addEventListener("click", (e) => {
@@ -216,9 +242,11 @@
     if (d.bpick) pick(d.bpick);
     else if (d.bminus) minus(d.bminus);
     else if (d.btab) { tab = d.btab; haptic("soft"); paint(); }
-    else if (d.bundo) { if (undo.length) { const u = undo.pop(); order = u.order; capped = u.capped; haptic("soft"); paint(); } }
+    else if (d.bundo) { if (undo.length) { const u = undo.pop(); order = u.order; capped = u.capped; preview = u.preview; haptic("soft"); paint(); } }
     else if (d.badd) addToCart();
-    else if (d.bcap) { snapshot(); capped = true; dropTop = true; paint(); }
+    else if (d.bcap) { snapshot(); capped = true; dropTop = true; preview = true; paint(); }
+    else if (d.bprev) { snapshot(); preview = true; haptic("soft"); paint(); }
+    else if (d.bedit) { preview = false; haptic("soft"); paint(); }
     else if (d.bagain) { start(); haptic("light"); paint(true); }
   });
 

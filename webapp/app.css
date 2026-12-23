@@ -662,3 +662,13 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .bed-lim label { display: flex; flex-direction: column; font-size: 10px; color: var(--ink-2); }
 .bed-lim input { width: 54px; padding: 6px 8px; text-align: center; }
 .bhint { margin: -2px 18px 8px; font-size: 13px; color: var(--green); font-weight: 600; }
+.bprev { margin: 0 16px 12px; padding: 14px 16px; background: var(--card); border-radius: 22px; box-shadow: 0 10px 24px -18px rgba(15,42,31,.6); animation: fade .35s .4s both; }
+.bprev-h { font: 700 15px Orbitron; color: var(--deep); margin-bottom: 8px; }
+.bprow { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; font-size: 14px; color: var(--ink-2); }
+.bprow small { font-size: 11px; }
+.bprow.total { border-top: 1px dashed #CBD5CC; margin-top: 6px; padding-top: 9px; font: 800 16px Orbitron; color: var(--ink); }
+.cart-pill.bump { animation: bump .45s cubic-bezier(.3,1.6,.5,1); }
+@keyframes bump { 40% { transform: scale(1.25); } }
+.bprev + .bacts { position: sticky; bottom: 0; z-index: 5; background: linear-gradient(transparent, var(--bg) 22%); padding-top: 14px; }
+.bprev + .bacts .bbtn { letter-spacing: .6px; font-size: 11px; white-space: nowrap; }
+.bprev + .bacts .bbtn:last-child { flex: 1.5; }
