@@ -108,6 +108,7 @@ class Menu:
     restaurant: Restaurant
     categories: list[Category]
     _items: dict[str, Item] = field(default_factory=dict)
+    builder: dict | None = None      # build-your-own burger pieces and prices (builder.py), when switched on
 
     def __post_init__(self) -> None:
         self._items = {i.id: i for c in self.categories for i in c.items}
@@ -139,6 +140,13 @@ class Menu:
 
     def resolve(self, key: str) -> tuple[str, int, str] | None:
         """(display name, unit price cents, category id) for a cart line key, or None if invalid."""
+        if key.startswith("build:"):
+            import builder
+            parts = builder.parse(self.builder, key)
+            if not parts:
+                return None
+            return (builder.describe(parts), builder.price(self.builder, parts),
+                    "burger" if self.category("burger") else "build")
         item_id, _, variant_id = key.partition(":")
         item = self.item(item_id)
         if not item:

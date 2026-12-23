@@ -187,8 +187,9 @@ def cart(menu: Menu, cart_: dict[str, int], notes: str = "") -> Screen:
     rows = []
     for key, name, qty, _ in lines[:8]:
         short = name if len(name) <= 22 else name[:21] + "…"
-        rows.append([Btn("➖", callback_data=f"dec:{key}"), Btn(f"{qty} × {short}", callback_data="noop"),
-                     Btn("➕", callback_data=f"inc:{key}")])
+        ref = f":{key}" if len(key) <= 56 else f"#{list(cart_).index(key)}"   # button data holds 64 bytes
+        rows.append([Btn("➖", callback_data=f"dec{ref}"), Btn(f"{qty} × {short}", callback_data="noop"),
+                     Btn("➕", callback_data=f"inc{ref}")])
     rows.append([Btn("➕ Add more", callback_data="menu"), Btn("✅ Place order", callback_data="checkout")])
     rows.append([Btn("🗑 Clear cart", callback_data="clear")])
     return Screen(text, Kb(rows))

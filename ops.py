@@ -37,6 +37,7 @@ from telegram import InlineKeyboardMarkup as Kb
 from telegram import InputFile, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update, WebAppInfo
 from telegram.error import TelegramError
 
+import builder as B
 import db
 import rules as R
 from chapa import Chapa, ChapaError, paid_enough
@@ -299,6 +300,34 @@ class OpsMixin:
             return "The accounts changed since this request. Save it again in the staff app."
         await self._apply_payments(old, p["data"], user_id)
         return "✅ Done: customers see the new payment accounts now."
+
+    # ---- build your own burger: pieces and prices (builder.py) ----
+    @property
+    def builder(self) -> dict:
+        return B.load(self._json_setting("builder", {}))
+
+    async def save_builder(self, new: dict, by: int, role: str) -> dict:
+        """Save the pieces and prices. An admin's price changes are sent to the owners."""
+        old = self.builder
+        got = B.clean(new)
+        self._save_json("builder", got)
+        log.info("burger builder changed by %s", by)
+        before = {p["id"]: p for p in old["pieces"]}
+        lines = []
+        if old["on"] != got["on"]:
+            lines.append("🍔 Build your burger: " + ("on" if got["on"] else "off"))
+        if old["base"] != got["base"]:
+            lines.append(f"Base price: {self.menu.money(old['base'])} → {self.menu.money(got['base'])}")
+        for p in got["pieces"]:
+            b = before.get(p["id"])
+            if b and b["price"] != p["price"]:
+                lines.append(f"{escape(p['name'])}: {self.menu.money(b['price'])} → {self.menu.money(p['price'])}")
+            elif not b:
+                lines.append(f"➕ {escape(p['name'])}: {self.menu.money(p['price'])}")
+        if lines and role != OWNER:
+            await self._quietly(self.dm(self.ctx, self.ids_with_role(OWNER), f"🍔 {escape(self.staff_name(by))} changed "
+                                        "the burger builder:\n" + "\n".join(lines[:20])), "builder change note")
+        return got
 
     @property
     def promos(self) -> dict:

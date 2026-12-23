@@ -16,6 +16,7 @@ Run:  python bot.py
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import inspect
@@ -184,9 +185,15 @@ class RestaurantBot(StaffMixin, OpsMixin):
     def menu(self) -> Menu:
         """The website menu, with the owner's edits from the staff app (prices, hidden dishes, extras)."""
         base = self.source.menu
-        key = (id(base), self.store.get_setting("menu_edits", ""), self.store.get_setting("payments", ""))
+        key = (id(base), self.store.get_setting("menu_edits", ""), self.store.get_setting("payments", ""),
+               self.store.get_setting("builder", ""))
         if key != self._menu_key:
-            self._menu = R.apply_payments(apply_menu_edits(base, self.menu_edits), self.payments if key[2] else None)
+            m = R.apply_payments(apply_menu_edits(base, self.menu_edits), self.payments if key[2] else None)
+            b = self.builder
+            if b["on"] or m.builder:
+                m = copy.copy(m)
+                m.builder = b if b["on"] else None
+            self._menu = m
             self._menu_key = key
         return self._menu
 
@@ -471,8 +478,11 @@ class RestaurantBot(StaffMixin, OpsMixin):
             s.stage = "idle"
             self.store.save_session(s)
             return await self.render(update, ctx, screens.cart(m, s.cart, s.notes))
-        if data.startswith(("inc:", "dec:")):
+        if data.startswith(("inc:", "dec:", "inc#", "dec#")):
             key = data[4:]
+            if data[3] == "#":   # a line whose key is too long for a button (a built burger): by position
+                keys = list(s.cart)
+                key = keys[int(key)] if key.isdigit() and int(key) < len(keys) else ""
             if key in s.cart:
                 s.cart[key] = min(s.cart[key] + (1 if data.startswith("inc:") else -1), screens.MAX_QTY)
                 if s.cart[key] <= 0:

@@ -34,6 +34,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 import db
+import builder as B
 import receipt_check
 import rules as R
 from cards import photo_key
@@ -199,6 +200,7 @@ def menu_payload(bot) -> dict:
         },
         "categories": cats,
         "items": items,
+        "builder": B.public(m.builder),
         "upsell": {
             "title": r.upsell_title,
             "items": [i.id for i in m.upsell_offers()],
@@ -1054,6 +1056,22 @@ def routes(app) -> list:
                              "live": live, "waiting": {"cash": wait["data"]["cash"], "accounts": wait["data"]["accounts"]}
                              if wait else None})
 
+    async def builder_settings(request: Request):
+        """Build your own burger: owners and admins set the pieces and their prices, and switch it on."""
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        if body.get("save") is not None:
+            if role != OWNER and R.has_account_number(body["save"]):
+                return JSONResponse({"error": R.ACCOUNT_IN_TEXT}, 400)
+            try:
+                await bot.save_builder(body["save"], user["id"], role)
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, 400)
+            bot.waiter.set_menu(bot.menu)
+        b = bot.builder
+        return JSONResponse({**b, "looks": B.LOOKS, "groups_order": B.GROUPS, "limits": B.GROUP_LIMITS})
+
     async def block(request: Request):
         user, _, body, err = await _staff(request, OWNER, ADMIN)
         if err:
@@ -1233,6 +1251,7 @@ def routes(app) -> list:
         r("/api/staff/rules", rules_, post),
         r("/api/staff/promos", promos, post),
         r("/api/staff/payments", payments, post),
+        r("/api/staff/builder", builder_settings, post),
         r("/api/staff/announcement", announcement, post),
         r("/api/staff/daily", daily, post),
         r("/api/staff/block", block, post),

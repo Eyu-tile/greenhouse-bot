@@ -797,7 +797,7 @@ class StaffMixin:
         for key, name, qty, line_total in order_lines(m, o, self.source.menu):
             item = m.item(key.partition(":")[0])
             lines.append({"name": name, "qty": qty, "total": line_total,
-                          "category": item.category_id if item else ""})
+                          "category": item.category_id if item else ("burger" if key.startswith("build:") else "")})
         cook_at = self.cook_at(o)
         out = {
             "id": o.id, "code": o.code, "status": o.status, "lines": lines, "notes": o.notes,
