@@ -166,34 +166,51 @@ def public(b: dict | None) -> dict | None:
 
 
 def parse(b: dict | None, key: str) -> list[tuple[dict, int]] | None:
-    """[(piece, count)] in kitchen order for a "build:" key, or None if it isn't a burger we can make now."""
+    """[(piece, count)] from the plate up, for a "build:" key, or None if it isn't a burger we can make now.
+
+    The key lists the pieces in the order the customer stacked them: the bun first (it's the bottom and the top),
+    then each piece on top of the last. A piece can come back higher up (beef, cheese, beef); the same piece twice
+    in a row is written once with a count (beef*2), so each burger has one key and the same burger adds up."""
     if not b or not b.get("on") or not key.startswith("build:") or len(key) > MAX_KEY:
         return None
     by_id = {p["id"]: p for p in b["pieces"] if p["on"]}
-    counts: dict[str, int] = {}
+    parts: list[tuple[dict, int]] = []
+    total: dict[str, int] = {}
     for tok in key[6:].split("-"):
         pid, _, n = tok.partition("*")
-        if pid not in by_id or pid in counts or (n and not (n.isdigit() and 2 <= int(n) <= MAX_EACH)):
+        if pid not in by_id or (n and not (n.isdigit() and 2 <= int(n) <= MAX_EACH)):
             return None
-        counts[pid] = int(n) if n else 1
+        if parts and parts[-1][0]["id"] == pid:   # beef-beef is written beef*2
+            return None
+        parts.append((by_id[pid], int(n) if n else 1))
+        total[pid] = total.get(pid, 0) + parts[-1][1]
+        if total[pid] > MAX_EACH:
+            return None
+    if not parts or parts[0][0]["group"] != "bun":   # the bun is at the bottom
+        return None
     in_group = {g: 0 for g in GROUPS}
-    for pid, n in counts.items():
-        in_group[by_id[pid]["group"]] += n
+    for p, n in parts:
+        in_group[p["group"]] += n
     for g in GROUPS:
         if not b["groups"][g]["min"] <= in_group[g] <= b["groups"][g]["max"]:
             return None
-    order = {p["id"]: i for i, p in enumerate(b["pieces"])}
-    picked = sorted(counts, key=lambda pid: (GROUPS.index(by_id[pid]["group"]), order[pid]))
-    return [(by_id[pid], counts[pid]) for pid in picked]
+    return parts
 
 
 def key_for(parts: list[tuple[dict, int]]) -> str:
-    """The one key for a burger, whatever order the pieces were picked in (so the same burger adds up)."""
-    return "build:" + "-".join(p["id"] + (f"*{n}" if n > 1 else "") for p, n in parts)
+    """The key for a burger stacked this way (the same piece twice in a row is counted, not repeated)."""
+    merged: list[list] = []
+    for p, n in parts:
+        if merged and merged[-1][0]["id"] == p["id"]:
+            merged[-1][1] += n
+        else:
+            merged.append([p, n])
+    return "build:" + "-".join(p["id"] + (f"*{n}" if n > 1 else "") for p, n in merged)
 
 
 def describe(parts: list[tuple[dict, int]], title: str = TITLE) -> str:
-    return title + ": " + ", ".join(p["name"] + (f" ×{n}" if n > 1 else "") for p, n in parts)
+    """What the kitchen reads: the pieces from the bottom bun up, in the order the customer stacked them."""
+    return title + " (bottom → top): " + ", ".join(p["name"] + (f" ×{n}" if n > 1 else "") for p, n in parts)
 
 
 def price(b: dict, parts: list[tuple[dict, int]]) -> int:

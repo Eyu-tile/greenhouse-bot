@@ -18,7 +18,7 @@
   //   lift how much of it the next piece stands on top of (the rest is its top surface, hidden under the next one)
   //   sink how far it hangs below its slot (cheese drapes over the patty)
   const FIT = {
-    "bun-top": { w: 1, lift: 0, sink: .3 }, "bun-bottom": { w: 1, lift: .62, sink: 0 },
+    "bun-top": { w: 1, lift: 0, sink: .16 }, "bun-bottom": { w: 1, lift: .62, sink: 0 },
     patty: { w: .97, lift: .6, sink: .12 }, cheese: { w: 1.04, lift: .14, sink: .55 },
     lettuce: { w: 1.08, lift: .3, sink: .35 }, tomato: { w: .96, lift: .45, sink: .25 }, onion: { w: .94, lift: .3, sink: .3 },
     pickles: { w: .9, lift: .35, sink: .3 }, egg: { w: 1, lift: .32, sink: .3 }, avocado: { w: .94, lift: .4, sink: .3 },
@@ -30,17 +30,19 @@
   const src = (file) => "/app/static/build/" + file + ".webp?v=" + G.ver;
   const files = (p, part) => p.group === "bun" ? p.look + "-" + part : p.look;
 
-  let B = null, sel = {}, order = [], undo = [], tab = "bun", done = false, dropped = -1;
+  // order: the burger from the plate up, as picked (order[0] is the bun: the bottom half, and the top half once
+  // `capped`); every other pick lands on top of the last one
+  let B = null, order = [], undo = [], tab = "bun", done = false, capped = false, dropped = -1, dropTop = false;
 
   const piece = (id) => B.pieces.find((p) => p.id === id);
   const inGroup = (g) => order.filter((id) => piece(id).group === g).length;
   const price = () => B.base + order.reduce((a, id) => a + piece(id).price, 0);
   function counts() { const c = {}; order.forEach((id) => (c[id] = (c[id] || 0) + 1)); return c; }
-  // the cart key, written the server's way (group order, then the owner's piece order)
+  // the cart key, written the server's way: the pieces from the bottom up, the same piece twice in a row as id*2
   function keyOf(list) {
-    const c = {}; list.forEach((id) => (c[id] = (c[id] || 0) + 1));
-    const ids = B.pieces.filter((p) => c[p.id]).sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group));
-    return "build:" + ids.map((p) => p.id + (c[p.id] > 1 ? "*" + c[p.id] : "")).join("-");
+    const runs = [];
+    list.forEach((id) => { const r = runs[runs.length - 1]; if (r && r[0] === id) r[1]++; else runs.push([id, 1]); });
+    return "build:" + runs.map(([id, n]) => id + (n > 1 ? "*" + n : "")).join("-");
   }
   // what's missing before this burger can be ordered
   function missing() {
@@ -48,13 +50,13 @@
     return g ? I.t(G.lang(), "build_need_" + g.id) : "";
   }
 
-  // ---- the stack: bottom bun, then the rest by group (patties, cheese, toppings, sauce), each in the order picked ----
+  // ---- the stack: the bottom bun, every piece in the order it was picked, then the top bun once it's on ----
   function layers(withTop) {
-    const bun = order.find((id) => piece(id).group === "bun");
-    const out = [];
-    if (bun) out.push(files(piece(bun), "bottom") + "#" + order.indexOf(bun));
-    GROUPS.slice(1).forEach((g) => order.forEach((id, i) => { if (piece(id).group === g) out.push(piece(id).look + "#" + i); }));
-    if (bun && withTop) out.push(files(piece(bun), "top"));
+    if (!order.length) return [];
+    const bun = piece(order[0]);
+    const out = [files(bun, "bottom") + "#0"];
+    order.slice(1).forEach((id, i) => out.push(piece(id).look + "#" + (i + 1)));
+    if (withTop) out.push(files(bun, "top") + "#top");
     return out;
   }
   // positions (px from the plate) for a list of layer files at a given bun width
@@ -85,16 +87,18 @@
     if (!ready()) return null;
     const b = (G.menu() || {}).builder;
     if (!b || typeof key !== "string" || key.indexOf("build:") !== 0 || key.length > 240) return null;
-    const seen = {}, per = {};
+    const total = {}, per = {};
     const parts = [];
     for (const tok of key.slice(6).split("-")) {
       const [id, n0] = tok.split("*"), n = n0 === undefined ? 1 : Number(n0);
       const p = b.pieces.find((x) => x.id === id);
-      if (!p || seen[id] || !(n >= 1 && n <= b.max_each) || (n0 !== undefined && n < 2)) return null;
-      seen[id] = 1; per[p.group] = (per[p.group] || 0) + n; parts.push([p, n]);
+      if (!p || !(n >= 1 && n <= b.max_each) || (n0 !== undefined && n < 2) || (parts.length && parts[parts.length - 1][0].id === id)) return null;
+      total[id] = (total[id] || 0) + n;
+      if (total[id] > b.max_each) return null;
+      per[p.group] = (per[p.group] || 0) + n; parts.push([p, n]);
     }
+    if (!parts.length || parts[0][0].group !== "bun") return null;
     for (const g of b.groups) if ((per[g.id] || 0) < g.min || (per[g.id] || 0) > g.max) return null;
-    parts.sort((x, y) => GROUPS.indexOf(x[0].group) - GROUPS.indexOf(y[0].group) || b.pieces.indexOf(x[0]) - b.pieces.indexOf(y[0]));
     return parts;
   }
   function resolve(key) {
@@ -116,20 +120,20 @@
     paint(true);
   }
   function start() {
-    sel = {}; order = []; undo = []; done = false; tab = "bun"; dropped = -1;
+    order = []; undo = []; done = false; capped = false; tab = "bun"; dropped = -1; dropTop = false;
     const bun = B.pieces.find((p) => p.group === "bun");
     if (bun) order.push(bun.id);
     const patty = B.pieces.find((p) => p.group === "patty");
     if (patty && (B.groups.find((g) => g.id === "patty") || {}).min) order.push(patty.id);
   }
   function stackHTML() {
-    const list = layers(done), W = Math.min(300, window.innerWidth * .74);
+    const list = layers(done || capped), W = Math.min(300, window.innerWidth * .74);
     const pos = place(list, W);
     const top = pos.length ? Math.max(...pos.map((p) => p.bottom + p.h)) : 0;
     const room = Math.max(220, Math.min(380, window.innerHeight * .44)), k = Math.min(1, (room - 78) / Math.max(1, top));
     return '<div class="bstage" style="height:' + room + 'px"><div class="bplate"></div><div class="bstack" style="--k:' + k.toFixed(3) + '">' +
       pos.map((p, i) => {
-        const fresh = (dropped >= 0 && p.f.endsWith("#" + dropped)) || (done && i === pos.length - 1);
+        const fresh = (dropped >= 0 && p.f.endsWith("#" + dropped)) || (dropTop && p.f.endsWith("#top"));
         return '<img alt="" class="blayer' + (fresh ? " drop" : "") + '" src="' + src(p.file) + '" style="width:' + p.w.toFixed(1) + "px;bottom:" + p.bottom.toFixed(1) + "px;margin-left:" + (-p.w / 2).toFixed(1) + "px;z-index:" + (i + 1) + '">';
       }).join("") + "</div></div>";
   }
@@ -156,34 +160,40 @@
       (done ? '<div class="bdone">' + T("build_added") + '</div><div class="bacts"><button class="bbtn ghost" data-bagain="1">' + T("build_again") + '</button><button class="bbtn" data-go="cart">' + T("view_cart") + "</button></div>" :
         '<nav class="btabs">' + groups.map((g) => '<button class="chip' + (g.id === tab ? " on" : "") + '" data-btab="' + g.id + '">' + T("g_" + g.id) +
           (inGroup(g.id) ? ' <b class="bbadge">' + inGroup(g.id) + "</b>" : "") + "</button>").join("") + "</nav>" +
+        (tab === "bun" && order.length > 1 && !capped ? '<p class="bhint">' + T("build_cap_hint") + "</p>" : "") +
         '<div class="bchips" id="bchips">' + chipsHTML() + "</div>" +
-        '<div class="bar show bbar"><div class="l"><small>' + (need ? esc(need) : T("your_burger")) + "</small><b>" + esc(G.money(price())) + '</b></div><button class="go" data-badd="1"' + (need || !G.isOpen() ? " disabled" : "") + ">" + T("build_add") + "</button></div>");
+        '<div class="bar show bbar"><div class="l"><small>' + (need ? esc(need) : T("your_burger")) + "</small><b>" + esc(G.money(price())) + "</b></div>" +
+          // first the customer closes the burger and sees it whole, then adds it
+          (capped || need ? '<button class="go" data-badd="1"' + (need || !G.isOpen() ? " disabled" : "") + ">" + T("build_add") + "</button>"
+            : '<button class="go" data-bcap="1">' + T("build_cap") + "</button>") + "</div>");
     if (first) window.scrollTo(0, 0);
-    const fresh = document.querySelector(".blayer.drop");
-    if (fresh) fresh.addEventListener("animationend", () => haptic(done ? "medium" : "light"), { once: true });
-    dropped = -1;
+    document.querySelectorAll(".blayer.drop").forEach((el) => el.addEventListener("animationend", () => haptic(el.src.indexOf("-top.") > 0 ? "medium" : "light"), { once: true }));
+    dropped = -1; dropTop = false;
   }
-  function snapshot() { undo.push(order.slice()); if (undo.length > 40) undo.shift(); }
+  function snapshot() { undo.push({ order: order.slice(), capped }); if (undo.length > 40) undo.shift(); }
   function pick(id) {
     const p = piece(id), g = B.groups.find((x) => x.id === p.group);
-    const c = counts();
-    if (g.max === 1) {
-      if (c[id]) return;
-      snapshot();
-      order = order.filter((x) => piece(x).group !== p.group);
-      order.push(id);
-      dropped = order.length - 1;
+    if (p.group === "bun") {
+      if (order.length <= 1) {          // nothing on it yet: change the bun on the plate
+        if (order[0] === id) return;
+        snapshot(); order = [id]; dropped = 0;
+        return paint();
+      }
+      if (capped && order[0] === id) return;
+      snapshot();                       // fillings on it: this bun closes the burger (both halves are this bun)
+      order[0] = id; capped = true; dropTop = true;
       return paint();
     }
+    const c = counts();
     if ((c[id] || 0) >= B.max_each || inGroup(p.group) >= g.max) { haptic("heavy"); return toast(I.t(G.lang(), "build_limit")); }
     snapshot();
-    order.push(id);
+    order.push(id);                     // on top of the last piece (under the top bun, which lifts, if it's on)
     dropped = order.length - 1;
     paint();
   }
   function minus(id) {
     const i = order.lastIndexOf(id);
-    if (i < 0) return;
+    if (i < 1) return;
     snapshot();
     order.splice(i, 1);
     haptic("soft");
@@ -191,7 +201,8 @@
   }
   function addToCart() {
     if (missing()) return;
-    done = true;
+    if (!capped) dropTop = true;        // the top bun goes on as it's added
+    done = true; capped = true;
     haptic("light");
     G.addToCart(keyOf(order), 1);
     paint();
@@ -205,8 +216,9 @@
     if (d.bpick) pick(d.bpick);
     else if (d.bminus) minus(d.bminus);
     else if (d.btab) { tab = d.btab; haptic("soft"); paint(); }
-    else if (d.bundo) { if (undo.length) { order = undo.pop(); haptic("soft"); paint(); } }
+    else if (d.bundo) { if (undo.length) { const u = undo.pop(); order = u.order; capped = u.capped; haptic("soft"); paint(); } }
     else if (d.badd) addToCart();
+    else if (d.bcap) { snapshot(); capped = true; dropTop = true; paint(); }
     else if (d.bagain) { start(); haptic("light"); paint(true); }
   });
 

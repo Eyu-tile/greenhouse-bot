@@ -22,21 +22,27 @@ async def _switch_on(api, who=OWNER, **changes):
     return await api.ok("/api/staff/builder", who, save=_on(**changes))
 
 
-def test_pieces_make_one_price_and_one_name_whatever_the_order():
+def test_the_burger_keeps_the_order_it_was_stacked_in():
     b = _on()
-    parts = B.parse(b, "build:ketchup-rings-avocado-cheddar-beef*2-brioche")
+    parts = B.parse(b, BURGER)
     assert B.key_for(parts) == BURGER
-    assert B.describe(parts) == "Your burger: Brioche bun, Beef patty ×2, Cheddar, Avocado, Onion rings, Ketchup"
+    assert B.describe(parts) == "Your burger (bottom → top): Brioche bun, Beef patty ×2, Cheddar, Avocado, Onion rings, Ketchup"
     assert B.price(b, parts) == (60 + 2 * 320 + 60 + 50 + 50 + 10) * 100
+    # cheese between two patties, lettuce under the patty: made the way it was stacked
+    odd = B.parse(b, "build:sesame-lettuce-beef-cheddar-beef-ketchup")
+    assert [p["id"] for p, _ in odd] == ["sesame", "lettuce", "beef", "cheddar", "beef", "ketchup"]
+    assert B.price(b, odd) == (40 + 15 + 320 + 60 + 320 + 10) * 100
 
 
 @pytest.mark.parametrize("key", [
     "build:beef",                       # no bun
+    "build:beef-brioche",               # the bun is the bottom: it comes first
+    "build:brioche-beef*2-cheddar-beef*2",   # more than 3 of one piece in all
     "build:brioche",                    # no patty (at least one)
     "build:brioche-sesame-beef",        # two buns
     "build:brioche-beef*4",             # more patties than allowed
     "build:brioche-beef*1",             # a count of 1 is written without *
-    "build:brioche-beef-beef",          # the same piece twice
+    "build:brioche-beef-beef",          # the same piece twice in a row is written beef*2
     "build:brioche-beef-gold",          # no such piece
     "build:brioche-beef-" + "-".join(["lettuce", "tomato", "onion", "pickles", "egg", "avocado", "bacon"]),  # 7 toppings
     "build:" + "x" * 300,
@@ -78,7 +84,7 @@ async def test_a_built_burger_is_ordered_paid_and_cooked_like_any_dish(tmp_path)
         o = await api.ok("/api/order", CUSTOMER, cart={BURGER: 2}, fulfillment="pickup", payment="cash", expect_total=q["total"])
         order = bot_of(h).store.latest_order(CUSTOMER["id"])
         assert order.total == 174000
-        assert order.items[0]["name"].startswith("Your burger: Brioche bun, Beef patty ×2")
+        assert order.items[0]["name"].startswith("Your burger (bottom → top): Brioche bun, Beef patty ×2")
         board = await api.ok("/api/staff/board", COOK)
         line = next(x for x in board["orders"] if x["id"] == order.id)["lines"][0]
         assert line["qty"] == 2 and "Onion rings" in line["name"] and line["category"] == "burger"
