@@ -678,3 +678,4 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .bprev + .bacts { position: sticky; bottom: 0; z-index: 5; background: linear-gradient(transparent, var(--bg) 22%); padding-top: 14px; }
 .bprev + .bacts .bbtn { letter-spacing: .6px; font-size: 11px; white-space: nowrap; }
 .bprev + .bacts .bbtn:last-child { flex: 1.5; }
+.rider-card .rider-num { display: block; margin-top: 2px; font-weight: 700; font-size: 15px; color: var(--green); text-decoration: none; letter-spacing: .3px; }

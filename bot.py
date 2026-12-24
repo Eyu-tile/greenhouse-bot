@@ -937,9 +937,14 @@ class RestaurantBot(StaffMixin, OpsMixin):
                                     order_key=order_key, items=self.menu.snapshot(s.cart), pack=q.get("pack"))
         return self.pin_order(o)
 
-    @staticmethod
-    def _placed(o: Order) -> dict:
-        return {"ok": True, "next": "done", "code": o.code, "total": o.total, "drop_code": o.drop_code}
+    def _placed(self, o: Order) -> dict:
+        """What the app shows once an order is in, with the bill as it was saved: dishes, boxes and foil,
+        delivery, discount, total (the server's copy, so the screen always matches what is charged)."""
+        lines = screens.lines_of(self.menu, o)
+        bill = {"lines": [{"name": n, "qty": q, "total": t} for _, n, q, t in lines],
+                "subtotal": o.subtotal, "pack": o.pack, "delivery": o.is_delivery, "fee": o.delivery_fee,
+                "discount": o.discount, "promo": o.promo, "total": o.total}
+        return {"ok": True, "next": "done", "code": o.code, "total": o.total, "drop_code": o.drop_code, "bill": bill}
 
     def _app_cart(self, raw, lang: str) -> dict[str, int]:
         m = self.menu

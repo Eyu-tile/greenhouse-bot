@@ -3,6 +3,9 @@
    Plain JS, no build step. */
 (() => {
   "use strict";
+  // this copy's version (app.js?v=…): when the server has a newer one, reload at the next quiet moment
+  const APPV = ((document.currentScript && /[?&]v=([^&]+)/.exec(document.currentScript.src)) || [])[1] || "";
+  let stale = false;
   const tg = window.Telegram && window.Telegram.WebApp;
   // if telegram-web-app.js didn't load, Telegram still puts the signed data in the address (#tgWebAppData=…)
   const hashInit = () => { try { return new URLSearchParams(location.hash.slice(1)).get("tgWebAppData") || ""; } catch (e) { return ""; } };
@@ -323,6 +326,7 @@
   // ---------------- the menu: load, cache, refresh when it may be stale ----------------
   function setMenu(m) {
     M = m; menuAt = Date.now();
+    if (m.app_v && APPV && m.app_v !== APPV) stale = true;
     items = Object.fromEntries(M.items.map((i) => [i.id, i]));
     me.open = M.open !== false;
   }
@@ -557,8 +561,11 @@
     const trip = o.trip && o.trip.km != null ? '<div class="trip">' + T("away", { km: kmText(o.trip.km), min: o.trip.min }) + "</div>" :
       out ? '<div class="trip muted">' + T("wait_loc") + "</div>" : "";
     const mapCard = showMap ? '<div class="card map-card"><div id="track-slot" class="map-slot tall"></div>' + trip + "</div>" : "";
-    const rider = out && o.rider_name ? '<div class="card rider-card"><div class="av">🛵</div><div class="t"><small>' + T("rider_label") + "</small><b>" + esc(o.rider_name) + "</b></div>" +
-      (o.rider_phone ? '<a class="call" href="tel:' + esc(o.rider_phone) + '">' + T("call") + "</a>" : "") + "</div>" : "";
+    // the rider bringing it, from the moment one takes the order: name, number, and a button to call
+    const tel = (o.rider_phone || "").replace(/[^\d+]/g, "");
+    const rider = !stopped && o.status !== "delivered" && o.fulfillment === "delivery" && o.rider_name ? '<div class="card rider-card"><div class="av">🛵</div><div class="t"><small>' + T("rider_label") + "</small><b>" + esc(o.rider_name) + "</b>" +
+      (tel ? '<a class="rider-num" href="tel:' + esc(tel) + '">' + esc(o.rider_phone) + "</a>" : "") + "</div>" +
+      (tel ? '<a class="call" href="tel:' + esc(tel) + '">' + T("call") + "</a>" : "") + "</div>" : "";
     const code = o.drop_code && o.fulfillment === "delivery" && !stopped ? '<div class="card code-card"><small>' + T("drop_code_h") + '</small><div class="drop">' + esc(o.drop_code) + "</div><p>" + T("drop_code_s") + "</p></div>" : "";
     let rate = "";
     if (o.status === "delivered") {
@@ -1211,7 +1218,9 @@
       const r = await api("/api/receipt", { file: f.data }, 60000);
       rcBusy = false; me.awaiting = null;
       renderDone({ next: "placed", code: r.code, total: r.total, drop_code: r.drop_code, fulfillment: r.fulfillment || (doneRes && doneRes.fulfillment),
-        lines: doneRes && doneRes.lines, when: doneRes && doneRes.when, bill: doneRes && doneRes.bill });
+        lines: doneRes && doneRes.lines, when: doneRes && doneRes.when,
+        // the server's saved bill for the order just made, with how it was paid from the screen before
+        bill: r.bill ? Object.assign({ pay: doneRes && doneRes.bill && doneRes.bill.pay, when: doneRes && doneRes.when }, r.bill) : doneRes && doneRes.bill });
     } catch (e) {
       rcBusy = false;
       if (btn) { btn.disabled = false; btn.innerHTML = T("upload_receipt") + " <i>📎</i>"; }
@@ -1394,6 +1403,8 @@
     return staffJs;
   }
   function go(v) {
+    // a newer app is out: load it when moving to a screen with nothing typed in it (the cart is kept)
+    if (stale && ["menu", "track", "history"].includes(v) && !placing) { stale = false; location.reload(); return; }
     if (v === "staff" && !window.GHStaff) {
       $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("loading") + "</div>";
       view = "staff";
@@ -1586,7 +1597,7 @@
     } catch (e) {
       let c = null;
       try { c = JSON.parse(store.get("gh_menu_cache")); } catch (e2) { c = null; }
-      if (c && c.items) { setMenu(c); offline = true; menuAt = 0; return true; }
+      if (c && c.items) { setMenu(c); stale = false; offline = true; menuAt = 0; return true; }   // a saved copy says nothing about updates
       $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("menu_fail") + "<br>" + esc(e.message) +
         '<br><br><button class="btn" id="menu-retry">' + T("retry") + " <i>↻</i></button></div>";
       return false;

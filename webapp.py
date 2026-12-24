@@ -190,6 +190,7 @@ def menu_payload(bot) -> dict:
         "schedule": rules["schedule"] if rules["schedule"]["enabled"] else None,
         "hours": rules["hours"] if rules["hours"]["enabled"] else None,
         "tz": bot.cfg.tz_offset_hours,
+        "app_v": _version(),   # an app left open since an older update sees this and reloads itself
         "loyalty": ({"every": rules["loyalty"]["every"], "reward": rules["loyalty"]["reward"]}
                     if rules["loyalty"]["enabled"] else None),
         # take-away packing: what each menu section goes in, and the price of each box / foil (cents)
@@ -229,11 +230,18 @@ def _bot_username(bot) -> str:
 
 
 def _version() -> str:
-    h = hashlib.sha1()
-    for p in sorted(WEBAPP_DIR.rglob("*")):
-        if p.is_file():
-            h.update(p.read_bytes())
-    return h.hexdigest()[:10]
+    """A fingerprint of the app's files: it changes with every update that touches them."""
+    global _APP_VERSION
+    if _APP_VERSION is None:
+        h = hashlib.sha1()
+        for p in sorted(WEBAPP_DIR.rglob("*")):
+            if p.is_file():
+                h.update(p.read_bytes())
+        _APP_VERSION = h.hexdigest()[:10]
+    return _APP_VERSION
+
+
+_APP_VERSION: str | None = None
 
 
 # ---- guards shared by every route -------------------------------------------------

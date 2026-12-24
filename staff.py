@@ -937,9 +937,12 @@ class StaffMixin:
                      drop_code=o.drop_code if o.status in db.ACTIVE_STATUSES else "")
             shop = self.shop_location
             j["shop"] = {"lat": shop[0], "lon": shop[1]} if shop else None
-            if o.rider_id and o.status == db.OUT_FOR_DELIVERY:
+            if o.rider_id and o.is_delivery and o.status in (db.ACCEPTED, db.READY, db.OUT_FOR_DELIVERY):
+                # from the moment a rider takes the order: who is bringing it, and their number to call
                 member = self.store.staff_member(o.rider_id)
+                j["rider_name"] = o.rider_name or (member or {}).get("name", "")
                 j["rider_phone"] = (member or {}).get("phone", "")
+            if o.rider_id and o.status == db.OUT_FOR_DELIVERY:
                 pos = self.rider_position(o.rider_id)  # only while it's on the way to this customer
                 j["rider_pos"] = pos
                 j["trip"] = self.trip(o, pos)

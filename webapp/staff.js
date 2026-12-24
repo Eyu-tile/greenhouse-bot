@@ -379,7 +379,7 @@
       (pinned.length ? '<div class="card map-card"><div id="rider-slot" class="map-slot"></div></div>' : "") +
       '<div class="stats"><div><small>DELIVERED TODAY</small><b>' + (doneToday.delivered || 0) + "</b></div><div><small>CASH IN HAND</small><b>" + money(cash.amount) + "</b></div></div>" +
       (cash.amount ? '<p class="hint" style="margin:-4px 18px 10px">' + cash.orders + " cash order" + (cash.orders > 1 ? "s" : "") + " not handed over yet. Give it to the cashier; they confirm it in their app.</p>" : "") +
-      (B.phone ? "" : '<div class="card"><h3>Your phone number</h3><p class="hint" style="margin:0 0 8px">Customers see it when you\'re on the way.</p><input class="field" id="my-phone" inputmode="tel" placeholder="09…"><button class="btn block sm" style="margin-top:10px" data-savephone>SAVE <i>✓</i></button></div>') +
+      (B.phone ? "" : '<div class="card"><h3>Your phone number</h3><p class="hint" style="margin:0 0 8px">Customers see it once you take their order, so they can call you.</p><input class="field" id="my-phone" inputmode="tel" placeholder="09…"><button class="btn block sm" style="margin-top:10px" data-savephone>SAVE <i>✓</i></button></div>') +
       '<div class="sub-h">MY DELIVERIES</div>' +
       (mine.length ? mine.map((o) => riderCard(o, true)).join("") : '<div class="empty">No deliveries yet. Take one below.</div>') +
       '<div class="sub-h">OPEN JOBS</div>' +

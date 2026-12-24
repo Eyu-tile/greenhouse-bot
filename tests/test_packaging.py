@@ -131,3 +131,35 @@ async def test_the_chat_transfer_message_has_the_whole_bill(tmp_path):
         text = screens.transfer_instructions(b.menu, account, q["total"], "en", b.bill_of(s, q)).text
         assert "Your bill" in text and "2 × Pizza box (ETB 15) — ETB 30" in text and "1 × Foil (ETB 5) — ETB 5" in text
         assert f"Total — {b.menu.money(q['total'])}" in text
+
+
+async def test_a_placed_order_comes_back_with_its_saved_bill(tmp_path):
+    """The screen after ordering shows the server's own bill, so it always matches what is charged."""
+    async with team_harness(tmp_path, webapp_url="https://gh.example/app") as h, Api(h) as api:
+        await setup_team(h, api)
+        await api.ok("/api/staff/rules", OWNER, rules={"packaging": {"box": BOX, "foil": FOIL}})
+        res = await api.ok("/api/order", CUSTOMER, cart={"breakfast-0": 1}, fulfillment="pickup", payment="cash",
+                           phone="0917000111")
+        o = bot_of(h).store.latest_order(CUSTOMER["id"])
+        assert res["bill"] == {"lines": [{"name": o.items[0]["name"], "qty": 1, "total": o.subtotal}],
+                               "subtotal": o.subtotal, "pack": [{"kind": "foil", "qty": 1, "unit": FOIL, "total": FOIL}],
+                               "delivery": False, "fee": 0, "discount": 0, "promo": "", "total": o.total}
+        # and the app learns its version, to reload itself after an update
+        menu = (await api.c.get("/api/menu")).json()
+        assert len(menu["app_v"]) == 10
+
+
+async def test_the_customer_sees_the_riders_number_once_one_takes_the_order(tmp_path):
+    async with team_harness(tmp_path, webapp_url="https://gh.example/app") as h, Api(h) as api:
+        await setup_team(h, api)
+        b = bot_of(h)
+        await api.ok("/api/order", CUSTOMER, cart={"burger-0": 1}, fulfillment="delivery", payment="cash",
+                     address="Hermata, blue gate", phone="0917000111")
+        o = b.store.latest_order(CUSTOMER["id"])
+        rider = next(m for m in b.store.list_staff() if m["role"] == "rider")
+        b.store.set_staff_phone(rider["user_id"], "+251911223344")
+        before = (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]
+        assert not before.get("rider_phone")          # no rider yet: nothing to show
+        b.store.update_order_if(o.id, (o.status,), status="accepted", rider_id=rider["user_id"], rider_name="Abel")
+        mine = (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]
+        assert mine["rider_name"] == "Abel" and mine["rider_phone"] == "+251911223344"
