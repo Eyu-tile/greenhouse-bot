@@ -128,8 +128,9 @@ async def test_operator_rejects_a_bad_receipt_but_nothing_else(tmp_path):
     async with team_harness(tmp_path, transfer=True) as h, Api(h) as api:
         await crew(h, api)
         store = h.app.bot_data["restaurant_bot"].store
-        await place_delivery(api)   # cash: not the operator's to reject
+        await place_delivery(api)   # cash: once the operator passed it on, it's not theirs to reject
         cash = store.latest_order(CUSTOMER["id"])
+        await api.ok("/api/staff/action", OPER, id=cash.id, action="pass")
         assert (await api.act(OPER, cash.id, "reject", reason="rr:busy")).status_code == 409
         await api.ok("/api/staff/action", ADMIN, id=cash.id, action="reject", reason="rr:busy")
         await api.ok("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="tr:0")

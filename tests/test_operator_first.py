@@ -3,11 +3,12 @@ Cash, Chapa and table orders go straight to the cashier, and so does everything 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 
 from tests.test_flow import CUSTOMER
 from tests.test_staff import ADMIN, COOK, OWNER, Api, place_delivery, team_harness
-from tests.test_takers import JPEG, OPER, crew
+from tests.test_takers import JPEG, OPER, WAIT, crew
 
 
 def bot_of(h):
@@ -65,15 +66,70 @@ async def test_the_operator_can_still_say_no_and_the_cashier_can_reject(tmp_path
         assert r.status_code == 200 and store.get_order(o.id).status == "rejected"   # e.g. sold out
 
 
-async def test_cash_and_table_orders_skip_the_operator(tmp_path):
+async def test_the_operator_passes_a_customers_cash_order_to_the_cashier(tmp_path):
     async with team_harness(tmp_path) as h, Api(h) as api:
         await crew(h, api)
         store = bot_of(h).store
-        await place_delivery(api)   # cash
+        await place_delivery(api)   # cash, placed by the customer
         o = store.latest_order(CUSTOMER["id"])
         await asyncio.sleep(0.05)
-        assert "New order" in h.all_text(ADMIN["id"]) and "to check" not in h.all_text(OPER["id"])
-        assert not card(await api.ok("/api/staff/board", ADMIN), o.id)["with_operator"]
+        assert "New cash order to check" in h.all_text(OPER["id"]) and o.code not in h.all_text(ADMIN["id"])
+        assert o.id not in [x["id"] for x in (await api.ok("/api/staff/board", COOK))["orders"]]
+        ob = await api.ok("/api/staff/board", OPER)
+        assert card(ob, o.id)["to_pass"] and ob["stats"]["to_check"] == 1
+        b = await api.ok("/api/staff/board", ADMIN)
+        assert card(b, o.id)["with_operator"] and b["stats"]["new"] == 0
+        r = await api.act(ADMIN, o.id, "accept", eta=15)
+        assert r.status_code == 409 and "operator is checking" in r.json()["error"]
+        # receipt_ok is for transfers only; the operator passes it
+        assert (await api.act(OPER, o.id, "receipt_ok")).status_code == 409
+        await api.ok("/api/staff/action", OPER, id=o.id, action="pass")
+        await asyncio.sleep(0.05)
+        o = store.get_order(o.id)
+        assert not o.paid and o.receipt_ok_by == "Hana" and o.status == "new"   # the cash isn't in yet
+        assert "Passed</b> by Hana" in h.last(ADMIN["id"]).text and "15 min" in str(h.last(ADMIN["id"]).markup)
+        assert (await api.act(OPER, o.id, "pass")).status_code == 409   # once only
+        b = await api.ok("/api/staff/board", ADMIN)
+        assert not card(b, o.id)["with_operator"] and b["stats"]["new"] == 1
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
+        assert not store.get_order(o.id).paid
+
+
+async def test_the_operator_can_turn_down_a_fake_cash_order(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await crew(h, api)
+        store = bot_of(h).store
+        await place_delivery(api)
+        o = store.latest_order(CUSTOMER["id"])
+        await api.ok("/api/staff/action", OPER, id=o.id, action="reject", reason="rr:busy")
+        assert store.get_order(o.id).status == "rejected"
+
+
+async def test_team_orders_and_online_payments_skip_the_operator(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await crew(h, api)
+        store = bot_of(h).store
+        t = await api.ok("/api/staff/order", WAIT, kind="table", cart={"burger-1": 1}, table="2", order_key="t-9")
+        p = await api.ok("/api/staff/order", OPER, kind="phone", cart={"burger-1": 1}, fulfillment="pickup",
+                         name="Abebe", phone="0912345678", payment="cash", order_key="p-9")
+        b = await api.ok("/api/staff/board", ADMIN)
+        for r in (t, p):
+            assert not card(b, r["order"]["id"])["with_operator"]
+            await api.ok("/api/staff/action", ADMIN, id=r["order"]["id"], action="accept", eta=15)
+        # (a card or Chapa payment is paid already: the same rule, no operator)
+        o = store.get_order(p["order"]["id"])
+        assert not bot_of(h).to_check(dataclasses.replace(o, status="new", payment="chapa", source=""))
+
+
+async def test_a_cash_order_the_operator_leaves_goes_to_the_cashier(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await crew(h, api)
+        bot = bot_of(h)
+        await place_delivery(api)
+        o = bot.store.latest_order(CUSTOMER["id"])
+        bot.store._q("UPDATE orders SET created_at = ? WHERE id = ?", (time.time() - 6 * 60, o.id))
+        await bot.watchdog(bot.ctx)
+        assert "hasn't checked <b>" + o.code in h.all_text(ADMIN["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
 
 

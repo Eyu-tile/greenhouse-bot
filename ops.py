@@ -1131,13 +1131,13 @@ class OpsMixin:
         """The last operator went off duty: the receipts still waiting are the cashier's now."""
         if on or self.operators_on_duty():
             return
-        waiting = [o for o in self.store.active_orders() if self.unchecked(o) and o.receipt_file]
+        waiting = [o for o in self.store.active_orders() if self.cash_to_pass(o) or (self.unchecked(o) and o.receipt_file)]
         if waiting:
             name = escape(self.staff_name(user_id, "The operator"))
             await self.dm(self.ctx, self.ids_with_role(*MANAGERS),
-                          f"🧾 {name} is off duty and no operator is on. {len(waiting)} receipt"
-                          f"{'s' if len(waiting) > 1 else ''} to check: " + ", ".join(o.code for o in waiting)
-                          + ". Check them and accept in the app.", self.staff_app_button("🧾 Check the receipts"))
+                          f"🧾 {name} is off duty and no operator is on. {len(waiting)} order"
+                          f"{'s' if len(waiting) > 1 else ''} waiting to be checked: " + ", ".join(o.code for o in waiting)
+                          + ". They're yours now: check them and accept in the app.", self.staff_app_button("📋 Open the orders"))
 
     async def cmd_cancel(self, update: Update, ctx) -> None:
         if await self.on_application_message(update, ctx):
@@ -1241,16 +1241,18 @@ class OpsMixin:
         # the cashier's wait for a transfer starts when its receipt is approved (until then it's the operator's)
         answer_wait = (now - max(start, o.receipt_ok_at or 0)) / 60
         if self.with_operator(o):
-            if o.receipt_file and waited >= a.get("operator_min", 5) and "opwait" not in flags:
+            if (o.receipt_file or self.cash_to_pass(o)) and waited >= a.get("operator_min", 5) and "opwait" not in flags:
                 o = self._mark(o, "opwait")   # from now on the cashier may check it too
                 self.forget_board()
-                await self.dm(ctx, self.operators_on_duty(), f"⏰ The receipt for <b>{o.code}</b> has waited "
-                              f"{int(waited)} min. Please check it now.", self.staff_app_button("🧾 Check the receipt"))
-                await self.dm(ctx, self.ids_with_role(*MANAGERS), f"⏰ The operator hasn't checked <b>{o.code}</b>'s "
-                              f"receipt for {int(waited)} min. You can check it and accept it yourself now.\n"
-                              f"{self._brief(o)}", self.staff_app_button("🧾 Check the receipt"))
+                cash = self.cash_to_pass(o)
+                what = f"<b>{o.code}</b>" if cash else f"the receipt for <b>{o.code}</b>"
+                await self.dm(ctx, self.operators_on_duty(), f"⏰ {what[0].upper() + what[1:]} has waited "
+                              f"{int(waited)} min. Please check it now.", self.staff_app_button("🧾 Check it"))
+                await self.dm(ctx, self.ids_with_role(*MANAGERS), f"⏰ The operator hasn't checked {what} for "
+                              f"{int(waited)} min. You can check it and accept it yourself now.\n{self._brief(o)}",
+                              self.staff_app_button("🧾 Check it"))
         elif o.status == db.NEW and not (self.unchecked(o) and not o.receipt_file) \
-                and not ("opwait" in flags and not o.paid):   # (the managers were just told about that receipt)
+                and not ("opwait" in flags and self.to_check(o)):   # (the managers were just told about that receipt)
             if answer_wait >= a["new_min"] and "new" not in flags:
                 o = self._mark(o, "new")
                 rows = list(self.kitchen_buttons_for(o).inline_keyboard)

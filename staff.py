@@ -54,6 +54,7 @@ SOURCE_LABEL = {"": "Online", "operator": "Operator", "waiter": "Waiter"}
 ACTIONS = {
     "accept": ({db.NEW}, db.ACCEPTED, MANAGERS),
     "receipt_ok": ({db.NEW, db.ACCEPTED}, None, CHECKERS),   # the transfer receipt is good: marks it paid
+    "pass": ({db.NEW}, None, CHECKERS),   # a customer's cash order is real: the operator passes it to the cashier
     "reject": ({db.NEW, db.ACCEPTED}, db.REJECTED, CHECKERS),   # an operator only for a bad receipt
     "ready": ({db.ACCEPTED}, db.READY, (*MANAGERS, KITCHEN)),
     "assign": ({db.NEW, db.ACCEPTED, db.READY}, None, MANAGERS),
@@ -286,10 +287,20 @@ class StaffMixin:
         """A transfer order whose payment nobody has confirmed yet."""
         return o.status == db.NEW and o.payment.startswith("transfer") and not o.paid
 
+    @staticmethod
+    def cash_to_pass(o: Order) -> bool:
+        """A cash order a customer placed themselves, that the operator hasn't passed on yet. (Orders the team
+        takes, on the phone or at a table, need no second look.)"""
+        return o.status == db.NEW and o.payment == "cash" and o.source == "" and not o.receipt_ok_at
+
+    def to_check(self, o: Order) -> bool:
+        """The operator looks at it before the cashier: a transfer's receipt, a customer's cash order."""
+        return self.unchecked(o) or self.cash_to_pass(o)
+
     def with_operator(self, o: Order) -> bool:
-        """The operator checks it first: while one is on duty, and until its receipt has waited too long
-        (then the cashier may check it too)."""
-        return self.unchecked(o) and "opwait" not in o.alarms.split(",") and bool(self.operators_on_duty())
+        """The operator checks it first: while one is on duty, and until it has waited too long
+        (then the cashier may take it on too)."""
+        return self.to_check(o) and "opwait" not in o.alarms.split(",") and bool(self.operators_on_duty())
 
     def staff_app_button(self, label: str = "📋 Open the staff app") -> Kb | None:
         if not self.cfg.webapp_url.startswith("https://"):
@@ -358,17 +369,22 @@ class StaffMixin:
                                   + (f" by {o.receipt_ok_by}." if o.receipt_ok_by else "."))
             if not o.receipt_file:
                 raise ActionError("There's no receipt on this order yet.")
-        if action == "reject" and role == OPERATOR and (not transfer or o.paid or o.status != db.NEW):
-            raise ActionError("Operators reject only orders whose receipt is wrong. Ask the cashier.")
+        if action == "pass" and not self.cash_to_pass(o):
+            if o.payment != "cash" or o.source:
+                raise ActionError("Only a customer's cash order is passed on like this.")
+            raise ActionError(f"{o.code} was already passed to the cashier"
+                              + (f" by {o.receipt_ok_by}." if o.receipt_ok_by else "."))
+        if action == "reject" and role == OPERATOR and not self.to_check(o):
+            raise ActionError("Operators reject only orders they're checking. Ask the cashier.")
         if action == "done" and role == WAITER and not (o.is_dinein and o.source == "waiter"):
             raise ActionError("Waiters only mark table orders as served.")
         # in the app the cashier must say who delivers it (a chat button has no list to pick from)
         if action == "ready" and o.is_delivery and not o.rider_id and role in MANAGERS and rider_id is None \
                 and not from_chat and self.ids_with_role(RIDER):   # (no riders on the team: the shop delivers it)
             raise NeedRider(f"Choose who delivers {o.code} before marking it ready.")
-        if role == ADMIN and action in ("accept", "receipt_ok") and self.with_operator(o):
-            # the operator checks every transfer receipt first; the cashier gets the order once it's approved
-            raise ActionError(f"The operator is checking the receipt for {o.code}. It comes to you once it's approved.")
+        if role == ADMIN and action in ("accept", "receipt_ok", "pass") and self.with_operator(o):
+            # the operator checks every transfer receipt and customer cash order first; then it's the cashier's
+            raise ActionError(f"The operator is checking {o.code}. It comes to you once it's approved.")
         if action == "accept" and transfer and not o.paid and not o.receipt_file:
             # a phone order paid by transfer: accepting would mark it paid with nothing to check
             raise ActionError(f"{o.code} has no receipt yet. Add the caller's screenshot first, then check it.")
@@ -392,6 +408,8 @@ class StaffMixin:
                 fields["receipt_ok_at"] = now
         elif action == "receipt_ok":
             fields.update(paid=1, receipt_ok_by=actor.get("name") or ROLE_LABEL.get(role, ""), receipt_ok_at=now)
+        elif action == "pass":   # (not paid: the cash comes with the rider or at the counter)
+            fields.update(receipt_ok_by=actor.get("name") or ROLE_LABEL.get(role, ""), receipt_ok_at=now)
         elif action == "reject":
             fields["reject_reason"] = clean_reject_reason(reason)
         elif action == "ready":
@@ -559,7 +577,11 @@ class StaffMixin:
         operators on duty first: the cashier hears about it once its receipt is approved."""
         self.forget_board()
         if self.with_operator(o):
-            if o.receipt_file:
+            if self.cash_to_pass(o):
+                await self.dm(ctx, self.operators_on_duty(), f"💵 <b>New cash order to check</b> · {o.code} · "
+                              f"{self.menu.money(o.total)}\n{self._brief(o)}\nCheck it (call the customer if it looks "
+                              "wrong), then pass it to the cashier.", self.staff_app_button("📋 Check the order"))
+            elif o.receipt_file:
                 await self.dm(ctx, self.operators_on_duty(), f"🧾 <b>New order to check</b> · {o.code} · "
                               f"{self.menu.money(o.total)} ({escape(o.payment.partition(':')[2] or 'transfer')})\n"
                               "Check the receipt, then approve it for the cashier.",
@@ -584,6 +606,11 @@ class StaffMixin:
         me = actor.get("id")
         jobs = self.staff_app_button("📋 Open my jobs")
         await self._quietly(self._tell_taker(ctx, o, action, me), "taker update")
+        if action == "pass":
+            await self.dm(ctx, self.ids_with_role(*MANAGERS), f"✅ <b>Passed</b> by {escape(actor.get('name') or 'the operator')}"
+                          f": cash order checked.\n🔔 {self._brief(o)}\n💵 Cash: collect {self.menu.money(o.total)}\n"
+                          "Accept it now.", self.kitchen_buttons_for(o), skip=me)
+            return
         if action == "receipt_ok":
             if o.status == db.NEW:   # approved: now it's the cashier's, with the quick accept buttons
                 await self.dm(ctx, self.ids_with_role(*MANAGERS), f"✅ <b>Approved</b> by {escape(actor.get('name') or 'the operator')}"
@@ -956,7 +983,8 @@ class StaffMixin:
                    total=o.total, delivery_fee=o.delivery_fee, pack=o.pack, payment=o.payment, paid=o.paid,
                    has_receipt=bool(o.receipt_file), receipt_note=self._receipt_note(o), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
                    rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked,
-                   reject_reason=reject_reason_text(o.reject_reason), receipt_ok_by=o.receipt_ok_by)
+                   reject_reason=reject_reason_text(o.reject_reason), receipt_ok_by=o.receipt_ok_by,
+                   to_pass=self.cash_to_pass(o))
         if role in MANAGERS:
             out["drop_code"] = o.drop_code
             out["with_operator"] = self.with_operator(o)
@@ -980,7 +1008,7 @@ class StaffMixin:
                                           and not self.waiting_to_cook(o, now)))]
         elif role == OPERATOR:
             # every receipt still to check (whoever placed the order), and the phone orders taken today
-            orders = [o for o in orders if (o.status == db.NEW and o.payment.startswith("transfer") and not o.paid)
+            orders = [o for o in orders if self.to_check(o)
                       or (o.source == "operator" and (o.created_at >= since or o.status in db.ACTIVE_STATUSES))]
         elif role == WAITER:
             # the tables: every dine-in order still open, and today's
@@ -990,7 +1018,7 @@ class StaffMixin:
             later = [o for o in orders if o.status in (db.NEW, db.ACCEPTED) and self.waiting_to_cook(o, now)]
             # (a transfer whose payment isn't confirmed yet may never become an order: not a heads-up)
             orders = [o for o in orders if (o.status in (db.NEW, db.ACCEPTED, db.READY) and not self.waiting_to_cook(o, now)
-                                            and not self.unchecked(o))
+                                            and not self.unchecked(o) and not self.with_operator(o))
                       or (o.status in (db.OUT_FOR_DELIVERY, db.DELIVERED) and o.ready_at
                           and now - o.ready_at < 3600)]
         shop = self.shop_location
@@ -1018,8 +1046,8 @@ class StaffMixin:
         if role in (OPERATOR, WAITER):
             mine = [o for o in today if o.taken_by == user_id and o.status not in (db.REJECTED, db.CANCELLED)]
             data["stats"] = {"taken": len(mine), "sales": sum(o.total for o in mine if o.accepted_at),
-                             "to_check": sum(1 for o in orders if o.status == db.NEW and o.payment.startswith("transfer")
-                                             and not o.paid and o.receipt_file)}
+                             "to_check": sum(1 for o in orders if self.to_check(o)
+                                             and (o.receipt_file or self.cash_to_pass(o)))}
             data["payments"] = [{"id": f"tr:{n}", "name": a["name"]}
                                 for n, a in enumerate(self.menu.restaurant.active_transfer_accounts)]
             data["cash"] = bool(self.menu.restaurant.cash)

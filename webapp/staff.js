@@ -256,7 +256,7 @@
       (B.applications && OWNER() ? '<button class="banner-btn" data-tab="team">🛵 ' + B.applications + " rider application" + (B.applications > 1 ? "s" : "") + " waiting <b>Review →</b></button>" : "") +
       cashCard() +
       (OWNER() ? '<div class="take-wrap take-row"><button class="mini" data-take="phone">📞 Take a phone order</button><button class="mini" data-take="table">🍽 Take a table order</button></div>' : "") +
-      (checking.length ? '<div class="sub-h">🧾 THE OPERATOR IS CHECKING THE PAYMENT · ' + checking.length + "</div>" +
+      (checking.length ? '<div class="sub-h">🧾 THE OPERATOR IS CHECKING · ' + checking.length + "</div>" +
         '<div class="opcheck">' + checking.map(checkingCard).join("") + "</div>" :
         B.operators_on_duty === 0 && B.has_operators ? '<p class="hint" style="margin:8px 18px 0">⚪️ No operator on duty: you check the transfer receipts.</p>' : "") +
       '<div class="kds cashier">' +
@@ -274,7 +274,7 @@
     return '<div class="oc ticket faded-soft"><div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
       sourceTag(o) + schedTag(o) + itemsHtml(o) +
       '<div class="oc-meta"><div>' + payLine(o) + "</div></div>" +
-      '<div class="kwait">' + (o.has_receipt ? "🧾 Waiting for the operator to approve it" : "⏳ Waiting for the customer's receipt") + "</div>" +
+      '<div class="kwait">' + (o.to_pass ? "📞 The operator is checking this cash order" : o.has_receipt ? "🧾 Waiting for the operator to approve the payment" : "⏳ Waiting for the customer's receipt") + "</div>" +
       '<div class="oc-act"><button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button></div></div>';
   }
   // an order reaching TO ACCEPT (new, or just approved by the operator): sound, buzz, flash. Quiet on the first look.
@@ -346,7 +346,10 @@
   // ---------------- operator: phone orders and every receipt ----------------
   function takerCard(o, checking) {
     let actions = "";
-    if (checking && o.has_receipt) {
+    if (checking && o.to_pass) {   // a customer's cash order: is it real? (call them if it looks wrong)
+      actions = '<button class="btn block sm" data-act="pass" data-id="' + o.id + '">PASS ON <i>→</i></button>' +
+        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Problem</button>';
+    } else if (checking && o.has_receipt) {
       actions = '<button class="btn block sm" data-act="receipt_ok" data-id="' + o.id + '">' + (role === "operator" ? "APPROVE" : "RECEIPT OK") + " <i>✓</i></button>" +
         '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Problem</button>';
     } else if (checking && o.source === "operator" && role === "operator") {
@@ -365,17 +368,17 @@
   }
   function operatorView() {
     const s = B.stats || {};
-    const check = B.orders.filter((o) => o.status === "new" && (o.payment || "").startsWith("transfer") && !o.paid).sort((a, b) => a.created - b.created);
+    const check = B.orders.filter((o) => o.status === "new" && (o.to_pass || ((o.payment || "").startsWith("transfer") && !o.paid))).sort((a, b) => a.created - b.created);
     const mine = B.orders.filter((o) => o.source === "operator" && !check.includes(o)).sort((a, b) => b.created - a.created);
     return '<div class="card duty' + (B.on_duty ? " on" : "") + '"><div class="row-between"><div><b>' + (B.on_duty ? "🟢 On duty" : "⚪️ Off duty") + '</b><div class="hint">' +
-        (B.on_duty ? "Every transfer receipt comes to you first. Approve it, and the cashier gets the order." : "Receipts go straight to the cashier. Switch on when you're at your desk.") + "</div></div>" +
+        (B.on_duty ? "Every transfer receipt and customer cash order comes to you first. Approve it, and the cashier gets the order." : "Orders go straight to the cashier. Switch on when you're at your desk.") + "</div></div>" +
         '<button class="toggle' + (B.on_duty ? " on" : "") + '" data-duty="' + (B.on_duty ? 0 : 1) + '" aria-pressed="' + !!B.on_duty + '" aria-label="On duty"><i></i></button></div></div>' +
       '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
       "</b></div><div><small>TO CHECK</small><b>" + (s.to_check || 0) + "</b></div></div>" +
       (B.shop_open ? "" : '<div class="closed">😴 The shop is CLOSED: no orders can go in.</div>') +
       '<div class="take-wrap"><button class="btn block take-btn" data-take="phone">📞 NEW PHONE ORDER <i>→</i></button></div>' +
-      '<div class="sub-h">🧾 RECEIPTS TO CHECK · ' + check.length + "</div>" +
-      (check.length ? check.map((o) => takerCard(o, true)).join("") : '<div class="empty">No receipts waiting. New ones come here and to your Telegram chat.</div>') +
+      '<div class="sub-h">🧾 ORDERS TO CHECK · ' + check.length + "</div>" +
+      (check.length ? check.map((o) => takerCard(o, true)).join("") : '<div class="empty">Nothing waiting. New receipts and cash orders come here and to your Telegram chat.</div>') +
       '<div class="sub-h">📞 PHONE ORDERS TODAY · ' + mine.length + "</div>" +
       (mine.length ? mine.map((o) => takerCard(o, false)).join("") : '<div class="empty">The orders you take on the phone show here, with where they are.</div>') +
       '<div style="height:40px"></div>';
@@ -764,7 +767,7 @@
       '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>Open orders per customer' + num("limits.max_open", R.limits.max_open, "max") + "</label></div></div>" +
       '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind the cashier after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
-        "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label><label>Receipt unchecked by the operator: to the cashier after" + num("alarms.operator_min", R.alarms.operator_min, "min") + "</label></div></div>" +
+        "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label><label>Not checked by the operator: to the cashier after" + num("alarms.operator_min", R.alarms.operator_min, "min") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Order for later</h3><div class="hint">Customers pick a time; the kitchen gets a reminder.</div></div>' + tog("schedule.enabled", R.schedule.enabled) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>At least ahead' + num("schedule.min_ahead", R.schedule.min_ahead, "min") + "</label><label>Up to" + num("schedule.max_days", R.schedule.max_days, "days") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Loyalty reward</h3><div class="hint">After every N delivered orders, the next one is cheaper.</div></div>' + tog("loyalty.enabled", R.loyalty.enabled) + "</div>" +
