@@ -801,11 +801,11 @@ class OpsMixin:
             p = self.promos.get(code)
             # unknown, switched off, expired or used up all look the same to the customer
             if not p or not p.get("active") or (p.get("until") and time.time() > p["until"]) \
-                    or (p.get("max_uses") and self.store.count_promo_uses(code) >= p["max_uses"]):
+                    or (p.get("max_uses") and self.store.count_promo_uses(code, skip_holds_of=user_id) >= p["max_uses"]):
                 promo_error = t(lang, "promo_invalid")
             elif subtotal < p.get("min_total", 0):
                 promo_error = t(lang, "promo_min", amount=m.money(p["min_total"]))
-            elif user_id and p.get("once_per_customer") and self.store.count_promo_uses(code, user_id):
+            elif user_id and p.get("once_per_customer") and self.store.count_promo_uses(code, user_id, skip_holds_of=user_id):
                 promo_error = t(lang, "promo_mine")
             else:
                 discount, promo = R.promo_discount(p, subtotal, fee), code
@@ -826,7 +826,7 @@ class OpsMixin:
         if not cfg["enabled"] or cfg["reward"] <= 0:
             return None
         done = self.store.count_orders(user_id, (db.DELIVERED,))
-        used = self.store.count_promo_uses("LOYALTY", user_id)
+        used = self.store.count_promo_uses("LOYALTY", user_id, skip_holds_of=user_id)
         stamps = done - used * cfg["every"]
         return {"every": cfg["every"], "reward": cfg["reward"], "stamps": max(0, min(stamps, cfg["every"])),
                 "ready": stamps >= cfg["every"]}
@@ -1185,7 +1185,8 @@ class OpsMixin:
                           "✅ The database is answering again; every change is saved.")
 
     def _mark(self, o: Order, flag: str) -> Order:
-        flags = [f for f in o.alarms.split(",") if f]
+        o = self.store.get_order(o.id) or o   # fresh: another alarm may have been marked meanwhile
+        flags = [f for f in o.alarms.split(",") if f and f != flag]
         self.forget_board()
         return self.store.update_order(o.id, alarms=",".join(flags + [flag]))
 
@@ -1245,9 +1246,10 @@ class OpsMixin:
                               f"🗓 <b>{o.code}</b> is for {self.when_text(o.scheduled_for)} and still needs an "
                               f"answer.\n{self._brief(o)}", self.kitchen_buttons_for(o))
             else:
-                await self.dm(ctx, self.ids_with_role(*MANAGERS, KITCHEN),
-                              f"🗓 <b>Start on {o.code}</b>, it's for {self.when_text(o.scheduled_for)}.\n"
-                              f"{self._brief(o)}", self.staff_app_button())
+                start = f"🗓 <b>Start on {o.code}</b>, it's for {self.when_text(o.scheduled_for)}.\n"
+                await self.dm(ctx, self.ids_with_role(*MANAGERS), start + self._brief(o), self.staff_app_button())
+                await self.dm(ctx, self.ids_with_role(KITCHEN), start + self._brief(o, kitchen=True),
+                              self.staff_app_button())
                 if o.is_delivery and not o.rider_id:  # the job offer waited until now
                     await self.offer_job(ctx, o, f"🛵 <b>Delivery coming up</b> for {self.when_text(o.scheduled_for)}")
         promised = self.promised_at(o)
@@ -1417,8 +1419,8 @@ class OpsMixin:
         tz = self.cfg.tz_offset_hours
         t_ = R.local(now, tz)
         now_min = t_.tm_hour * 60 + t_.tm_min
-        if not hours["enabled"]:
-            return now_min >= 23 * 60 + 30, time.strftime("%Y-%m-%d", t_), self.day_start(), now + 60
+        if not hours["enabled"]:   # the 24 hours up to 23:30, so a late-night order is in the next one
+            return now_min >= 23 * 60 + 30, time.strftime("%Y-%m-%d", t_), now - 86400, now + 60
         open_min, close_min = R._minutes(hours["open"]), R._minutes(hours["close"])
         if open_min == close_min:  # open around the clock: the last 24 hours, at 23:30
             return now_min >= 23 * 60 + 30, time.strftime("%Y-%m-%d", t_), now - 86400, now + 60
@@ -1603,6 +1605,11 @@ class OpsMixin:
                     "promo": q["promo"], "subtotal": q["subtotal"], "total": q["total"], "pack": q.get("pack") or [],
                     "scheduled_for": scheduled_for, "items": m.snapshot(s.cart)}
         self.store.create_payment(tx_ref, s.user_id, q["total"], snapshot)
+        p = self.promos.get(q["promo"]) if q["promo"] and q["promo"] != "LOYALTY" else None
+        if p and p.get("max_uses") and self.store.count_promo_uses(q["promo"]) > p["max_uses"]:
+            # someone else took the last use while this checkout was starting
+            self.store.set_payment(tx_ref, status="cancelled")
+            raise ValueError(t(self.lang_for(s.user_id), "promo_invalid"))
         username = self.app.bot.username
         url = await chapa.initialize(
             tx_ref=tx_ref, amount_cents=q["total"], currency=self.cfg.currency_code, first_name=s.name.split(" ")[0],

@@ -151,7 +151,8 @@
     if (MANAGER() && lastNew >= 0 && newCount > lastNew) { haptic("ok"); toast("🔔 New order!"); }
     lastNew = newCount;
     const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + Math.floor(B.now / 60);
-    if (force || sig !== lastSig) { lastSig = sig; paint(!force); } else nagRider();
+    if (force || sig !== lastSig) { lastSig = sig; paint(!force); }
+    nagRider();
     return "ok";
   }
   function showOffline() {
@@ -218,7 +219,6 @@
     if (OWNER() && tab === "map") drawFleet().catch(() => {});
     if (role === "rider" && document.getElementById("rider-slot")) drawRider().catch(() => {});
     if (role === "kitchen") keepAwake();
-    nagRider();
   }
   function body() {
     if (role === "kitchen") return kitchen();
@@ -275,7 +275,10 @@
     if (o.status === "new") {
       const times = G.menu().restaurant.prep_times || [15, 25, 40];
       const unchecked = (o.payment || "").startsWith("transfer") && !o.paid && o.has_receipt;
-      actions = '<div class="oc-eta"><small>ACCEPT · READY IN</small><div class="eta-row">' + times.map((m) => '<button class="eta" data-act="accept" data-id="' + o.id + '" data-eta="' + m + '">' + m + "<small>min</small></button>").join("") +
+      const noReceipt = (o.payment || "").startsWith("transfer") && !o.paid && !o.has_receipt;
+      actions = noReceipt ? (o.source === "operator" ? '<button class="btn block sm" data-attach="' + o.id + '">📎 ADD THE CALLER\'S RECEIPT</button>' :
+          '<div class="kwait">Waiting for the receipt</div>') + '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button>' :
+        '<div class="oc-eta"><small>ACCEPT · READY IN</small><div class="eta-row">' + times.map((m) => '<button class="eta" data-act="accept" data-id="' + o.id + '" data-eta="' + m + '">' + m + "<small>min</small></button>").join("") +
         '</div></div>' + (unchecked ? '<button class="ghost" data-act="receipt_ok" data-id="' + o.id + '">🧾 Receipt OK</button>' : "") +
         '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button>';
     } else if (o.status === "accepted") {
@@ -367,7 +370,8 @@
       (rs.length ? '<div class="rr-list">' + rs.map((r) => '<button class="rr rider-pick" data-pickrider="' + r.id + '" data-for="' + o.id + '" data-mode="' + (o.status === "ready" ? "assign" : "ready") + '">' +
           (r.on_duty ? "🟢 " : "⚪️ ") + esc(r.name) + ' <small class="muted">· ' + (r.busy ? r.busy + " active" : r.on_duty ? "free" : "off duty") + "</small></button>").join("") + "</div>" :
         '<div class="empty">No riders on the team yet. ' + (OWNER() ? "Invite one in Team." : "Ask the owner to add one.") + "</div>" +
-        '<button class="btn block" data-snoozerider="' + o.id + '">OK</button>'));
+        '<button class="btn block" data-snoozerider="' + o.id + '">OK</button>') +
+      (o.status === "ready" ? '<button class="ghost" style="margin-top:10px" data-closeact="out" data-id="' + o.id + '">🏃 We deliver it ourselves: out for delivery</button>' : ""));
   }
   // while a ready delivery has nobody to take it, the question comes back until it's answered
   function nagRider() {
@@ -376,7 +380,7 @@
     if (sheet && !sheet.hidden) return;   // something else is open: ask after
     const now = Date.now();
     const o = B.orders.find((x) => x.status === "ready" && x.fulfillment === "delivery" && !x.rider_id && !(riderAskSnooze[x.id] > now));
-    if (o) { haptic("heavy"); riderSheet(o, true); }
+    if (o) { riderAskSnooze[o.id] = now + 45000; haptic("heavy"); riderSheet(o, true); }   // asks again in 45 s if still nobody
   }
 
   // ---------------- kitchen ----------------
@@ -454,7 +458,7 @@
 
   // ---------------- rider ----------------
   function rider() {
-    const mine = B.orders.filter((o) => o.rider_id && o.status !== "delivered");  // the server only sends me mine
+    const mine = B.orders.filter((o) => o.rider_id && !["delivered", "rejected", "cancelled"].includes(o.status));  // the server only sends me mine
     const open = B.orders.filter((o) => !o.rider_id);
     const doneToday = B.stats || {};
     const onRoad = mine.some((o) => o.status === "out_for_delivery");
@@ -594,7 +598,7 @@
     return '<div class="card gps' + (on ? " on" : "") + (!live && (active || guideOpen) ? " nudge" : "") + '" id="gps-card"><b>' + head + "</b>" + rows + guide + "</div>";
   }
   async function drawRider() {
-    const mine = B.orders.filter((o) => o.rider_id && o.status !== "delivered" && o.lat != null);
+    const mine = B.orders.filter((o) => o.rider_id && !["delivered", "rejected", "cancelled"].includes(o.status) && o.lat != null);
     const m = await G.mountMap("rider-slot", "rider", B.me ? [B.me.lat, B.me.lon] : B.shop ? [B.shop.lat, B.shop.lon] : G.JIMMA, 14);
     if (!m) return;
     const pts = [];
@@ -1111,6 +1115,7 @@
       await act(Number(d.for), d.mode === "assign" ? "assign" : "ready", { rider: Number(d.pickrider) });
       return;
     }
+    if (d.closeact) { G.closeSheet(); return act(Number(d.id), d.closeact, null, t); }
     if (d.snoozerider) { riderAskSnooze[d.snoozerider] = Date.now() + 5 * 60000; G.closeSheet(); return; }
     if (d.attach) {
       return G.pickFile("image/*,application/pdf", false, async (file) => {

@@ -527,7 +527,10 @@ def routes(app) -> list:
         if not bot.chat_limits.allow(user["id"], "join"):
             return JSONResponse({"error": "Too many tries. Wait a little and open the link again."}, 429)
         s = bot.store.get_session(user["id"], user["id"], _full_name(user))
-        role = bot.redeem_invite(user, str(body.get("code", ""))[:64], s.phone)
+        try:
+            role = bot.redeem_invite(user, str(body.get("code", ""))[:64], s.phone)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 409)
         if role is None:
             current = bot.role_of(user["id"])
             if current:   # opened their own link again: they're already in
@@ -708,7 +711,7 @@ def routes(app) -> list:
         check, fp = "pdf", ""
         if got[1] == "photo":
             seen = await asyncio.to_thread(receipt_check.look, got[0])
-            check, fp = seen.kind or "other", seen.fp
+            check, fp = seen.kind or "", seen.fp   # unknown: shown as not checked, not as "another bank"
         actor = {"id": user["id"], "role": role, "name": bot.staff_name(user["id"], user.get("first_name", ""))}
         try:
             await bot.attach_receipt(actor, as_int(body.get("id") or 0), got[0], got[1], check, fp)

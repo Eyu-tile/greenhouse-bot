@@ -483,7 +483,7 @@ def kitchen_card(menu: Menu, o: Order) -> Screen:
 
 
 def kitchen_buttons(menu: Menu, o: Order) -> Kb | None:
-    if o.status == db.NEW and o.receipt_file == db.APP_RECEIPT and not o.paid and o.payment.startswith("transfer"):
+    if o.status == db.NEW and (not o.receipt_file or o.receipt_file == db.APP_RECEIPT) and not o.paid and o.payment.startswith("transfer"):
         return Kb([[Btn("❌ Reject", callback_data=f"k:rej:{o.id}")]])   # accepted on the board, with the receipt
     if o.status == db.NEW:
         return Kb([[Btn(f"✅ {m} min", callback_data=f"k:acc:{o.id}:{m}") for m in menu.restaurant.prep_times],

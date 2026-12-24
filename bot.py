@@ -819,6 +819,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
             code = extra.get("promo") if extra.get("promo") != "LOYALTY" else ""
             q = self.quote(s.cart, s.fulfillment, pin_from_address(s.address), s.user_id, code or "")
             scheduled_for = extra.get("scheduled_for") if isinstance(extra.get("scheduled_for"), (int, float)) else None
+            if scheduled_for and scheduled_for < time.time() + 10 * 60:
+                scheduled_for = None   # the receipt came late: the time has passed, so it's an order for now (if open)
             shown = extra.get("total")
             if isinstance(shown, int) and shown != q["total"]:
                 warning = (f"⚠️ The customer was asked to pay <b>{m.money(shown)}</b>, but the order total is now "
@@ -954,8 +956,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
         order_key = str(raw_key).strip()[:64] if isinstance(raw_key, (str, int)) and str(raw_key).strip() else None
         if order_key:   # sent again after a timeout: the same order
             old = self.store.order_by_key(0, order_key)
-            if old:
+            if old and old.taken_by == actor["id"]:
                 return old
+            if old:   # someone else's key: never hand back their order
+                raise ValueError("Please send the order again.")
         cart = self._app_cart(data.get("cart"), "en")
         if not self.shop_open or not self.accepting():
             raise ValueError("The shop is closed right now, so no orders can go in.")
@@ -1000,6 +1004,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
         q = self.quote(cart, fulfillment, pin, None, "", lang="en")
         if q["error"]:
             raise ValueError(q["error"])
+        expect = data.get("expect_total")   # what the team member read out to the caller
+        if expect not in (None, "") and _to_int(expect) != q["total"]:
+            raise ValueError(f"The total is now {m.money(q['total'])}. Check it with the customer, then send it again.")
         s = Session(user_id=0, chat_id=0, name=name, cart=cart, notes=notes, fulfillment=fulfillment,
                     address=address, phone=phone)
         o = self.store.create_order(s, m.restaurant.order_prefix, q["subtotal"], q["fee"], method, False,
@@ -1019,8 +1026,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
             raise ValueError("You can add a receipt only to a phone order paid by transfer.")
         if o.paid or o.status not in (db.NEW, db.ACCEPTED):
             raise ValueError(f"{o.code} doesn't need a receipt any more.")
-        self.store.save_receipt(o.id, kind, data, fp)
-        o = self.store.update_order(o.id, receipt_file=db.APP_RECEIPT, receipt_check=check or "")
+        # like a customer's upload: spot a screenshot already used for another order; off the event loop
+        note = await asyncio.to_thread(self._keep_receipt, o.id, AppReceipt(data, kind, check, fp))
+        o = self.store.update_order(o.id, receipt_file=db.APP_RECEIPT, receipt_check=note or "")
         self._order_changed(None)
         await self.later(("group", o.id), ("receipt alert", self._quietly(self.dm(
             self.ctx, self.ids_with_role("operator", "owner", "admin"),
@@ -1264,7 +1272,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             s.address = it.address
         elif stage == "address" and not changed_items and it.action == "none" and len(text) >= 5:
             s.address = text  # they answered the address question
-        if it.phone:
+        if it.phone and len(re.sub(r"\D", "", it.phone)) >= 9:   # a real number, like the app asks for
             self._set_phone(s, it.phone)
         self.store.save_session(s)
 
@@ -1375,7 +1383,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         lang = self.lang_for(o.user_id)
         track = InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "track"), callback_data="track")]])
         r = self.menu.restaurant
-        paid_before = o.paid or o.payment.startswith("transfer") or o.payment == "chapa"
+        paid_before = o.paid or o.payment in ("card", "chapa")   # an unchecked transfer may never have arrived
         if o.status == db.ACCEPTED:
             paid = tr(lang, "paid_ok") if o.payment.startswith("transfer") else ""
             if o.scheduled_for and o.scheduled_for - time.time() > (o.eta_min or 0) * 60 + 15 * 60:
@@ -1450,7 +1458,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             return
         o = self.store.get_order(order_id)
         stars = max(1, min(5, stars))
-        if o is None or o.user_id != s.user_id:
+        if o is None or o.user_id != s.user_id or o.status != db.DELIVERED:
             return
         if o.rating:
             return await self.render(update, ctx, screens.rating_thanks(self.menu, o.rating, s.lang))

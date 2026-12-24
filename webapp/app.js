@@ -64,7 +64,9 @@
     take = kind;
     cart = load("gh_take_cart", {});
     form = Object.assign({}, BLANK_FORM, { name: "", table: "" }, load("gh_take_form", {}), { when: null, promo: "" });
-    if (kind === "table") form.fulfillment = "dinein";
+    if (form.take_kind !== kind) form.order_key = "";   // a phone order's key is never a table order's
+    form.take_kind = kind;
+    if (kind === "table") { form.fulfillment = "dinein"; form.payment = "cash"; }
     else if (form.fulfillment === "dinein") form.fulfillment = "delivery";
     if (form.payment !== "cash" && !/^tr:/.test(form.payment)) form.payment = "cash";
     quote = null; quoteKey = ""; orderErr = null; query = "";
@@ -1023,11 +1025,14 @@
     }
     placing = true; cartBits();
     const body = { kind: take, cart, fulfillment: form.fulfillment, name: form.name || "", phone: form.phone, address: form.address,
-      lat: form.lat, lon: form.lon, notes: form.notes, payment: form.payment, table: form.table || "", order_key: orderKey() };
+      lat: form.lat, lon: form.lon, notes: form.notes, payment: form.payment, table: form.table || "", order_key: orderKey(),
+      expect_total: total() };
+    const mode = take;
     let r;
     try { r = await api("/api/staff/order", body); }
     catch (e) {
       placing = false;
+      if (take !== mode) return toast(e.message);   // stopped meanwhile: the take form is kept for another try
       if (!(e.net || e.status >= 500)) dropKey();   // refused: nothing was made, the next try is a new order
       quoteKey = "";
       renderCart(); fail(e.message);
@@ -1036,9 +1041,13 @@
     placing = false;
     haptic("ok");
     toast("✅ " + r.order.code + " sent to the cashier");
-    const keep = { fulfillment: form.fulfillment, payment: form.payment };
-    cart = {}; form = Object.assign({}, BLANK_FORM, { name: "", table: "" }, keep);
-    quote = null; quoteKey = ""; save();
+    const kept = load("gh_take_form", {});
+    const next = Object.assign({}, BLANK_FORM, { name: "", table: "" },
+      { fulfillment: kept.fulfillment || form.fulfillment, payment: kept.payment || form.payment, take_kind: mode });
+    store.set("gh_take_cart", "{}"); store.set("gh_take_form", JSON.stringify(next));   // only the take order's own copy
+    if (take !== mode) { if (view === "cart" || view === "menu") go(view); return; }   // stopped meanwhile: own cart untouched
+    cart = {}; form = next;
+    quote = null; quoteKey = "";
     endTake(true);
   }
   function renderCart() {
@@ -1147,7 +1156,8 @@
   // One key per checkout: sending the same order twice (a retry after a timeout) can never make two orders.
   // A changed cart, another way to pay or a key older than 30 min gets a new one.
   function orderKey() {
-    const sig = JSON.stringify([cart, form.fulfillment, form.payment, form.when]);
+    const sig = JSON.stringify([take, cart, form.fulfillment, form.payment, form.when, form.name, form.phone, form.address,
+      form.lat, form.lon, form.notes, form.table, form.promo]);
     if (!form.order_key || form.order_key_sig !== sig || Date.now() - (form.order_key_at || 0) > 30 * 60000) {
       form.order_key = newKey(); form.order_key_sig = sig; form.order_key_at = Date.now();
     }
@@ -1176,14 +1186,14 @@
     placing = true; cartBits();
     const placedLines = lines(), ful = form.fulfillment, when = form.when, q = fresh(), qty = count(), placedBill = currentBill();
     const body = { cart, fulfillment: ful, address: form.address, phone: form.phone, notes: form.notes, payment: form.payment,
-      lat: form.lat, lon: form.lon, promo: form.promo, scheduled_for: when, expect_total: q ? q.total : null, order_key: orderKey() };
+      lat: form.lat, lon: form.lon, promo: form.promo, scheduled_for: when, expect_total: q ? q.total : total(), order_key: orderKey() };
     let res = null;
     try {
       res = await api("/api/order", body);
     } catch (e) {
       const unknown = e.net || e.status >= 500;   // it may have gone through
-      if (unknown && (form.payment === "cash" || form.payment.startsWith("tr:"))) {
-        const o = await findPlaced(qty, q ? q.total : null);
+      if (unknown && form.payment === "cash") {   // (a transfer order is only made when its receipt comes)
+        const o = await findPlaced(qty, body.expect_total);
         if (o) {
           res = { next: "placed", code: o.code, total: o.total, drop_code: o.drop_code };
           if (form.payment.startsWith("tr:")) {
@@ -1215,7 +1225,9 @@
     placing = false;
     if (res.next === "chapa") {
       dropKey();
-      store.set("gh_chapa", JSON.stringify({ tx_ref: res.tx_ref, url: res.checkout_url, total: res.total, test: res.test, at: Date.now() }));
+      // what was paid for, kept with the payment: the cart may change before it's done
+      store.set("gh_chapa", JSON.stringify({ tx_ref: res.tx_ref, url: res.checkout_url, total: res.total, test: res.test, at: Date.now(),
+        cart: JSON.stringify(cart), ful, bill: Object.assign({}, res.bill || placedBill, { total: res.total })}));
       openPayPage(res.checkout_url);
       return go("chapa");
     }
@@ -1432,8 +1444,10 @@
     if (!pendingPay()) return;   // cancelled meanwhile
     if (r.status === "paid") {
       clearInterval(payTimer); store.remove("gh_chapa");
-      const placedLines = lines(), ful = form.fulfillment, placedBill = Object.assign(currentBill(), { total: p.total });
-      clearCart();
+      const sameCart = !p.cart || p.cart === JSON.stringify(cart);
+      const placedLines = sameCart ? lines() : [], ful = p.ful || form.fulfillment;
+      const placedBill = p.bill || Object.assign(currentBill(), { total: p.total });
+      if (sameCart) clearCart();   // dishes added after paying were never ordered: they stay in the cart
       renderDone({ next: "paid", code: r.code, total: p.total, lines: placedLines, fulfillment: ful, bill: placedBill });
     } else if (r.status === "failed" || r.status === "unknown" || r.status === "cancelled") {
       clearInterval(payTimer); store.remove("gh_chapa");
@@ -1511,7 +1525,7 @@
     if (v === "staff" && !window.GHStaff) {
       $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("loading") + "</div>";
       view = "staff";
-      return loadStaff().then(() => { if (view === "staff") go("staff"); }, () => { toast(T("menu_fail")); go("menu"); });
+      return loadStaff().then(() => { if (view === "staff") go("staff"); }, () => { toast(t("menu_fail")); go("menu"); });
     }
     const was = view;
     view = v;
@@ -1554,6 +1568,7 @@
     if (d.quick) {
       e.stopPropagation();
       const it = items[d.quick];
+      if (!it) { renderMenu(); return; }   // taken off the menu meanwhile: show the menu as it is now
       if (it.sold_out) { toast(t("sold_out_toast", { name: it.name })); return; }
       if (it.variants.length) return openSheet(it.id);
       add(it.id, 1); refreshMenuBits(); toast(t("added", { name: it.name }));
@@ -1682,10 +1697,12 @@
       me = { role: r.role, open: r.open !== false, places: r.places || {}, loyalty: r.loyalty, verified: !!r.verified,
         awaiting: r.awaiting_receipt || null, riderApp: r.rider_app || "", toRate: r.to_rate || null };
       if (!store.get("gh_lang") && r.lang) { lang = I.pick(r.lang); document.documentElement.lang = lang; }
-      if (!form.phone && r.phone) form.phone = r.phone;
-      if (!form.address && r.address) form.address = r.address;
-      if (form.lat == null && r.pin) { form.lat = r.pin.lat; form.lon = r.pin.lon; }
-      save();
+      if (!take) {   // (taking an order for someone else: their details, never the team member's own)
+        if (!form.phone && r.phone) form.phone = r.phone;
+        if (!form.address && r.address) form.address = r.address;
+        if (form.lat == null && r.pin) { form.lat = r.pin.lat; form.lon = r.pin.lon; }
+        save();
+      }
     } catch (e) {}
   }
   // the menu: from the server, or (no connection) the copy from the last visit

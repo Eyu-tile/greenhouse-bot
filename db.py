@@ -903,9 +903,10 @@ class Store:
                       f"({','.join('?' * len(statuses))})", (user_id, *statuses)).fetchone()
         return int(row["n"] or 0)
 
-    def count_promo_uses(self, promo: str, user_id: int | None = None) -> int:
-        """Orders that used the code, plus online payments still open with it (so parallel
-        checkouts can't go past a code's limit)."""
+    def count_promo_uses(self, promo: str, user_id: int | None = None, skip_holds_of: int | None = None) -> int:
+        """Orders that used the code, plus checkouts still open with it: online payments and transfers
+        waiting for their receipt (so parallel checkouts can't go past a code's limit). skip_holds_of leaves
+        out one customer's own open checkout, which their new checkout replaces."""
         q = "SELECT COUNT(*) AS n FROM orders WHERE promo = ? AND status NOT IN (?, ?)"
         args: tuple = (promo, REJECTED, CANCELLED)
         pq = "SELECT data FROM payments WHERE status = 'pending' AND created_at >= ? AND data LIKE ?"
@@ -915,8 +916,22 @@ class Store:
             args += (user_id,)
             pq += " AND user_id = ?"
             pargs += (user_id,)
+        if skip_holds_of is not None:
+            pq += " AND user_id != ?"
+            pargs += (skip_holds_of,)
         used = int(self._q(q, args).fetchone()["n"] or 0)
         held = sum(1 for r in self._q(pq, pargs).fetchall() if _json(r["data"], {}).get("promo") == promo)
+        # transfers: what the customer was shown waits in the setting pending:<user id> until the receipt
+        keys = [f"pending:{user_id}"] if user_id is not None else None
+        sq = "SELECT key, value FROM settings WHERE key LIKE 'pending:%' AND value LIKE ?"
+        for r in self._q(sq, ('%"promo"%',)).fetchall():
+            if keys is not None and r["key"] not in keys:
+                continue
+            if skip_holds_of is not None and r["key"] == f"pending:{skip_holds_of}":
+                continue
+            v = _json(r["value"], {})
+            if isinstance(v, dict) and v.get("promo") == promo and time.time() - (v.get("at") or 0) < PROMO_HOLD:
+                held += 1
         return used + held
 
     # ---- rider sign-up ---------------------------------------------------------
