@@ -171,7 +171,8 @@ class Turso:
 SYNC_TABLE = "replica_sync"   # on Turso only: which instance keeps the copy, and the last batch it saved
 LEASE_SECONDS = 60            # an instance that hasn't said it's alive for this long has stopped
 BEAT_SECONDS = 5              # how often the instance with the copy says it's alive (and looks for a newer one)
-HANDOVER_WAIT = 20            # a new instance holds its first writes this long while the old one hands over
+HANDOVER_WAIT = 20            # a new instance holds its writes this long, at most, while the old one drops its copy
+OTHERS_SECONDS = 10           # another instance said it's running within this long: nobody keeps a copy
 BATCH_STATEMENTS = 300        # writes sent to Turso in one round trip, at most
 QUIET_TRIES = 3               # loads of the copy that may be dropped for a write made meanwhile, before pausing writes
 RETRY_WAITS = (0.5, 1, 2, 5, 10)
@@ -215,9 +216,13 @@ class Replica:
         self.on_reload = None  # called when a new copy replaces the old one
         self.me = uuid.uuid4().hex[:12]
         self._owner = False    # we hold the lease
-        self._other = False    # another instance holds it (a deploy): we asked it to hand over
-        self._hold_until = 0.0 # writes wait for that hand-over until then, at most (it may have crashed)
-        self._yielded = False  # we handed the copy over to a newer instance: Turso directly from now on
+        # A deploy runs two instances for a while. Then neither keeps a copy: both write straight to Turso, so
+        # only Turso numbers new rows. The one without the lease says it's running (`wants`); the one with it
+        # drops its copy and says so (`copy_held`), and the newcomer holds its writes until it has.
+        self._others = False       # (the lease holder) another instance is running
+        self._other_copy = False   # (without the lease) the holder still writes into its own copy
+        self._hold_until = 0.0     # how long writes wait for that, at most (it may have stopped answering)
+        self._looked = threading.Event()   # the first look at the lease is done (writes wait for it, briefly)
         self._n = 0            # batches saved by this instance
         self._pending: collections.deque = collections.deque()   # (when, [(sql, params, result in the copy)])
         self._cv = threading.Condition()
@@ -310,13 +315,16 @@ class Replica:
             return [_local_result(self.local.execute(sql, params)) for sql, params in statements]
 
     def _write(self, statements, together: bool, tolerate: tuple[str, ...] = ()):
-        if self._other and not self._owner and self.local is None:
+        if not self._looked.is_set() and self._worker is not None:
+            self._looked.wait(5)
+            self._looked.set()   # (Turso away at start: don't wait again)
+        if self._other_copy and not self._owner and self.local is None:
             # A deploy: the old instance still numbers new rows in its own copy. Writing straight to Turso now
-            # could give two orders the same number, so wait (briefly) until it has saved everything and let go.
+            # could give two orders the same number, so wait (briefly) until it has saved everything and stopped.
             end = self._hold_until
             with self._cv:
-                while self._other and not self._owner and time.monotonic() < end:
-                    self._cv.wait(end - time.monotonic())
+                while self._other_copy and not self._owner and time.monotonic() < end:
+                    self._cv.wait(max(0.0, end - time.monotonic()))
         with self._lock:
             self._version += 1
             if self.local is None:            # no copy (yet): straight to Turso
@@ -410,14 +418,6 @@ class Replica:
                     beat = time.monotonic()
                 elif self._closing:
                     continue
-                elif self._yielded:
-                    if self._owner:   # everything is saved: let the new instance have it
-                        remote.execute(f"UPDATE {SYNC_TABLE} SET owner = '' WHERE id = 1 AND owner = ?", (self.me,))
-                        self._owner = False
-                        log.info("handed the database copy over to the new instance")
-                    with self._cv:
-                        self._cv.wait(30)
-                    continue
                 elif not self._owner:
                     if self._claim(remote):
                         beat, said = time.monotonic(), False
@@ -429,17 +429,26 @@ class Replica:
                         with self._cv:
                             self._cv.wait(1)
                         continue
+                elif self._others:
+                    # another instance is running (a deploy): no copy here either, Turso numbers every row
+                    if self.local is not None:
+                        log.info("another instance started: saving what's waiting, then using Turso directly")
+                        self._drop()
+                        continue          # (the writes still queued go out first)
+                    self._beat(remote)    # says the copy is gone, and looks whether the other one still runs
+                    beat = time.monotonic()
+                    with self._cv:
+                        self._cv.wait(1)
+                    continue
                 elif self.local is None or self._stale:
                     self._load_copy(remote)
+                    if self.local is not None:
+                        self._beat(remote)   # at once: "I keep a copy", so a newcomer waits for it to go
                     beat = time.monotonic()
                 elif time.monotonic() - beat >= BEAT_SECONDS:
                     self._beat(remote)
                     beat = time.monotonic()
                 tries = 0
-            except _HandOver:
-                log.info("a new instance started: saving what's waiting, then handing the database copy over")
-                self._yielded = True
-                self._drop()      # from now on straight to Turso (after what's queued), like the new one
             except _LeaseLost:
                 log.error("another instance took over the database copy; using Turso directly")
                 self._owner = False
@@ -465,34 +474,38 @@ class Replica:
     def _claim(self, remote: Turso) -> bool:
         _lease_table(remote)
         now = time.time()
-        r = remote.execute(f"UPDATE {SYNC_TABLE} SET owner = ?, beat = ?, wants = '' WHERE id = 1 "
+        r = remote.execute(f"UPDATE {SYNC_TABLE} SET owner = ?, beat = ?, copy_held = 0 WHERE id = 1 "
                            "AND (owner = '' OR owner = ? OR beat < ?)", (self.me, now, self.me, now - LEASE_SECONDS))
+        row = None
+        if r.rowcount != 1:   # someone else has it: say we're running, and see whether it still keeps a copy
+            _again(remote.execute, f"UPDATE {SYNC_TABLE} SET wants = ?, wants_at = ? WHERE id = 1", (self.me, now))
+            row = _again(remote.execute, f"SELECT owner, beat, copy_held FROM {SYNC_TABLE} WHERE id = 1").fetchone()
         with self._cv:
             self._owner = r.rowcount == 1
-            if not self._owner and not self._other:
+            held = bool(row and row.get("copy_held") and now - (row.get("beat") or 0) < LEASE_SECONDS)
+            if held and not self._other_copy:
                 self._hold_until = time.monotonic() + HANDOVER_WAIT
-            self._other = not self._owner
+            self._other_copy = held
             self._cv.notify_all()
-        if not self._owner:   # ask the instance that has it to hand over
-            remote.execute(f"UPDATE {SYNC_TABLE} SET wants = ?, wants_at = ? WHERE id = 1", (self.me, now))
+        self._looked.set()
         return self._owner
 
-    def _check_wanted(self, row) -> None:
-        """A newer instance asked for the copy (a deploy): hand it over."""
-        if row and row.get("wants") and row["wants"] != self.me \
-                and time.time() - (row.get("wants_at") or 0) < LEASE_SECONDS:
-            raise _HandOver()
+    def _see_others(self, row) -> None:
+        """Has another instance said it's running (lately)?"""
+        self._others = bool(row and row.get("wants") and row["wants"] != self.me
+                            and time.time() - (row.get("wants_at") or 0) < OTHERS_SECONDS)
 
     def _beat(self, remote: Turso) -> None:
         try:
-            r = remote.execute(f"UPDATE {SYNC_TABLE} SET beat = ? WHERE id = 1 AND owner = ?", (time.time(), self.me))
+            r = _again(remote.execute, f"UPDATE {SYNC_TABLE} SET beat = ?, copy_held = ? WHERE id = 1 AND owner = ?",
+                       (time.time(), int(self.local is not None), self.me))
         except TursoError as e:
             if "no such table" not in str(e):
                 raise
             raise _LeaseLost() from None
         if r.rowcount != 1:
             raise _LeaseLost()
-        self._check_wanted(remote.execute(f"SELECT wants, wants_at FROM {SYNC_TABLE} WHERE id = 1").fetchone())
+        self._see_others(_again(remote.execute, f"SELECT wants, wants_at FROM {SYNC_TABLE} WHERE id = 1").fetchone())
 
     def _done(self, k: int) -> None:
         with self._cv:
@@ -554,8 +567,8 @@ class Replica:
                 if not self._stale:
                     log.warning("database copy out of step (%s); loading it again from Turso", e)
                 self._stale = True
-        if self._owner and not self._yielded:
-            self._check_wanted(lease)
+        if self._owner:
+            self._see_others(lease)
 
     def _load_copy(self, remote: Turso) -> None:
         """Load the copy from Turso and start using it. While writes keep coming, they are paused for the
@@ -634,11 +647,15 @@ class Replica:
             return True
 
 
+def _again(call, *args):
+    """A lease step (safe to repeat: it only stamps the time or reads): on a dropped idle connection, once more."""
+    try:
+        return call(*args)
+    except (httpx.RemoteProtocolError, httpx.ReadError):
+        return call(*args)
+
+
 class _LeaseLost(Exception):
-    pass
-
-
-class _HandOver(Exception):
     pass
 
 
@@ -649,7 +666,8 @@ def _lease_table(remote: Turso) -> None:
         (f"INSERT OR IGNORE INTO {SYNC_TABLE} (id) VALUES (1)", ()),
         # a newer instance (a deploy) asks the one holding the copy to hand over
         (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN wants TEXT NOT NULL DEFAULT ''", ()),
-        (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN wants_at REAL NOT NULL DEFAULT 0", ())],
+        (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN wants_at REAL NOT NULL DEFAULT 0", ()),
+        (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN copy_held INTEGER NOT NULL DEFAULT 1", ())],
         tolerate=("duplicate column",))
 
 

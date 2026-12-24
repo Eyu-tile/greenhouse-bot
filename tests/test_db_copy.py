@@ -348,3 +348,31 @@ def test_turso_blobs_decode_with_or_without_padding():
         assert turso._value({"type": "blob", "base64": enc.rstrip("=")}) == data   # how Turso sends them
         assert turso._value({"type": "blob", "base64": enc}) == data
         assert turso._value(turso._arg(data)) == data
+
+
+def test_a_deploy_never_gives_two_orders_one_number(behind, monkeypatch):
+    """The old instance hands its copy over as soon as the new one starts, so only one numbers new orders."""
+    monkeypatch.setattr(turso, "LEASE_SECONDS", 60)
+    monkeypatch.setattr(turso, "BEAT_SECONDS", 0.2)
+    old = open_store()
+    new = Store("unused.db", "http://fake")          # starts while the old one still runs
+    s = new.get_session(1, 1, "Alem")
+    on_new = new.create_order(s, "GH", 1000, 0, "cash", False, order_key="ka")   # waits for the hand-over
+    s = old.get_session(2, 2, "Biruk")
+    on_old = old.create_order(s, "GH", 9000, 0, "cash", False, order_key="kb")
+    assert old.close()
+    ready(new)
+    assert on_new.id != on_old.id and on_new.code != on_old.code
+    rows = {r[0]: r[1] for r in behind.execute("SELECT id, customer_name FROM orders")}
+    assert rows[on_new.id] == "Alem" and rows[on_old.id] == "Biruk"
+
+
+def test_lease_steps_survive_a_dropped_idle_connection():
+    calls = []
+
+    def flaky(*a):
+        calls.append(a)
+        if len(calls) == 1:
+            raise turso.httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return "ok"
+    assert turso._again(flaky, "UPDATE") == "ok" and len(calls) == 2
