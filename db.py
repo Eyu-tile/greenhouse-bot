@@ -161,6 +161,11 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "feedback", "TEXT DEFAULT ''"),     # the customer's words after the order
                  ("orders", "reject_reason", "TEXT DEFAULT ''"),  # "rr:<key>" (a preset) or what the admin wrote
                  ("orders", "receipt_check", "TEXT DEFAULT ''"),  # "telebirr" / "cbe" / "pdf", "|same:<order id>"
+                 ("orders", "source", "TEXT DEFAULT ''"),         # who put it in: '' the customer online, operator, waiter
+                 ("orders", "taken_by", "INTEGER"),               # the operator or waiter who took it
+                 ("orders", "taken_by_name", "TEXT DEFAULT ''"),
+                 ("orders", "table_no", "TEXT DEFAULT ''"),       # dine-in: the table
+                 ("orders", "receipt_ok_by", "TEXT DEFAULT ''"),  # who checked the payment receipt
                  ("receipts", "fp", "TEXT DEFAULT ''"),           # a tiny thumbnail, to spot the same screenshot twice
                  ("staff", "phone", "TEXT DEFAULT ''"),
                  ("staff", "on_duty", "INTEGER DEFAULT 1"),
@@ -198,7 +203,8 @@ _UNSET = object()
 ORDER_FIELDS = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id", "rider_name",
                 "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon", "alarms", "drop_code",
                 "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment", "items", "pack",
-                "code_fails", "feedback", "reject_reason", "receipt_check"}
+                "code_fails", "feedback", "reject_reason", "receipt_check", "receipt_ok_by",
+                "source", "taken_by", "taken_by_name", "table_no"}
 
 
 def _check(fields, allowed, what: str) -> None:
@@ -318,10 +324,24 @@ class Order:
     feedback: str = ""         # what the customer wrote after the order (quick tags, then their words)
     reject_reason: str = ""    # why the team rejected it: "rr:<key>" for a preset, or their own words
     receipt_check: str = ""    # what the app's receipt check saw: "telebirr" / "cbe" / "pdf", "|same:<order id>"
+    source: str = ""           # "" the customer online, "operator" a phone order, "waiter" a table order
+    taken_by: int | None = None
+    taken_by_name: str = ""
+    table_no: str = ""
+    receipt_ok_by: str = ""    # the team member who checked the transfer receipt
 
     @property
     def is_delivery(self) -> bool:
         return self.fulfillment == "delivery"
+
+    @property
+    def is_dinein(self) -> bool:
+        return self.fulfillment == DINEIN
+
+    @property
+    def has_chat(self) -> bool:
+        """Placed by the customer in Telegram (not taken by phone or at a table): messages can reach them."""
+        return bool(self.chat_id) and not self.source
 
     @property
     def packaging(self) -> int:
@@ -329,6 +349,7 @@ class Order:
         return sum(int(x.get("total") or 0) for x in self.pack or [])
 
 
+DINEIN = "dinein"   # eaten at the restaurant, taken by a waiter
 RECEIPT_KEEP_DAYS = 90   # payment receipts uploaded in the app are kept this long
 APP_RECEIPT = "app"   # orders.receipt_file when the receipt is in the receipts table (uploaded in the app)
 
@@ -774,6 +795,8 @@ class Store:
             order_key=row["order_key"] or "",
             code_fails=row["code_fails"] or 0, feedback=row["feedback"] or "",
             reject_reason=row["reject_reason"] or "", receipt_check=row["receipt_check"] or "",
+            source=row["source"] or "", taken_by=row["taken_by"], taken_by_name=row["taken_by_name"] or "",
+            table_no=row["table_no"] or "", receipt_ok_by=row["receipt_ok_by"] or "",
         )
 
     def board_orders(self, since: float) -> list[Order]:

@@ -36,7 +36,7 @@
 
   const MANAGER = () => role === "owner" || role === "admin";   // both run the order board
   const OWNER = () => role === "owner";                          // only the owner sees the other tabs (team, shop, menu, map, stats)
-  const ROLE_LABEL = { owner: "Owner", admin: "Cashier", kitchen: "Kitchen", rider: "Rider" };   // "admin" is the cashier's stored role
+  const ROLE_LABEL = { owner: "Owner", admin: "Cashier", operator: "Operator", waiter: "Waiter", kitchen: "Kitchen", rider: "Rider" };   // "admin" is the cashier's stored role
   const FILTERS = [
     { id: "new", label: "New", st: ["new"] },
     { id: "cooking", label: "Cooking", st: ["accepted"] },
@@ -78,11 +78,12 @@
     const pk = (o.pack || []).map((x) => (x.kind === "box" ? "📦 " + x.qty + " box" + (x.qty > 1 ? "es" : "") : "🧻 " + x.qty + " foil") + " " + money(x.total)).join(" · ");
     const off = (o.discount ? ' <span class="muted">(' + money(o.discount) + " off" + (o.promo ? " · " + esc(o.promo === "LOYALTY" ? "🎁 loyalty" : o.promo) : "") + ")</span>" : "") +
       (pk ? ' <span class="muted">(incl. ' + pk + ")</span>" : "");
-    if (o.payment === "cash") return '<span class="pay-tag cash">💵 Cash · collect ' + money(o.total) + "</span>" + off;
+    if (o.payment === "cash") return '<span class="pay-tag cash">💵 Cash · collect ' + money(o.total) + (o.fulfillment === "dinein" ? " at the counter" : "") + "</span>" + off;
     if (o.payment === "chapa") return '<span class="pay-tag ok">✅ Paid online · ' + money(o.total) + "</span>" + off;
     if ((o.payment || "").startsWith("transfer")) {
       const name = o.payment.split(":")[1] || "Transfer";
-      return '<span class="pay-tag ' + (o.paid ? "ok" : "warn") + '">📱 ' + esc(name) + " · " + money(o.total) + (o.paid ? " ✓" : " · check receipt") + "</span>" + off +
+      return '<span class="pay-tag ' + (o.paid ? "ok" : "warn") + '">📱 ' + esc(name) + " · " + money(o.total) + (o.paid ? " ✓" : o.has_receipt ? " · check receipt" : " · no receipt yet") + "</span>" + off +
+        (o.paid && o.receipt_ok_by ? '<span class="rc-note">✓ Receipt checked by ' + esc(o.receipt_ok_by) + "</span>" : "") +
         (o.has_receipt ? '<button class="mini" data-receipt="' + o.id + '">🧾 View receipt</button>' : "") +
         (o.receipt_note ? '<span class="rc-note' + (o.receipt_note.includes("⚠️") ? " warn" : "") + '">' + esc(o.receipt_note) + "</span>" : "");
     }
@@ -93,11 +94,19 @@
       (o.notes ? '<div class="oc-notes">⚠ ' + esc(o.notes.toUpperCase()) + "</div>" : "");
   }
   function statusPill(o) {
-    const map = { new: ["NEW", "new"], accepted: ["COOKING", "cook"], ready: ["READY", "ready"], out_for_delivery: ["ON THE WAY", "out"], delivered: [o.fulfillment === "pickup" ? "PICKED UP" : "DELIVERED", "done"], rejected: ["REJECTED", "rej"], cancelled: ["CANCELLED", "rej"] };
+    const map = { new: ["NEW", "new"], accepted: ["COOKING", "cook"], ready: ["READY", "ready"], out_for_delivery: ["ON THE WAY", "out"], delivered: [o.fulfillment === "pickup" ? "PICKED UP" : o.fulfillment === "dinein" ? "SERVED" : "DELIVERED", "done"], rejected: ["REJECTED", "rej"], cancelled: ["CANCELLED", "rej"] };
     const [t, c] = map[o.status] || [o.status, ""];
     return '<span class="st st-' + c + '">' + t + "</span>";
   }
-  function kind(o) { return o.fulfillment === "delivery" ? '<span class="kind">🛵 Delivery</span>' : '<span class="kind">🏃 Pickup</span>'; }
+  function kind(o) {
+    return o.fulfillment === "delivery" ? '<span class="kind">🛵 Delivery</span>' : o.fulfillment === "dinein" ? '<span class="kind">🍽 Table ' + esc(o.table || "") + "</span>" : '<span class="kind">🏃 Pickup</span>';
+  }
+  // where the order came from: the customer online, the operator on the phone, a waiter at a table
+  function sourceTag(o) {
+    if (o.source === "operator") return '<div class="src src-op">📞 From the operator' + (o.taken_by_name ? " · " + esc(o.taken_by_name) : "") + "</div>";
+    if (o.source === "waiter") return '<div class="src src-wt">🍽 From the waiter' + (o.taken_by_name ? " · " + esc(o.taken_by_name) : "") + " · table " + esc(o.table || "") + "</div>";
+    return '<div class="src src-on">📱 Online order</div>';
+  }
   function timerHtml(o) {
     if (!o.accepted || !o.eta) return "";
     const left = Math.round((o.accepted + o.eta * 60 - B.now) / 60);
@@ -142,7 +151,7 @@
     if (MANAGER() && lastNew >= 0 && newCount > lastNew) { haptic("ok"); toast("🔔 New order!"); }
     lastNew = newCount;
     const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + Math.floor(B.now / 60);
-    if (force || sig !== lastSig) { lastSig = sig; paint(!force); }
+    if (force || sig !== lastSig) { lastSig = sig; paint(!force); } else nagRider();
     return "ok";
   }
   function showOffline() {
@@ -209,10 +218,13 @@
     if (OWNER() && tab === "map") drawFleet().catch(() => {});
     if (role === "rider" && document.getElementById("rider-slot")) drawRider().catch(() => {});
     if (role === "kitchen") keepAwake();
+    nagRider();
   }
   function body() {
     if (role === "kitchen") return kitchen();
     if (role === "rider") return rider();
+    if (role === "operator") return operatorView();
+    if (role === "waiter") return waiterView();
     if (!OWNER()) return board();
     if (tab === "map") return mapTab();
     if (tab === "menu") return menuTab();
@@ -235,6 +247,7 @@
         '<div class="closed">😴 The shop is CLOSED: customers can\'t order. Tap CLOSED above to open.</div>') +
       (B.applications && OWNER() ? '<button class="banner-btn" data-tab="team">🛵 ' + B.applications + " rider application" + (B.applications > 1 ? "s" : "") + " waiting <b>Review →</b></button>" : "") +
       cashCard() +
+      (OWNER() ? '<div class="take-wrap take-row"><button class="mini" data-take="phone">📞 Take a phone order</button><button class="mini" data-take="table">🍽 Take a table order</button></div>' : "") +
       '<nav class="chips staff-chips">' + FILTERS.map((x) => '<button class="chip' + (x.id === filter ? " on" : "") + '" data-filter="' + x.id + '">' + x.label +
         (counts[x.id] ? '<b class="cnt' + (x.id === "new" ? " hot" : "") + '">' + counts[x.id] + "</b>" : "") + "</button>").join("") + "</nav>" +
       (list.length ? list.map(managerCard).join("") : '<div class="empty">' + (f.id === "new" ? "No new orders. New ones pop up here (and in your Telegram chat)." : "Nothing here right now.") + "</div>") +
@@ -261,20 +274,23 @@
     let actions = "";
     if (o.status === "new") {
       const times = G.menu().restaurant.prep_times || [15, 25, 40];
+      const unchecked = (o.payment || "").startsWith("transfer") && !o.paid && o.has_receipt;
       actions = '<div class="oc-eta"><small>ACCEPT · READY IN</small><div class="eta-row">' + times.map((m) => '<button class="eta" data-act="accept" data-id="' + o.id + '" data-eta="' + m + '">' + m + "<small>min</small></button>").join("") +
-        '</div></div><button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button>';
+        '</div></div>' + (unchecked ? '<button class="ghost" data-act="receipt_ok" data-id="' + o.id + '">🧾 Receipt OK</button>' : "") +
+        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button>';
     } else if (o.status === "accepted") {
       actions = '<button class="btn block sm" data-act="ready" data-id="' + o.id + '">MARK READY <i>✓</i></button>';
     } else if (o.status === "ready") {
-      actions = o.fulfillment === "delivery" ? '<button class="btn block sm" data-act="out" data-id="' + o.id + '">OUT FOR DELIVERY <i>→</i></button>' :
-        '<button class="btn block sm" data-act="done" data-id="' + o.id + '">PICKED UP <i>✓</i></button>';
+      actions = o.fulfillment === "delivery" ? (o.rider_id ? '<button class="btn block sm" data-act="out" data-id="' + o.id + '">OUT FOR DELIVERY <i>→</i></button>' :
+        '<button class="btn block sm warn-btn" data-needrider="' + o.id + '">⚠️ CHOOSE A RIDER <i>→</i></button>') :
+        '<button class="btn block sm" data-act="done" data-id="' + o.id + '">' + (o.fulfillment === "dinein" ? "SERVED" : "PICKED UP") + " <i>✓</i></button>";
     } else if (o.status === "out_for_delivery") {
       actions = '<button class="btn block sm" data-act="done" data-id="' + o.id + '">DELIVERED <i>✓</i></button>';
     }
     const live = !["delivered", "rejected", "cancelled"].includes(o.status);
     return '<div class="oc">' +
       '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
-      schedTag(o) + itemsHtml(o) +
+      sourceTag(o) + schedTag(o) + itemsHtml(o) +
       '<div class="oc-meta"><div>👤 ' + esc(o.customer || "Customer") + " " + phoneLink(o.phone) + "</div>" +
       (o.fulfillment === "delivery" ? '<div>📍 ' + esc(cleanAddress(o.address)) + (o.km_from_shop != null ? ' <span class="muted">· ' + o.km_from_shop + " km</span>" : "") +
         ' <a class="mini" href="' + esc(navLink(o)) + '" data-open>' + (o.lat != null ? "Pin" : "Map") + "</a></div>" : "") +
@@ -285,8 +301,82 @@
       (o.feedback ? '<div class="oc-feedback">💬 “' + esc(o.feedback) + "”</div>" : "") +
       (o.status === "rejected" && o.reject_reason ? '<div class="oc-feedback">❌ ' + esc(o.reject_reason) + "</div>" : "") +
       '<div class="oc-foot">' + (o.drop_code && live && o.fulfillment === "delivery" ? '<span class="muted">🔐 Code ' + esc(o.drop_code) + "</span>" : "<span></span>") +
-      (o.blocked ? '<span class="pay-tag warn">🚫 Blocked</span>' : '<button class="mini danger" data-block="' + o.user_id + '" data-name="' + esc(o.customer || "") + '">🚫 Block</button>') + "</div>" +
+      (!o.user_id ? "" : o.blocked ? '<span class="pay-tag warn">🚫 Blocked</span>' : '<button class="mini danger" data-block="' + o.user_id + '" data-name="' + esc(o.customer || "") + '">🚫 Block</button>') + "</div>" +
       "</div>";
+  }
+
+  // ---------------- operator: phone orders and every receipt ----------------
+  function takerCard(o, checking) {
+    let actions = "";
+    if (checking && o.has_receipt) {
+      actions = '<button class="btn block sm" data-act="receipt_ok" data-id="' + o.id + '">RECEIPT OK <i>✓</i></button>' +
+        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Problem</button>';
+    } else if (checking && o.source === "operator" && role === "operator") {
+      actions = '<button class="btn block sm" data-attach="' + o.id + '">📎 ADD THE RECEIPT</button>';
+    } else if (checking) {
+      actions = '<div class="kwait">Waiting for the customer to send the receipt</div>';
+    }
+    if (role === "waiter" && o.status === "ready" && o.fulfillment === "dinein") actions = '<button class="btn block sm" data-act="done" data-id="' + o.id + '">SERVED <i>✓</i></button>';
+    const rider = o.rider_name ? "<div>🛵 " + esc(o.rider_name) + "</div>" : "";
+    const who = o.fulfillment !== "dinein" || (o.customer && !/^Table /.test(o.customer)) ? "<div>👤 " + esc(o.customer || "Customer") + " " + phoneLink(o.phone) + "</div>" : "";
+    return '<div class="oc' + (o.status === "ready" && role === "waiter" ? " ready-glow" : "") + '"><div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
+      sourceTag(o) + itemsHtml(o) +
+      '<div class="oc-meta">' + who + (o.fulfillment === "delivery" && o.address ? "<div>📍 " + esc(cleanAddress(o.address)) + "</div>" : "") + "<div>" + payLine(o) + "</div>" + rider +
+      (o.status === "rejected" && o.reject_reason ? '<div class="oc-feedback">❌ ' + esc(o.reject_reason) + "</div>" : "") + "</div>" +
+      (actions ? '<div class="oc-act">' + actions + "</div>" : "") + "</div>";
+  }
+  function operatorView() {
+    const s = B.stats || {};
+    const check = B.orders.filter((o) => o.status === "new" && (o.payment || "").startsWith("transfer") && !o.paid).sort((a, b) => a.created - b.created);
+    const mine = B.orders.filter((o) => o.source === "operator" && !check.includes(o)).sort((a, b) => b.created - a.created);
+    return '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
+      "</b></div><div><small>TO CHECK</small><b>" + (s.to_check || 0) + "</b></div></div>" +
+      (B.shop_open ? "" : '<div class="closed">😴 The shop is CLOSED: no orders can go in.</div>') +
+      '<div class="take-wrap"><button class="btn block take-btn" data-take="phone">📞 NEW PHONE ORDER <i>→</i></button></div>' +
+      '<div class="sub-h">🧾 RECEIPTS TO CHECK · ' + check.length + "</div>" +
+      (check.length ? check.map((o) => takerCard(o, true)).join("") : '<div class="empty">No receipts waiting. New ones come here and to your Telegram chat.</div>') +
+      '<div class="sub-h">📞 PHONE ORDERS TODAY · ' + mine.length + "</div>" +
+      (mine.length ? mine.map((o) => takerCard(o, false)).join("") : '<div class="empty">The orders you take on the phone show here, with where they are.</div>') +
+      '<div style="height:40px"></div>';
+  }
+  // ---------------- waiter: table orders ----------------
+  function waiterView() {
+    const s = B.stats || {};
+    const open = B.orders.filter((o) => !["delivered", "rejected", "cancelled"].includes(o.status));
+    const ready = open.filter((o) => o.status === "ready"), rest = open.filter((o) => o.status !== "ready").sort((a, b) => a.created - b.created);
+    const done = B.orders.filter((o) => !open.includes(o)).sort((a, b) => b.created - a.created).slice(0, 15);
+    return '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
+      "</b></div><div><small>TO SERVE</small><b>" + ready.length + "</b></div></div>" +
+      (B.shop_open ? "" : '<div class="closed">😴 The shop is CLOSED: no orders can go in.</div>') +
+      '<div class="take-wrap"><button class="btn block take-btn" data-take="table">🍽 NEW TABLE ORDER <i>→</i></button></div>' +
+      (ready.length ? '<div class="sub-h">✅ READY TO SERVE · ' + ready.length + "</div>" + ready.map((o) => takerCard(o, false)).join("") : "") +
+      '<div class="sub-h">🍳 IN THE KITCHEN · ' + rest.length + "</div>" +
+      (rest.length ? rest.map((o) => takerCard(o, false)).join("") : '<div class="empty">Orders you send show here until they\'re served.</div>') +
+      (done.length ? '<div class="sub-h">EARLIER TODAY</div>' + done.map((o) => takerCard(o, false)).join("") : "") +
+      '<div style="height:40px"></div>';
+  }
+
+  // ---------------- a delivery that's ready needs a rider: the cashier must choose ----------------
+  const riderAskSnooze = {};   // order id -> until when (only when there's no rider to choose)
+  function riderSheet(o, nag) {
+    const rs = (B.riders || []).filter((r) => !r.former).slice().sort((a, b) => (b.on_duty - a.on_duty) || (a.busy - b.busy));
+    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">' +
+      (nag ? "⚠️ " + esc(o.code) + " is ready: who takes it?" : "Who delivers " + esc(o.code) + "?") + "</h3>" +
+      '<p class="hint" style="margin:0 0 12px">' + (nag ? "The food is waiting. Choose the rider who takes it." : "Choose the rider, and it's marked ready for them.") +
+      (o.address ? "<br>📍 " + esc(cleanAddress(o.address)) : "") + "</p>" +
+      (rs.length ? '<div class="rr-list">' + rs.map((r) => '<button class="rr rider-pick" data-pickrider="' + r.id + '" data-for="' + o.id + '" data-mode="' + (o.status === "ready" ? "assign" : "ready") + '">' +
+          (r.on_duty ? "🟢 " : "⚪️ ") + esc(r.name) + ' <small class="muted">· ' + (r.busy ? r.busy + " active" : r.on_duty ? "free" : "off duty") + "</small></button>").join("") + "</div>" :
+        '<div class="empty">No riders on the team yet. ' + (OWNER() ? "Invite one in Team." : "Ask the owner to add one.") + "</div>" +
+        '<button class="btn block" data-snoozerider="' + o.id + '">OK</button>'));
+  }
+  // while a ready delivery has nobody to take it, the question comes back until it's answered
+  function nagRider() {
+    if (!MANAGER() || tab !== "orders" || !B || G._view !== "staff") return;
+    const sheet = $("#sheet");
+    if (sheet && !sheet.hidden) return;   // something else is open: ask after
+    const now = Date.now();
+    const o = B.orders.find((x) => x.status === "ready" && x.fulfillment === "delivery" && !x.rider_id && !(riderAskSnooze[x.id] > now));
+    if (o) { haptic("heavy"); riderSheet(o, true); }
   }
 
   // ---------------- kitchen ----------------
@@ -316,7 +406,7 @@
         col("k-coming", "COMING IN", coming.length, coming.map((o) => tick(o, " faded-soft", '<div class="kwait">Waiting for the cashier to accept</div>')).join(""), "No new orders") +
         col("k-cook", "COOKING", cooking.length, cooking.map((o) => tick(o, "", '<div class="oc-act"><button class="btn block" data-act="ready" data-id="' + o.id + '">READY <i>✓</i></button></div>')).join(""),
           '<span class="em">🍳</span>Nothing to cook right now.<br><small>Orders appear here once the cashier accepts them.</small>') +
-        col("k-ready", "READY", ready.length, ready.map((o) => tick(o, "", '<div class="kwait">' + (o.fulfillment === "delivery" ? (o.rider_name ? "🛵 " + esc(o.rider_name) + " is coming" : "🛵 Waiting for a rider") : "🏃 Waiting for the customer") + "</div>")).join("") +
+        col("k-ready", "READY", ready.length, ready.map((o) => tick(o, "", '<div class="kwait">' + (o.fulfillment === "delivery" ? (o.rider_name ? "🛵 " + esc(o.rider_name) + " is coming" : "🛵 Waiting for a rider") : o.fulfillment === "dinein" ? "🍽 The waiter serves table " + esc(o.table || "") : "🏃 Waiting for the customer") + "</div>")).join("") +
           (gone.length ? '<div class="kgone">Sent out in the last hour: ' + gone.map((o) => esc(o.code)).join(", ") + "</div>" : ""), "Nothing waiting") +
       "</div>";
   }
@@ -555,7 +645,7 @@
   // ---------------- managers: team ----------------
   function teamTab() {
     if (!team) { loadTeam(); return '<div class="empty">Loading…</div>'; }
-    const labels = { admin: "🧾 Cashier", kitchen: "🍳 Kitchen", rider: "🛵 Rider" };
+    const labels = { admin: "🧾 Cashier", operator: "📞 Operator", waiter: "🍽 Waiter", kitchen: "🍳 Kitchen", rider: "🛵 Rider" };
     const bot = G.menu().bot_username;
     const apps = team.applications || [];
     for (const a of apps) if (a.photo && !photos[a.id]) loadPhoto(a.id);
@@ -913,7 +1003,8 @@
   function rejectSheet(o) {
     rejectPick = "";
     const transfer = (o.payment || "").startsWith("transfer") && !o.paid;
-    const list = transfer ? REJECT_REASONS : REJECT_REASONS.filter(([k]) => !k.startsWith("pay_") && k !== "receipt_bad");
+    const list = role === "operator" ? REJECT_REASONS.filter(([k]) => k.startsWith("pay_") || k === "receipt_bad") :
+      transfer ? REJECT_REASONS : REJECT_REASONS.filter(([k]) => !k.startsWith("pay_") && k !== "receipt_bad");
     G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">Reject ' + esc(o.code) + "?</h3>" +
       '<p class="hint" style="margin:0 0 12px">Tell the customer why. They see it in the app and in their message.</p>' +
       '<div class="rr-list">' + list.map(([k, label]) => '<button class="rr" data-rreason="' + k + '" aria-pressed="false">' + esc(label) + "</button>").join("") + "</div>" +
@@ -1013,6 +1104,26 @@
         lastSig = ""; paint();
       });
     }
+    if (d.take) return G.startTake(d.take);
+    if (d.needrider) { const o = B.orders.find((x) => String(x.id) === d.needrider); if (o) riderSheet(o, false); return; }
+    if (d.pickrider) {
+      t.disabled = true; G.closeSheet();
+      await act(Number(d.for), d.mode === "assign" ? "assign" : "ready", { rider: Number(d.pickrider) });
+      return;
+    }
+    if (d.snoozerider) { riderAskSnooze[d.snoozerider] = Date.now() + 5 * 60000; G.closeSheet(); return; }
+    if (d.attach) {
+      return G.pickFile("image/*,application/pdf", false, async (file) => {
+        let f;
+        try { f = await G.prepFile(file, 1600, true); } catch (err) { toast(err.message); return; }
+        toast("Sending…");
+        try {
+          const r = await api("/api/staff/attach", { id: Number(d.attach), file: f.data }, 60000);
+          actGen++; B = r.board; if (r.v != null) boardV = r.v; haptic("ok"); toast("🧾 Receipt added");
+        } catch (err) { haptic("heavy"); toast(err.message); }
+        lastSig = ""; paint();
+      });
+    }
     if (d.act) {
       if (busy) return;
       const go = () => act(Number(d.id), d.act, d.eta ? { eta: Number(d.eta) } : null, t).then(() => {
@@ -1024,6 +1135,10 @@
         const c = document.getElementById("gps-card"); if (c) c.scrollIntoView({ behavior: "smooth", block: "start" });
       });
       if (d.act === "reject") { const o = B.orders.find((x) => String(x.id) === String(d.id)); if (o) rejectSheet(o); return; }
+      if (d.act === "ready" && MANAGER()) {
+        const o = B.orders.find((x) => String(x.id) === String(d.id));
+        if (o && o.fulfillment === "delivery" && !o.rider_id) return riderSheet(o, false);
+      }
       if (d.confirm) return confirmThen(d.confirm, go);
       return go();
     }

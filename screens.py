@@ -464,9 +464,13 @@ def kitchen_card(menu: Menu, o: Order) -> Screen:
         text = f"🗓 <b>FOR {when(o.scheduled_for).upper()}</b>\n" + text
     if o.notes:
         text += f"\n🔴🔴 <b>{escape(o.notes.upper())}</b> 🔴🔴\n"
-    text += f"\n🛵 Delivery: {escape(o.address)}" if o.is_delivery else "\n🏃 Pickup"
+    text += (f"\n🛵 Delivery: {escape(o.address)}" if o.is_delivery else
+             f"\n🍽 Dine-in · table {escape(o.table_no)}" if o.is_dinein else "\n🏃 Pickup")
     name = escape(o.customer_name or "Customer")
-    text += f'\n👤 <a href="tg://user?id={o.user_id}">{name}</a>'
+    text += f'\n👤 <a href="tg://user?id={o.user_id}">{name}</a>' if o.has_chat else f"\n👤 {name}"
+    if o.source:
+        from staff import source_line
+        text += "\n" + source_line(o)
     if o.phone:
         text += f"  📞 {escape(o.phone)}"
     if o.rider_name and o.is_delivery:

@@ -325,7 +325,8 @@ class RateLimiter:
 
 def _kind(path: str) -> str:
     return {"/api/order": "order", "/api/quote": "quote", "/api/receipt": "upload",
-            "/api/rider/apply": "upload"}.get(path, "default")
+            "/api/rider/apply": "upload", "/api/staff/order": "order", "/api/staff/quote": "quote",
+            "/api/staff/attach": "upload"}.get(path, "default")
 
 
 def _wait_of(body: dict) -> float:
@@ -420,7 +421,7 @@ def routes(app) -> list:
     from telegram.error import TelegramError
 
     from ops import NeedPhone
-    from staff import ADMIN, OWNER, RIDER, ActionError, pin_from_address, valid_point
+    from staff import ADMIN, OPERATOR, OWNER, RIDER, WAITER, ActionError, NeedRider, pin_from_address, valid_point
     from starlette.routing import Mount, Route
     from starlette.staticfiles import StaticFiles
 
@@ -625,9 +626,9 @@ def routes(app) -> list:
         v = bot.watch.version(uid)   # read before the orders: a change in between only means one more poll
         return JSONResponse({"orders": await asyncio.to_thread(bot.customer_orders, uid), "v": v})
 
-    async def _staff(request: Request, *roles: str):
+    async def _staff(request: Request, *roles: str, limit: int | None = None):
         """(user, role, body) for a team member, or a JSON error response."""
-        user, body = await _user(request, STAFF_MAX_AGE)
+        user, body = await (_user(request, STAFF_MAX_AGE, limit=limit) if limit else _user(request, STAFF_MAX_AGE))
         if not user:
             return None, None, body, JSONResponse({"error": "Please open this from the bot in Telegram."}, 401)
         role = bot.role_of(user["id"])
@@ -661,14 +662,62 @@ def routes(app) -> list:
             o = await bot.change_order(order_id, str(body.get("action", "")), actor, eta=eta, rider_id=rider,
                                        code=code or None, reason=body.get("reason"))
         except ActionError as e:
-            return JSONResponse({"error": str(e), "board": bot.board(user["id"], role),
-                                 "v": bot.watch.version(ANY_ORDER)}, 409)
+            return JSONResponse({"error": str(e), "need_rider": isinstance(e, NeedRider),
+                                 "board": bot.board(user["id"], role), "v": bot.watch.version(ANY_ORDER)}, 409)
         v = bot.watch.version(ANY_ORDER)   # the board below already has this change: the app waits past it
         return JSONResponse({"ok": True, "order": bot.order_json(o, role, user["id"]),
                              "board": bot.board(user["id"], role), "v": v})
 
+    def _staff_cart(body) -> dict:
+        m = bot.menu
+        raw = body.get("cart")
+        return {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool) and 0 < v <= 99
+                and m.is_valid_key(str(k))} if isinstance(raw, dict) else {}
+
+    async def staff_quote(request: Request):
+        """The price of an order taken by phone or at a table (no promo, no customer's loyalty stamps)."""
+        _, _, body, err = await _staff(request, OWNER, OPERATOR, WAITER)
+        if err:
+            return err
+        ful = str(body.get("fulfillment") or "pickup")
+        ful = ful if ful in ("delivery", "pickup", db.DINEIN) else "pickup"
+        pin = valid_point(body.get("lat"), body.get("lon")) if ful == "delivery" else None
+        return JSONResponse(bot.quote(_staff_cart(body), ful, pin, None, "", lang="en"))
+
+    async def staff_order(request: Request):
+        """An order the operator took on the phone, or a waiter at a table."""
+        user, role, body, err = await _staff(request, OWNER, OPERATOR, WAITER)
+        if err:
+            return err
+        actor = {"id": user["id"], "role": role, "name": bot.staff_name(user["id"], user.get("first_name", ""))}
+        try:
+            o = await bot.place_staff_order(actor, body)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        return JSONResponse({"ok": True, "order": bot.order_json(o, role, user["id"]),
+                             "board": bot.board(user["id"], role), "v": bot.watch.version(ANY_ORDER)})
+
+    async def attach_receipt(request: Request):
+        """The operator adds the payment screenshot a phone customer sent them."""
+        user, role, body, err = await _staff(request, OWNER, OPERATOR, limit=MAX_RECEIPT_JSON)
+        if err:
+            return err
+        got = await asyncio.to_thread(decode_upload, body.get("file"))
+        if not got or len(got[0]) > MAX_RECEIPT:
+            return JSONResponse({"error": "That file can't be used. Send a photo or a PDF under 3 MB."}, 400)
+        check, fp = "pdf", ""
+        if got[1] == "photo":
+            seen = await asyncio.to_thread(receipt_check.look, got[0])
+            check, fp = seen.kind or "other", seen.fp
+        actor = {"id": user["id"], "role": role, "name": bot.staff_name(user["id"], user.get("first_name", ""))}
+        try:
+            await bot.attach_receipt(actor, as_int(body.get("id") or 0), got[0], got[1], check, fp)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        return JSONResponse({"ok": True, "board": bot.board(user["id"], role), "v": bot.watch.version(ANY_ORDER)})
+
     async def receipt(request: Request):
-        _, _, body, err = await _staff(request, OWNER, ADMIN)
+        _, _, body, err = await _staff(request, OWNER, ADMIN, OPERATOR)
         if err:
             return err
         o = bot.store.get_order(as_int(body.get("id") or 0))
@@ -1096,6 +1145,8 @@ def routes(app) -> list:
         if err:
             return err
         target = as_int(body.get("id"))
+        if not target:
+            return JSONResponse({"error": "This order was taken by phone or at a table: there's no account to block."}, 400)
         if bot.role_of(target):
             return JSONResponse({"error": "That's someone on the team."}, 400)
         bot.set_blocked(target, bool(body.get("block")), user["id"], str(body.get("name") or "")[:60])
@@ -1246,6 +1297,9 @@ def routes(app) -> list:
         r("/api/staff/board", board, post),
         r("/api/staff/action", action, post),
         r("/api/staff/receipt", receipt, post),
+        r("/api/staff/order", staff_order, post),
+        r("/api/staff/quote", staff_quote, post),
+        r("/api/staff/attach", attach_receipt, post),
         r("/api/staff/team", team, post),
         r("/api/staff/invite", invite, post),
         r("/api/staff/remove", remove, post),

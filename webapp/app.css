@@ -679,3 +679,16 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .bprev + .bacts .bbtn { letter-spacing: .6px; font-size: 11px; white-space: nowrap; }
 .bprev + .bacts .bbtn:last-child { flex: 1.5; }
 .rider-card .rider-num { display: block; margin-top: 2px; font-weight: 700; font-size: 15px; color: var(--green); text-decoration: none; letter-spacing: .3px; }
+/* where an order came from: online, the operator's phone, a waiter's table */
+.src { display: inline-block; margin: 6px 0 2px; padding: 3px 9px; border-radius: 999px; font: 700 11px/1.4 "DM Sans", sans-serif; letter-spacing: .2px; }
+.src-on { background: #EEF3EC; color: #3d5a45; }
+.src-op { background: #E6EEFF; color: #1f3f8f; }
+.src-wt { background: #FFF1DC; color: #8a5200; }
+.take-wrap { padding: 0 16px; margin: 12px 0 4px; }
+.take-btn { font-size: 15px; padding: 16px 18px; }
+.take-top .brand { font-size: 13px; letter-spacing: 1px; }
+.take-hint { margin: 0 16px 8px; padding: 9px 12px; border-radius: 12px; background: #E6EEFF; color: #1f3f8f; font-size: 13px; }
+.warn-btn { background: linear-gradient(135deg, #d9822b, #f0a24a) !important; }
+.oc.ready-glow { box-shadow: 0 0 0 2px var(--green, #2E9E5B), 0 6px 18px rgba(46, 158, 91, .18); }
+.rr.rider-pick { text-align: left; font-size: 15px; padding: 13px 14px; }
+.take-row { display: flex; gap: 8px; } .take-row .mini { flex: 1; }

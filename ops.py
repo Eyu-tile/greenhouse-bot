@@ -813,7 +813,8 @@ class OpsMixin:
         if not promo and loyalty and loyalty["ready"]:
             discount, promo = min(r["loyalty"]["reward"], subtotal + fee), "LOYALTY"
         discount = min(discount, subtotal + fee)
-        pack = R.packaging_lines(m, cart, r["packaging"])   # a box per pizza, foil per other dish
+        # a box per pizza, foil per other dish; nothing for food eaten here at a table
+        pack = [] if fulfillment == db.DINEIN else R.packaging_lines(m, cart, r["packaging"])
         packaging = R.packaging_total(pack)
         return {"subtotal": subtotal, "fee": fee, "km": round(km, 1) if km is not None else None,
                 "pack": pack, "packaging": packaging,
@@ -1342,7 +1343,12 @@ class OpsMixin:
             "days": days, "from": start,
             "orders": len(good), "sales": sum(o.total for o in good),
             "avg_order": int(round(sum(o.total for o in good) / len(good) / 100.0)) * 100 if good else 0,
-            "deliveries": sum(1 for o in good if o.is_delivery), "pickups": sum(1 for o in good if not o.is_delivery),
+            "deliveries": sum(1 for o in good if o.is_delivery),
+            "pickups": sum(1 for o in good if not o.is_delivery and not o.is_dinein),
+            "dinein": sum(1 for o in good if o.is_dinein),
+            # where the orders came from: the customers themselves online, phone calls, the tables
+            "sources": {k: {"orders": sum(1 for o in good if o.source == k), "sales": sum(o.total for o in good if o.source == k)}
+                        for k in ("", "operator", "waiter")},
             "avg_delivery_min": round(sum(times) / len(times)) if times else None,
             "rejected": sum(1 for o in orders if o.status == db.REJECTED),
             "cancelled": sum(1 for o in orders if o.status == db.CANCELLED),
@@ -1368,7 +1374,10 @@ class OpsMixin:
         return (f"📊 <b>{'Today' if rep['days'] == 1 else str(rep['days']) + ' days'} at "
                 f"{escape(m.restaurant.name)}</b>\n\n"
                 f"🧾 {rep['orders']} orders · <b>{m.money(rep['sales'])}</b>\n"
-                f"🛵 {rep['deliveries']} deliveries (avg {avg}) · 🏃 {rep['pickups']} pickups\n"
+                f"🛵 {rep['deliveries']} deliveries (avg {avg}) · 🏃 {rep['pickups']} pickups"
+                + (f" · 🍽 {rep['dinein']} at tables" if rep.get("dinein") else "") + "\n"
+                f"📱 {rep['sources']['']['orders']} online · 📞 {rep['sources']['operator']['orders']} by phone · "
+                f"🍽 {rep['sources']['waiter']['orders']} by waiters\n"
                 f"❌ {rep['rejected']} rejected · {rep['cancelled']} cancelled\n"
                 f"⭐ {rep['rating'] or '-'} rating\n🔥 Top: {top}\n\nRiders:\n{riders}")
 
@@ -1378,7 +1387,8 @@ class OpsMixin:
         w = csv.writer(out)
         w.writerow(["code", "date", "time", "status", "customer", "phone", "type", "address", "items", "subtotal",
                     "delivery_fee", "packaging", "discount", "promo", "total", "payment", "paid", "rider", "scheduled_for",
-                    "minutes_to_deliver", "rating", "rider_rating", "feedback"])
+                    "minutes_to_deliver", "rating", "rider_rating", "feedback", "source", "taken_by", "table",
+                    "receipt_checked_by"])
         m = self.menu
         for o in self.store.orders_between(start):
             t_ = R.local(o.created_at, self.cfg.tz_offset_hours)
@@ -1389,7 +1399,8 @@ class OpsMixin:
                    o.payment, "yes" if o.paid else "no", o.rider_name,
                    self.when_text(o.scheduled_for) if o.scheduled_for else "",
                    round((o.done_at - o.created_at) / 60) if o.done_at else "", o.rating or "",
-                   o.rider_rating or "", o.feedback]
+                   o.rider_rating or "", o.feedback, {"": "online"}.get(o.source, o.source), o.taken_by_name,
+                   o.table_no, o.receipt_ok_by]
             w.writerow([csv_safe(x) for x in row])
         return ("\ufeff" + out.getvalue()).encode("utf-8")  # the BOM makes Excel read Amharic names right
 

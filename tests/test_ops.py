@@ -350,8 +350,13 @@ async def test_code_near_message_and_cash_handover(tmp_path):
         # an admin can mark delivered without the code
         await place_delivery(api)
         o2 = bot.store.latest_order(CUSTOMER["id"])
-        for action in ("accept", "ready", "done"):
-            await api.ok("/api/staff/action", ADMIN, id=o2.id, action=action, eta=15)
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=15)
+        # ready needs a rider in the app: the cashier is asked, and picks one in the same step
+        r = await api.act(ADMIN, o2.id, "ready")
+        assert r.status_code == 409 and r.json()["need_rider"] is True
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="ready", rider=RIDER["id"])
+        assert bot.store.get_order(o2.id).rider_id == RIDER["id"]
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="done")
 
 
 # ---- reports, history, places, ratings ------------------------------------------------------

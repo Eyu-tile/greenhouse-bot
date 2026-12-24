@@ -35,8 +35,12 @@
 
   let M = null;                 // menu payload from /api/menu
   let items = {};               // id -> item
+  // "phone" or "table": an operator or waiter is putting an order in for a customer. They use the same
+  // menu and cart, with their own cart and form kept apart from their personal ones.
+  let take = "";
+  const BLANK_FORM = { fulfillment: "delivery", address: "", phone: "", notes: "", payment: "cash", lat: null, lon: null, promo: "", when: null, order_key: "" };
   let cart = load("gh_cart", {});
-  let form = Object.assign({ fulfillment: "delivery", address: "", phone: "", notes: "", payment: "cash", lat: null, lon: null, promo: "", when: null, order_key: "" }, load("gh_form", {}));
+  let form = Object.assign({}, BLANK_FORM, load("gh_form", {}));
   let view = "menu";
   let query = "";
   let sheetItem = null;
@@ -54,7 +58,25 @@
   let hiddenAt = 0, menuAt = 0;
 
   function load(k, d) { try { return JSON.parse(store.get(k)) || d; } catch (e) { return d; } }
-  function save() { store.set("gh_cart", JSON.stringify(cart)); store.set("gh_form", JSON.stringify(form)); }
+  function save() { store.set(take ? "gh_take_cart" : "gh_cart", JSON.stringify(cart)); store.set(take ? "gh_take_form" : "gh_form", JSON.stringify(form)); }
+  function startTake(kind) {
+    if (kind !== "phone" && kind !== "table") return;
+    take = kind;
+    cart = load("gh_take_cart", {});
+    form = Object.assign({}, BLANK_FORM, { name: "", table: "" }, load("gh_take_form", {}), { when: null, promo: "" });
+    if (kind === "table") form.fulfillment = "dinein";
+    else if (form.fulfillment === "dinein") form.fulfillment = "delivery";
+    if (form.payment !== "cash" && !/^tr:/.test(form.payment)) form.payment = "cash";
+    quote = null; quoteKey = ""; orderErr = null; query = "";
+    save(); go("menu");
+  }
+  function endTake(toStaff) {
+    take = "";
+    cart = load("gh_cart", {});
+    form = Object.assign({}, BLANK_FORM, load("gh_form", {}));
+    quote = null; quoteKey = ""; orderErr = null;
+    if (toStaff) go("staff");
+  }
 
   // ---------------- money + cart math ----------------
   function money(c) {
@@ -87,6 +109,7 @@
   function packLines() {
     const q = fresh();
     if (q && q.pack) return q.pack;
+    if (form.fulfillment === "dinein") return [];   // eaten here: no box, no foil
     const P = M.packaging || {};
     const n = { box: 0, foil: 0 };
     lines().forEach((l) => {
@@ -305,7 +328,7 @@
   // ---------------- price from the server: delivery by distance, promo, loyalty ----------------
   function quoteBody() {
     const d = form.fulfillment === "delivery";
-    return { cart, fulfillment: form.fulfillment, lat: d ? form.lat : null, lon: d ? form.lon : null, promo: form.promo };
+    return { cart, fulfillment: form.fulfillment, lat: d ? form.lat : null, lon: d ? form.lon : null, promo: take ? "" : form.promo };
   }
   async function refreshQuote() {
     if (!initData || !count()) { quote = null; return; }
@@ -313,7 +336,7 @@
     if (key === quoteKey && quote) return;
     const seq = ++quoteSeq;
     try {
-      const q = await api("/api/quote", body);
+      const q = await api(take ? "/api/staff/quote" : "/api/quote", body);
       if (seq !== quoteSeq) return;
       quote = q; quoteKey = key;
     } catch (e) {
@@ -368,9 +391,13 @@
   // ---------------- render: menu ----------------
   function topBar() {
     const r = M.restaurant;
+    if (take) return '<div class="top take-top"><div class="brand"><img src="/assets/logo-192.webp" alt="">' + (take === "table" ? "🍽 TABLE ORDER" : "📞 PHONE ORDER") + "</div>" +
+      '<div class="top-r"><button class="cart-pill" data-go="cart" aria-label="' + T("cart_aria") + '">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button>" +
+      '<button class="staff-pill" data-endtake="1">✕ Stop</button></div></div>' +
+      '<div class="take-hint">' + (take === "table" ? "Tap the dishes the table asks for, then the bag to send it to the cashier." : "Tap the dishes the caller asks for, then the bag for their details.") + "</div>";
     return '<div class="top"><div class="brand"><img src="/assets/logo-192.webp" alt="">' + esc(r.name) + '</div>' +
       '<div class="top-r"><button class="lang-pill" data-langs="1" aria-label="' + T("language") + '">' + esc(I.SHORT[lang]) + "</button>" +
-      (me.role ? '<button class="staff-pill" data-go="staff">' + (me.role === "rider" ? "🛵" : me.role === "kitchen" ? "🍳" : "📋") + " " + T("staff") + "</button>" : "") +
+      (me.role ? '<button class="staff-pill" data-go="staff">' + ({ rider: "🛵", kitchen: "🍳", operator: "📞", waiter: "🍽" }[me.role] || "📋") + " " + T("staff") + "</button>" : "") +
       (initData ? '<button class="cart-pill hist-pill" data-go="history" aria-label="' + T("history") + '">' + ICON_CLOCK + "</button>" : "") +
       '<button class="cart-pill" data-go="cart" aria-label="' + T("cart_aria") + '">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button></div></div>";
   }
@@ -405,7 +432,7 @@
         '<div class="grid">' + its.map(tile).join("") + "</div></section>";
     }).join("");
     const r = M.restaurant;
-    $("#app").innerHTML = topBar() + closedBanner() + liveStrip() + loyaltyCard() + hero(best) + buildCard() +
+    $("#app").innerHTML = topBar() + (take ? (me.open ? "" : '<div class="closed">The shop is closed: orders can\'t go in right now.</div>') : closedBanner() + liveStrip() + loyaltyCard()) + hero(best) + buildCard() +
       '<label class="search">' + ICON_SEARCH + '<input id="q" placeholder="' + T("search_ph") + '" aria-label="' + T("search_ph") + '" value="' + esc(query) + '" autocomplete="off"></label>' +
       '<nav class="chips" id="chips">' + M.categories.map((c) => '<button class="chip" data-cat="' + esc(c.id) + '">' + esc(c.emoji) + " " + esc(c.name) + "</button>").join("") + "</nav>" +
       sections + '<div class="empty" id="no-match" hidden></div>' +
@@ -511,7 +538,7 @@
     const sig = JSON.stringify(live);
     const changed = sig !== liveSig; liveSig = sig;
     if (view === "track") { if (changed || trackSig !== sig) renderTrack(); }
-    else if (view === "menu" && changed) {
+    else if (view === "menu" && changed && !take) {
       const old = $(".live"), fresh_ = liveStrip();
       if (old) old.outerHTML = fresh_ || "";
       else if (fresh_) { const notes = document.querySelectorAll("#app > .closed"); const top = notes[notes.length - 1] || $(".top"); top && top.insertAdjacentHTML("afterend", fresh_); }
@@ -849,6 +876,10 @@
     const q = fresh();
     const restricted = form.when || (discount() && !(q && q.promo === "LOYALTY"));   // the loyalty reward works with card too
     if (M.payments.cash) pays.push({ id: "cash", ic: "💵", t: t("cash"), s: form.fulfillment === "delivery" ? t("cash_rider") : t("cash_pickup") });
+    if (take) {   // a phone order: cash, or a transfer the caller sends us a screenshot of
+      M.payments.transfers.forEach((a) => pays.push({ id: "tr:" + a.index, ic: "📱", t: a.name, s: "The caller sends the screenshot: add it on the order" }));
+      return pays;
+    }
     if (M.payments.chapa) pays.push({ id: "chapa", ic: "⚡", t: t("chapa"), s: t("chapa_s") });
     M.payments.transfers.forEach((a) => pays.push({ id: "tr:" + a.index, ic: a.kind === "telebirr" || /birr|pesa|wallet|tele/i.test(a.name) ? "📱" : "🏦", t: a.name, s: t("transfer_to", { acc: a.account }) }));
     if (M.payments.card && !restricted) pays.push({ id: "card", ic: "💳", t: t("card"), s: t("card_s") });
@@ -896,7 +927,7 @@
     const q = fresh();
     const pay = payments().find((p) => p.id === form.payment);
     return { lines: lines().map((l) => ({ name: l.r.name, qty: l.qty, total: l.r.price * l.qty })), subtotal: subtotal(), pack: packLines(),
-      delivery: form.fulfillment === "delivery", fee: fee(), km: q && q.km != null ? q.km : null, discount: discount(), total: total(),
+      delivery: form.fulfillment === "delivery", dinein: form.fulfillment === "dinein", fee: fee(), km: q && q.km != null ? q.km : null, discount: discount(), total: total(),
       when: form.when || null, pay: pay ? pay.ic + " " + pay.t : "" };
   }
   // every dish, each box and foil, delivery, discount, the total, and how it's paid
@@ -905,8 +936,8 @@
     const sub = b.subtotal != null ? b.subtotal : (b.lines || []).reduce((a, l) => a + l.total, 0);
     return "<h3>" + T("bill_h") + "</h3>" + (b.lines || []).map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.name) + "</span><span>" + money(l.total) + "</span></div>").join("") +
       '<div class="sum sub"><span>' + T("subtotal") + "</span><span>" + money(sub) + "</span></div>" + packRows(b.pack) +
-      '<div class="sum"><span>' + (b.delivery ? T("delivery_l") : T("pickup_l")) + km + "</span>" +
-      (b.fee ? "<span>" + money(b.fee) + "</span>" : '<span class="free">' + T("free") + "</span>") + "</div>" +
+      (b.dinein ? "" : '<div class="sum"><span>' + (b.delivery ? T("delivery_l") : T("pickup_l")) + km + "</span>" +
+      (b.fee ? "<span>" + money(b.fee) + "</span>" : '<span class="free">' + T("free") + "</span>") + "</div>") +
       (b.discount ? '<div class="sum disc"><span>' + T("discount") + "</span><span>−" + money(b.discount) + "</span></div>" : "") +
       (b.when ? '<div class="sum"><span>🕒 ' + T("sched_line", { when: whenText(b.when) }) + "</span><span></span></div>" : "") +
       '<div class="sum total"><span>' + T("total") + "</span><b>" + money(b.total) + "</b></div>" +
@@ -940,7 +971,78 @@
     const dl = $('[data-ful="delivery"] small');
     if (dl && fresh() && form.fulfillment === "delivery") dl.textContent = fee() ? money(fee()) : t("free");
   }
+  function cartLinesHtml(ls) {
+    return '<div class="card"><h3>' + (count() === 1 ? T("item") : T("items", { n: count() })) + "</h3>" + ls.map((l) =>
+      '<div class="line' + (l.r.item.sold_out ? " gone" : "") + '"><div class="th">' + img(l.r.item) + '</div><div class="t"><b>' + esc(l.r.name) + "</b>" + (l.r.item.sold_out ? '<span class="out">' + T("sold_out_remove") + "</span>" : '<span class="price">' + money(l.r.price * l.qty) + "</span>") +
+      '</div><div class="stepper"><button data-line="' + esc(l.key) + '" data-n="-1" aria-label="' + T("less") + '">−</button><span>' + l.qty + '</span><button data-line="' + esc(l.key) + '" data-n="1" aria-label="' + T("more") + '">+</button></div></div>').join("") + "</div>";
+  }
+  // the operator's or waiter's checkout: who it's for, not the team member's own details
+  function renderTakeCart() {
+    view = "cart";
+    const ls = lines();
+    const head = pageHead(take === "table" ? "Table order" : "Phone order");
+    if (!ls.length) {
+      $("#app").innerHTML = head + '<div class="empty" style="padding-top:80px">No dishes yet.<br><br><button class="btn" data-go="menu">' + T("see_menu") + " <i>→</i></button></div></div>";
+      return;
+    }
+    const f = form.fulfillment;
+    let who;
+    if (take === "table") {
+      who = '<div class="card"><h3>Table</h3><input class="field" id="t-table" inputmode="numeric" maxlength="12" placeholder="Table number" value="' + esc(form.table || "") + '">' +
+        '<input class="field" id="t-name" style="margin-top:8px" maxlength="60" placeholder="Guest name (optional)" value="' + esc(form.name || "") + '">' +
+        '<p class="hint" style="margin:8px 0 0">Eaten here: no box or foil. The guest pays at the counter.</p></div>';
+    } else {
+      const delFee = f === "delivery" ? fee() : baseFee();
+      who = '<div class="card"><h3>The caller</h3><input class="field" id="t-name" maxlength="60" placeholder="Name" value="' + esc(form.name || "") + '">' +
+        '<input class="field" id="phone" inputmode="tel" style="margin-top:8px" placeholder="Phone number (needed)" value="' + esc(form.phone) + '"></div>' +
+        '<div class="card"><h3>' + T("how_h") + '</h3><div class="seg" style="margin-top:0"><button data-ful="delivery" class="' + (f === "delivery" ? "on" : "") + '">' + T("delivery_opt") + "<small>" +
+        (delFee ? money(delFee) : T("free")) + '</small></button><button data-ful="pickup" class="' + (f === "pickup" ? "on" : "") + '">' + T("pickup_opt") + "<small>" + esc(M.restaurant.address || t("at_shop")) + "</small></button></div>" +
+        (f === "delivery" ? pinCard() + '<textarea class="field" id="address" rows="2" style="margin-top:8px" placeholder="Address and landmarks the caller gives">' + esc(form.address) + "</textarea>" : "") + "</div>";
+    }
+    const pays = payments();
+    if (!pays.some((p) => p.id === form.payment)) form.payment = pays[0] ? pays[0].id : "";
+    $("#app").innerHTML = head + cartLinesHtml(ls) + who +
+      '<div class="card"><h3>' + T("notes_h") + '</h3><textarea class="field" id="notes" rows="2" placeholder="' + T("notes_ph") + '">' + esc(form.notes) + "</textarea></div>" +
+      (take === "phone" ? '<div class="card"><h3>' + T("payment_h") + "</h3>" + pays.map((p) => '<button class="pay' + (p.id === form.payment ? " on" : "") + '" data-pay="' + p.id + '"><span class="ic">' + p.ic +
+        '</span><span class="t"><b>' + esc(p.t) + "</b><small>" + esc(p.s) + '</small></span><span class="dot"></span></button>').join("") + "</div>" : "") +
+      '<div class="card" id="sum-card"></div><div class="err" id="err" hidden></div>' +
+      '<div class="dock"><button class="btn block" id="place"></button></div></div>';
+    [["notes", "notes"], ["address", "address"], ["phone", "phone"], ["t-name", "name"], ["t-table", "table"]].forEach(([id, k]) => {
+      const el = $("#" + id); if (el) el.addEventListener("input", () => { form[k] = el.value; save(); });
+    });
+    save(); cartBits(); refreshQuote();
+  }
+  async function placeTake() {
+    if (placing) return;
+    orderErr = null;
+    const fail = (m) => { showOrderErr(m); const err = $("#err"); if (err) err.scrollIntoView({ behavior: "smooth", block: "center" }); haptic("heavy"); };
+    if (take === "table" && !String(form.table || "").trim()) return fail("Enter the table number.");
+    if (take === "phone") {
+      if (form.phone.replace(/\D/g, "").length < 9) return fail("Enter the caller's phone number.");
+      if (form.fulfillment === "delivery" && !form.address.trim() && form.lat == null) return fail("Write where it goes, or pin it on the map.");
+    }
+    placing = true; cartBits();
+    const body = { kind: take, cart, fulfillment: form.fulfillment, name: form.name || "", phone: form.phone, address: form.address,
+      lat: form.lat, lon: form.lon, notes: form.notes, payment: form.payment, table: form.table || "", order_key: orderKey() };
+    let r;
+    try { r = await api("/api/staff/order", body); }
+    catch (e) {
+      placing = false;
+      if (!(e.net || e.status >= 500)) dropKey();   // refused: nothing was made, the next try is a new order
+      quoteKey = "";
+      renderCart(); fail(e.message);
+      return;
+    }
+    placing = false;
+    haptic("ok");
+    toast("✅ " + r.order.code + " sent to the cashier");
+    const keep = { fulfillment: form.fulfillment, payment: form.payment };
+    cart = {}; form = Object.assign({}, BLANK_FORM, { name: "", table: "" }, keep);
+    quote = null; quoteKey = ""; save();
+    endTake(true);
+  }
   function renderCart() {
+    if (take) return renderTakeCart();
     view = "cart";
     const ls = lines();
     if (!ls.length) {
@@ -1064,6 +1166,7 @@
     return o;
   }
   async function placeOrder() {
+    if (take) return placeTake();
     if (placing) return;
     orderErr = null;
     const fail = (m) => { showOrderErr(m); const err = $("#err"); if (err) err.scrollIntoView({ behavior: "smooth", block: "center" }); haptic("heavy"); };
@@ -1404,7 +1507,7 @@
   }
   function go(v) {
     // a newer app is out: load it when moving to a screen with nothing typed in it (the cart is kept)
-    if (stale && ["menu", "track", "history"].includes(v) && !placing) { stale = false; location.reload(); return; }
+    if (stale && ["menu", "track", "history"].includes(v) && !placing && !take) { stale = false; location.reload(); return; }
     if (v === "staff" && !window.GHStaff) {
       $("#app").innerHTML = '<div class="empty" style="padding-top:120px">' + T("loading") + "</div>";
       view = "staff";
@@ -1416,6 +1519,7 @@
     if (v !== "chapa") { clearInterval(payTimer); payTimer = null; }
     if (was === "track" && v !== "track") { dropMaps(""); trackSig = ""; }
     if (window.GHStaff) window.GHStaff.stop();
+    if (v === "staff" && take) endTake(false);   // back to the dashboard: their own cart again
     if (v === "staff" && window.GHStaff) { stopLive(); window.GHStaff.open(me.role); syncBack(); return; }
     if (v === "track") { renderTrack(); kickLive(); }
     else if (v === "cart") renderCart();
@@ -1455,7 +1559,8 @@
       add(it.id, 1); refreshMenuBits(); toast(t("added", { name: it.name }));
       return;
     }
-    if (d.go) return go(d.go);
+    if (d.go) return go(d.go === "menu" && take && view === "menu" ? "staff" : d.go);
+    if (d.endtake) return go("staff");
     if (d.annopen) return showAnnouncement(null, "again");
     if (d.annclose) return closeAnnouncement();
     if (d.anngo !== undefined) {
@@ -1636,7 +1741,7 @@
     if (offline) retryMenu();
     // the team (owner, admins, kitchen, riders) open straight into their own dashboard; 🍔 still reaches
     // the menu. The role is remembered so the menu doesn't flash first.
-    const crew = (r) => r === "rider" || r === "kitchen" || r === "admin" || r === "owner";
+    const crew = (r) => ["rider", "kitchen", "admin", "owner", "operator", "waiter"].includes(r);
     // which screen to open: the bot's buttons add #track, #rider…; Telegram adds its own data after it
     // (#track&tgWebAppData=…), and a t.me/<bot>?startapp=track link passes it as the start parameter
     const route = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || location.hash.slice(1).split("&")[0];
@@ -1685,6 +1790,7 @@
     closeSheet: () => { closeSheet(); },
     lang: () => lang, ver: VER, count, view: () => view, isOpen: () => me.open || laterOnly(), icons: { bag: ICON_BAG },
     addToCart: (key, n) => add(key, n),
+    startTake, prepFile,
     refreshMenu: async () => { setMenu(await api("/api/menu")); cacheMenu(M); offline = false; } };
   start();
 })();

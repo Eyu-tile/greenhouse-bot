@@ -41,19 +41,25 @@ from i18n_extra import t
 log = logging.getLogger("greenhouse-bot")
 
 OWNER, ADMIN, KITCHEN, RIDER = "owner", "admin", "kitchen", "rider"
-ROLES = (OWNER, ADMIN, KITCHEN, RIDER)
-ROLE_LABEL = {OWNER: "Owner", ADMIN: "Cashier", KITCHEN: "Kitchen", RIDER: "Rider"}   # "admin" is the cashier's stored role name
+OPERATOR, WAITER = "operator", "waiter"
+ROLES = (OWNER, ADMIN, OPERATOR, WAITER, KITCHEN, RIDER)
+ROLE_LABEL = {OWNER: "Owner", ADMIN: "Cashier", OPERATOR: "Operator", WAITER: "Waiter", KITCHEN: "Kitchen",
+              RIDER: "Rider"}   # "admin" is the cashier's stored role name
 MANAGERS = (OWNER, ADMIN)
+CHECKERS = (*MANAGERS, OPERATOR)          # may check a transfer receipt
+TAKERS = {OPERATOR: "operator", WAITER: "waiter"}   # who puts orders in for customers, and what it's called
+SOURCE_LABEL = {"": "Online", "operator": "Operator", "waiter": "Waiter"}
 
 # action -> (statuses it can start from, new status or None to keep it, roles allowed)
 ACTIONS = {
     "accept": ({db.NEW}, db.ACCEPTED, MANAGERS),
-    "reject": ({db.NEW, db.ACCEPTED}, db.REJECTED, MANAGERS),
+    "receipt_ok": ({db.NEW, db.ACCEPTED}, None, CHECKERS),   # the transfer receipt is good: marks it paid
+    "reject": ({db.NEW, db.ACCEPTED}, db.REJECTED, CHECKERS),   # an operator only for a bad receipt
     "ready": ({db.ACCEPTED}, db.READY, (*MANAGERS, KITCHEN)),
     "assign": ({db.NEW, db.ACCEPTED, db.READY}, None, MANAGERS),
     "take": ({db.ACCEPTED, db.READY}, None, (RIDER,)),
     "out": ({db.READY}, db.OUT_FOR_DELIVERY, (*MANAGERS, RIDER)),
-    "done": ({db.READY, db.OUT_FOR_DELIVERY}, db.DELIVERED, (*MANAGERS, RIDER)),
+    "done": ({db.READY, db.OUT_FOR_DELIVERY}, db.DELIVERED, (*MANAGERS, RIDER, WAITER)),   # a waiter: served
     "cancel": ({db.NEW}, db.CANCELLED, ("customer",)),
 }
 # the old staff-group button names
@@ -108,6 +114,16 @@ def order_lines(menu, o: Order, base=None) -> list[tuple[str, str, int, int]]:
     return out
 
 
+def source_line(o: Order) -> str:
+    """Who put an order in, for the team: a phone order by the operator, a table order by the waiter."""
+    who = escape(o.taken_by_name or SOURCE_LABEL.get(o.source, ""))
+    if o.source == "operator":
+        return f"📞 Phone order · taken by {who} (Operator)"
+    if o.source == "waiter":
+        return f"🍽 Table {escape(o.table_no)} · taken by {who} (Waiter)"
+    return "📱 Online order"
+
+
 def area_of(address: str) -> str:
     """Just the neighbourhood of an address (the first part), for riders who haven't taken the job."""
     first = re.split(r"[,·\n]", address or "")[0]
@@ -152,6 +168,10 @@ def ride_minutes(km: float) -> int:
 
 class ActionError(ValueError):
     """A staff action that can't be done; the message is shown to the staff member."""
+
+
+class NeedRider(ActionError):
+    """A delivery marked ready with no rider: the app asks who takes it."""
 
 
 class StaffMixin:
@@ -315,7 +335,24 @@ class StaffMixin:
                 raise ActionError(t(lang, "cant_cancel", phone=self.menu.restaurant.phone))
             raise ActionError(f"Order {o.code} is already {screens.STATUS_LABEL[o.status].lower()}.")
         if action in ("assign", "take", "out") and not o.is_delivery:
-            raise ActionError("That's a pickup order.")
+            raise ActionError("That's a pickup order." if not o.is_dinein else "That's a table order.")
+        transfer = o.payment.startswith("transfer")
+        if action == "receipt_ok":
+            if not transfer:
+                raise ActionError("This order isn't paid by transfer.")
+            if o.paid:
+                raise ActionError(f"The receipt for {o.code} was already checked"
+                                  + (f" by {o.receipt_ok_by}." if o.receipt_ok_by else "."))
+            if not o.receipt_file:
+                raise ActionError("There's no receipt on this order yet.")
+        if action == "reject" and role == OPERATOR and (not transfer or o.paid or o.status != db.NEW):
+            raise ActionError("Operators reject only orders whose receipt is wrong. Ask the cashier.")
+        if action == "done" and role == WAITER and not (o.is_dinein and o.source == "waiter"):
+            raise ActionError("Waiters only mark table orders as served.")
+        # in the app the cashier must say who delivers it (a chat button has no list to pick from)
+        if action == "ready" and o.is_delivery and not o.rider_id and role in MANAGERS and rider_id is None \
+                and not from_chat:
+            raise NeedRider(f"Choose who delivers {o.code} before marking it ready.")
         if (action == "accept" and from_chat and o.receipt_file == db.APP_RECEIPT and not o.paid
                 and o.payment.startswith("transfer")):
             # accepting marks it paid: only on the board, where the receipt is shown
@@ -330,12 +367,20 @@ class StaffMixin:
         if action == "accept":
             fields["eta_min"] = eta if eta and 0 < eta <= 240 else self.menu.restaurant.prep_times[0]
             fields["accepted_at"] = now
-            if o.payment.startswith("transfer"):
+            if transfer and not o.paid:
                 fields["paid"] = 1  # accepting a transfer order means the receipt was checked
+                fields["receipt_ok_by"] = actor.get("name") or ROLE_LABEL.get(role, "")
+        elif action == "receipt_ok":
+            fields.update(paid=1, receipt_ok_by=actor.get("name") or ROLE_LABEL.get(role, ""))
         elif action == "reject":
             fields["reject_reason"] = clean_reject_reason(reason)
         elif action == "ready":
             fields["ready_at"] = now
+            if o.is_delivery and not o.rider_id and rider_id is not None:   # ready, and who takes it
+                member = self.store.staff_member(rider_id)
+                if not member or member["role"] != RIDER:
+                    raise ActionError("That person isn't a rider.")
+                fields.update(rider_id=rider_id, rider_name=member["name"] or "Rider")
         elif action == "out":
             fields["out_at"] = now
         elif action == "done":
@@ -375,7 +420,7 @@ class StaffMixin:
         # the change is saved: from here on, one message failing must not stop the others
         # people first (the customer, the team), each order's messages in order; the group log on its own
         # line, since Telegram lets a bot post only 20 messages a minute into a group
-        steps = [("customer update", self.notify_customer(ctx, o))] if new_status else []
+        steps = [("customer update", self.notify_customer(ctx, o))] if new_status and o.has_chat else []
         steps.append(("team messages", self.notify_team(ctx, o, action, actor, previous_rider)))
         await self.later(("chat", o.id), *steps)
         await self.later_card(ctx, o)
@@ -474,9 +519,11 @@ class StaffMixin:
         if len(items) > 1500:
             items = items[:1500] + "…"
         address = area_of(o.address) if area_only else o.address
-        where = f"🛵 {escape(address)}" if o.is_delivery else "🏃 Pickup"
+        where = (f"🛵 {escape(address)}" if o.is_delivery else
+                 f"🍽 Table {escape(o.table_no)}" if o.is_dinein else "🏃 Pickup")
         notes = f"\n🔴 <b>{escape(o.notes.upper())}</b>" if o.notes else ""
-        return f"<b>{o.code}</b> · {self.menu.money(o.total)}\n{items}{notes}\n{where}"
+        by = f"\n{source_line(o)}" if o.source else ""
+        return f"<b>{o.code}</b> · {self.menu.money(o.total)}\n{items}{notes}\n{where}{by}"
 
     def rider_job_buttons(self, o: Order) -> Kb:
         rows = [[Btn("🛵 Take this delivery", callback_data=f"r:take:{o.id}")]]
@@ -499,10 +546,20 @@ class StaffMixin:
         if app:
             rows += app.inline_keyboard
         await self.dm(ctx, managers, f"🔔 <b>New order</b> {self._brief(o)}\n{pay}", Kb(rows))
+        if check_receipt and o.receipt_file:   # the operators check every receipt
+            await self._quietly(self.dm(ctx, self.ids_with_role(OPERATOR), f"🧾 <b>Check the receipt</b> for "
+                                        f"{o.code} · {self.menu.money(o.total)} ({escape(o.payment.partition(':')[2] or 'transfer')})",
+                                        self.staff_app_button("🧾 Check the receipt"), skip=o.taken_by), "receipt check")
 
     async def notify_team(self, ctx, o: Order, action: str, actor: dict, previous_rider: int | None) -> None:
         me = actor.get("id")
         jobs = self.staff_app_button("📋 Open my jobs")
+        await self._quietly(self._tell_taker(ctx, o, action, me), "taker update")
+        if action == "receipt_ok":
+            await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🧾✅ {escape(actor.get('name') or 'The operator')} "
+                          f"checked the receipt for <b>{o.code}</b> ({self.menu.money(o.total)}). "
+                          + ("You can accept it now." if o.status == db.NEW else ""), self.staff_app_button(), skip=me)
+            return
         if action == "accept":
             later = self.waiting_to_cook(o)
             when = f"for <b>{self.when_text(o.scheduled_for)}</b>" if later else f"ready in {o.eta_min} min"
@@ -518,6 +575,9 @@ class StaffMixin:
                               jobs, skip=me)
             else:
                 await self.offer_job(ctx, o, "🍔 <b>Ready, no rider yet!</b>", skip=me)
+        elif action == "ready" and o.is_dinein:
+            await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🍽 <b>{o.code}</b> for table {escape(o.table_no)} "
+                          "is ready to serve.", skip=me)
         elif action == "ready":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🍔 <b>{o.code}</b> is ready for pickup.", skip=me)
         if action == "out" and o.rider_id:
@@ -544,6 +604,24 @@ class StaffMixin:
                                                          "Please don't pick it up.", skip=me)
                     if o.status in (db.ACCEPTED, db.READY) and not self.waiting_to_cook(o):
                         await self.offer_job(ctx, o, "🛵 <b>Delivery needs a rider</b>", skip=previous_rider)
+
+    async def _tell_taker(self, ctx, o: Order, action: str, me: int | None) -> None:
+        """The operator or waiter who took an order hears when it's ready or turned down."""
+        if not o.taken_by or o.taken_by == me:
+            return
+        if action == "ready":
+            text = (f"🍽 <b>{o.code}</b> for table {escape(o.table_no)} is ready. Please serve it." if o.is_dinein else
+                    f"🍔 <b>{o.code}</b> ({escape(o.customer_name)}) is ready"
+                    + (", the rider is on it." if o.is_delivery else " for pickup."))
+        elif action == "reject":
+            why = reject_reason_text(o.reject_reason)
+            text = (f"❌ <b>{o.code}</b> ({escape(o.customer_name)}) was rejected"
+                    + (f": {escape(why)}" if why else ".") + " Please tell the customer.")
+        elif action == "receipt_ok" and o.source == "operator":
+            return
+        else:
+            return
+        await self.dm(ctx, [o.taken_by], text, self.staff_app_button("📋 Open my orders"))
 
     async def _tell_stop(self, ctx, o: Order, action: str, me: int | None) -> None:
         """A rejected or cancelled order: stop the kitchen and the rider; a paid one needs a refund."""
@@ -715,6 +793,10 @@ class StaffMixin:
         return f"https://t.me/{self.app.bot.username}?startapp=join-{code}"
 
     JOBS = {ADMIN: "You'll get every new order here. Run the orders from the app: accept, assign riders, check receipts.",
+            OPERATOR: "You take orders on the phone: open the app, add the dishes, enter the caller's details and "
+                      "send it to the cashier. You also check the payment receipts of every order.",
+            WAITER: "You take orders at the tables: open the app, pick the table, add the dishes and send it. "
+                    "You'll hear here when it's ready to serve.",
             KITCHEN: "Accepted orders come to you as tickets. Tap Ready when the food is done.",
             RIDER: "Deliveries come to you here. Tap “Take” to grab one, then mark it picked up and delivered.",
             OWNER: "You can run everything from the app."}
@@ -808,6 +890,7 @@ class StaffMixin:
             "accepted": o.accepted_at, "ready": o.ready_at, "out": o.out_at, "done": o.done_at,
             "rider_id": o.rider_id, "rider_name": o.rider_name, "rating": o.rating,
             "scheduled_for": o.scheduled_for, "later": self.waiting_to_cook(o), "cook_at": cook_at,
+            "source": o.source, "taken_by": o.taken_by, "taken_by_name": o.taken_by_name, "table": o.table_no,
         }
         if role == KITCHEN:
             return out
@@ -823,7 +906,7 @@ class StaffMixin:
                    total=o.total, delivery_fee=o.delivery_fee, pack=o.pack, payment=o.payment, paid=o.paid,
                    has_receipt=bool(o.receipt_file), receipt_note=self._receipt_note(o), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
                    rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked,
-                   reject_reason=reject_reason_text(o.reject_reason))
+                   reject_reason=reject_reason_text(o.reject_reason), receipt_ok_by=o.receipt_ok_by)
         if role in MANAGERS:
             out["drop_code"] = o.drop_code
         return out
@@ -844,6 +927,13 @@ class StaffMixin:
             orders = [o for o in orders if o.is_delivery and (
                 o.rider_id == user_id or (on_duty and o.rider_id is None and o.status in (db.ACCEPTED, db.READY)
                                           and not self.waiting_to_cook(o, now)))]
+        elif role == OPERATOR:
+            # every receipt still to check (whoever placed the order), and the phone orders taken today
+            orders = [o for o in orders if (o.status == db.NEW and o.payment.startswith("transfer") and not o.paid)
+                      or (o.source == "operator" and (o.created_at >= since or o.status in db.ACTIVE_STATUSES))]
+        elif role == WAITER:
+            # the tables: every dine-in order still open, and today's
+            orders = [o for o in orders if o.source == "waiter" and (o.created_at >= since or o.status in db.ACTIVE_STATUSES)]
         elif role == KITCHEN:
             # coming in (not accepted yet: a heads-up, no button), to cook, ready, and the last hour's
             later = [o for o in orders if o.status in (db.NEW, db.ACCEPTED) and self.waiting_to_cook(o, now)]
@@ -865,6 +955,14 @@ class StaffMixin:
             data["sold_out"] = sorted(self.sold_out)
             data["applications"] = len(self.store.applications("pending"))
             data["open_info"] = self.open_info()
+        if role in (OPERATOR, WAITER):
+            mine = [o for o in today if o.taken_by == user_id and o.status not in (db.REJECTED, db.CANCELLED)]
+            data["stats"] = {"taken": len(mine), "sales": sum(o.total for o in mine),
+                             "to_check": sum(1 for o in orders if o.status == db.NEW and o.payment.startswith("transfer")
+                                             and not o.paid and o.receipt_file)}
+            data["payments"] = [{"id": f"tr:{n}", "name": a["name"]}
+                                for n, a in enumerate(self.menu.restaurant.active_transfer_accounts)]
+            data["cash"] = bool(self.menu.restaurant.cash)
         if role == KITCHEN:
             cooked = [o for o in today if o.ready_at and o.accepted_at and o.ready_at >= o.accepted_at]
             minutes = sorted((o.ready_at - o.accepted_at) / 60 for o in cooked)
@@ -920,7 +1018,7 @@ class StaffMixin:
                              "username": m.get("username") or "", "phone": m.get("phone") or "",
                              "fixed": m["user_id"] in self.cfg.owner_ids, "on_duty": bool(m.get("on_duty", 1)),
                              "vehicle": m.get("vehicle") or "", "plate": m.get("plate") or ""} for m in self.team()],
-                "can_invite": [ADMIN, KITCHEN, RIDER] if viewer_role == OWNER else [],
+                "can_invite": [ADMIN, OPERATOR, WAITER, KITCHEN, RIDER] if viewer_role == OWNER else [],
                 **self.team_extra()}
 
     def customer_orders(self, user_id: int) -> list[dict]:

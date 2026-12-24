@@ -326,6 +326,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
     async def send(self, ctx: Ctx, chat_id: int, text: str, kb=None) -> Message | None:
         """Send a message. Never raises (callers often run right after an order is saved): flood control and
         network hiccups are retried once, then the failure is logged and None returned."""
+        if not chat_id:   # an order taken by phone or at a table: the customer has no chat with us
+            return None
         try:
             return await tg_retry(ctx.bot.send_message, chat_id, text, reply_markup=kb)
         except ChatMigrated as e:  # the group became a supergroup and has a new id
@@ -937,6 +939,95 @@ class RestaurantBot(StaffMixin, OpsMixin):
                                     order_key=order_key, items=self.menu.snapshot(s.cart), pack=q.get("pack"))
         return self.pin_order(o)
 
+    async def place_staff_order(self, actor: dict, data: dict) -> Order:
+        """An order an operator took on the phone, or a waiter at a table. It goes to the cashier like any
+        other, marked with who took it. Raises ValueError with a message for the team member."""
+        from staff import OPERATOR, OWNER, TAKERS, WAITER
+        m = self.menu
+        data = data if isinstance(data, dict) else {}
+        role = actor["role"]
+        kind = data.get("kind") if role == OWNER else ("table" if role == WAITER else "phone")
+        if kind not in ("phone", "table") or role not in (OWNER, OPERATOR, WAITER):
+            raise ValueError("This isn't part of your job here.")
+        source = TAKERS[WAITER] if kind == "table" else TAKERS[OPERATOR]
+        raw_key = data.get("order_key")
+        order_key = str(raw_key).strip()[:64] if isinstance(raw_key, (str, int)) and str(raw_key).strip() else None
+        if order_key:   # sent again after a timeout: the same order
+            old = self.store.order_by_key(0, order_key)
+            if old:
+                return old
+        cart = self._app_cart(data.get("cart"), "en")
+        if not self.shop_open or not self.accepting():
+            raise ValueError("The shop is closed right now, so no orders can go in.")
+        gone = self.unavailable_lines(cart)
+        if gone:
+            raise ValueError("Sold out: " + ", ".join(gone) + ". Take it off the order.")
+        name = re.sub(r"\s+", " ", str(data.get("name") or "")).strip()[:60]
+        phone = str(data.get("phone") or "").strip()[:30]
+        notes = str(data.get("notes") or "").strip()[:300]
+        address, pin, table = "", None, ""
+        if kind == "table":
+            fulfillment = db.DINEIN
+            table = re.sub(r"\s+", " ", str(data.get("table") or "")).strip()[:12]
+            if not table:
+                raise ValueError("Which table? Enter the table number.")
+            name = name or f"Table {table}"
+            method = "cash"   # paid at the counter
+        else:
+            fulfillment = data.get("fulfillment")
+            if fulfillment not in ("delivery", "pickup"):
+                raise ValueError("Delivery or pickup?")
+            if len(re.sub(r"\D", "", phone)) < 9:
+                raise ValueError("Enter the caller's phone number, so the rider and cashier can call them.")
+            if fulfillment == "delivery":
+                address = str(data.get("address") or "").strip()[:300]
+                pin = valid_point(data.get("lat"), data.get("lon"))
+                if not address and not pin:
+                    raise ValueError("Where should it go? Write the address (or pin it on the map).")
+                if pin:
+                    address = (address or "Pinned on the map") + f" · 📍 https://maps.google.com/?q={pin[0]:.6f},{pin[1]:.6f}"
+            name = name or "Phone customer"
+            method = str(data.get("payment") or "cash")
+            accounts = m.restaurant.active_transfer_accounts
+            n = _to_int(method[3:], -1) if method.startswith("tr:") else -1
+            if method == "cash":
+                if not m.restaurant.cash:
+                    raise ValueError("Cash isn't switched on: choose a transfer account.")
+            elif not 0 <= n < len(accounts):
+                raise ValueError("Choose how the customer pays.")
+            else:
+                method = f"transfer:{accounts[n]['name']}"
+        q = self.quote(cart, fulfillment, pin, None, "", lang="en")
+        if q["error"]:
+            raise ValueError(q["error"])
+        s = Session(user_id=0, chat_id=0, name=name, cart=cart, notes=notes, fulfillment=fulfillment,
+                    address=address, phone=phone)
+        o = self.store.create_order(s, m.restaurant.order_prefix, q["subtotal"], q["fee"], method, False,
+                                    discount=0, order_key=order_key, items=m.snapshot(cart), pack=q.get("pack"),
+                                    source=source, taken_by=actor["id"], taken_by_name=actor.get("name") or "",
+                                    table_no=table)
+        o = self.pin_order(o)
+        log.info("%s order %s taken by %s", source, o.code, actor["id"])
+        await self.later(("group", o.id), ("kitchen ticket", self.post_to_kitchen(self.ctx, o)))
+        return o
+
+    async def attach_receipt(self, actor: dict, order_id: int, data: bytes, kind: str, check: str = "",
+                             fp: str = "") -> Order:
+        """The operator adds the payment screenshot a phone customer sent them."""
+        o = self.store.get_order(order_id)
+        if not o or o.source != "operator" or not o.payment.startswith("transfer"):
+            raise ValueError("You can add a receipt only to a phone order paid by transfer.")
+        if o.paid or o.status not in (db.NEW, db.ACCEPTED):
+            raise ValueError(f"{o.code} doesn't need a receipt any more.")
+        self.store.save_receipt(o.id, kind, data, fp)
+        o = self.store.update_order(o.id, receipt_file=db.APP_RECEIPT, receipt_check=check or "")
+        self._order_changed(None)
+        await self.later(("group", o.id), ("receipt alert", self._quietly(self.dm(
+            self.ctx, self.ids_with_role("operator", "owner", "admin"),
+            f"🧾 A receipt was added to <b>{o.code}</b> ({self.menu.money(o.total)}). Please check it.",
+            self.staff_app_button("🧾 Check the receipt"), skip=actor["id"]), "receipt alert")))
+        return o
+
     def _placed(self, o: Order) -> dict:
         """What the app shows once an order is in, with the bill as it was saved: dishes, boxes and foil,
         delivery, discount, total (the server's copy, so the screen always matches what is charged)."""
@@ -1279,6 +1370,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 log.warning("could not update kitchen card: %s", e)
 
     async def notify_customer(self, ctx: Ctx, o: Order) -> None:
+        if not o.has_chat:
+            return
         lang = self.lang_for(o.user_id)
         track = InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "track"), callback_data="track")]])
         r = self.menu.restaurant

@@ -84,7 +84,7 @@ async def test_team_roles_and_invites(tmp_path):
         assert "Kebede joined the team as <b>Kitchen</b>" in h.all_text(OWNER["id"])
         team = await api.ok("/api/staff/team", OWNER)
         assert [m["role"] for m in team["members"]] == ["owner", "admin", "kitchen", "rider", "rider"]
-        assert team["can_invite"] == ["admin", "kitchen", "rider"]
+        assert team["can_invite"] == ["admin", "operator", "waiter", "kitchen", "rider"]
         # only the owner manages the team: not the cashier, not the kitchen
         assert (await api.post("/api/staff/invite", ADMIN, role="rider")).status_code == 403
         assert (await api.post("/api/staff/team", ADMIN)).status_code == 403
@@ -391,5 +391,5 @@ async def test_the_cashier_works_the_orders_and_only_the_owner_runs_the_rest(tmp
             assert (await api.post("/api/staff/" + path, OWNER)).status_code == 200, path
         await api.ok("/api/staff/menu", OWNER, item="burger-3", sold_out=True)
         # the team list names the role "Cashier", and only the owner may add people
-        assert (await api.ok("/api/staff/team", OWNER))["can_invite"] == ["admin", "kitchen", "rider"]
+        assert (await api.ok("/api/staff/team", OWNER))["can_invite"] == ["admin", "operator", "waiter", "kitchen", "rider"]
         assert "joined the team as <b>Cashier</b>" in h.all_text(OWNER["id"])
