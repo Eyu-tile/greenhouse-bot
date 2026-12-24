@@ -123,31 +123,31 @@ async def test_removed_staff_member_loses_access_at_once(tmp_path):
         await setup_team(h, api)
         o = await _delivery_out(h, api)
         # a rider who is out with an order can't be removed until it is delivered and the cash handed over
-        assert (await api.post("/api/staff/remove", ADMIN, id=RIDER["id"])).status_code == 409
+        assert (await api.post("/api/staff/remove", OWNER, id=RIDER["id"])).status_code == 409
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         if bot_of(h).store.unsettled_cash(RIDER["id"]):
-            assert (await api.post("/api/staff/remove", ADMIN, id=RIDER["id"])).status_code == 409
+            assert (await api.post("/api/staff/remove", OWNER, id=RIDER["id"])).status_code == 409
             await api.ok("/api/staff/cash", ADMIN, rider=RIDER["id"])
-        await api.ok("/api/staff/remove", ADMIN, id=RIDER["id"])
+        await api.ok("/api/staff/remove", OWNER, id=RIDER["id"])
         assert (await api.post("/api/staff/board", RIDER)).status_code == 403
         assert (await api.act(RIDER, o.id, "take")).status_code == 403
         await api.ok("/api/staff/remove", OWNER, id=ADMIN["id"])
-        assert (await api.post("/api/staff/promos", ADMIN)).status_code == 403
+        assert (await api.post("/api/staff/action", ADMIN, id=o.id, action="accept")).status_code == 403
         assert (await api.post("/api/staff/board", ADMIN)).status_code == 403
 
 
 MALFORMED = [
     ("/api/staff/cash", "ADMIN", {"rider": "x"}),
     ("/api/staff/receipt", "ADMIN", {"id": "x"}),
-    ("/api/staff/photo", "ADMIN", {"id": "x"}),
-    ("/api/staff/menu-edit", "ADMIN", {"add": "a string"}),
-    ("/api/staff/menu-edit", "ADMIN", {"item": "burger-3", "price": "abc"}),
-    ("/api/staff/menu", "ADMIN", {"shop_location": 5}),
+    ("/api/staff/photo", "OWNER", {"id": "x"}),
+    ("/api/staff/menu-edit", "OWNER", {"add": "a string"}),
+    ("/api/staff/menu-edit", "OWNER", {"item": "burger-3", "price": "abc"}),
+    ("/api/staff/menu", "OWNER", {"shop_location": 5}),
     ("/api/staff/promos", "OWNER", {"code": "ABC", "promo": "a string"}),
     ("/api/staff/rules", "OWNER", {"rules": {"hours": None}}),
     ("/api/staff/action", "ADMIN", {"id": [1], "action": "accept"}),
     ("/api/staff/block", "ADMIN", {"id": None}),
-    ("/api/staff/application", "ADMIN", {"id": "x"}),
+    ("/api/staff/application", "OWNER", {"id": "x"}),
     ("/api/places", "CUSTOMER", {"key": "home", "place": "a string"}),
     ("/api/rate", "CUSTOMER", {"id": "x", "food": "x"}),
     ("/api/cancel", "CUSTOMER", {"id": "x"}),

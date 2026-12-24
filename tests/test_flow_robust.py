@@ -99,11 +99,11 @@ async def test_removing_a_rider(tmp_path):
         bot = bot_of(h)
         # out delivering: can't be removed yet
         o = await out_for_delivery(h, api)
-        r = await api.post("/api/staff/remove", ADMIN, id=RIDER["id"])
+        r = await api.post("/api/staff/remove", OWNER, id=RIDER["id"])
         assert r.status_code == 409 and "out delivering" in r.json()["error"]
         # delivered with cash: still holds the money
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
-        r = await api.post("/api/staff/remove", ADMIN, id=RIDER["id"])
+        r = await api.post("/api/staff/remove", OWNER, id=RIDER["id"])
         assert r.status_code == 409 and "cash" in r.json()["error"]
         await api.ok("/api/staff/cash", ADMIN, rider=RIDER["id"])
         # a job they took but haven't picked up goes back to the other riders
@@ -112,7 +112,7 @@ async def test_removing_a_rider(tmp_path):
         await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=15)
         await api.ok("/api/staff/action", RIDER, id=o2.id, action="take")
         offers = h.all_text(RIDER2["id"]).count(o2.code)
-        await api.ok("/api/staff/remove", ADMIN, id=RIDER["id"])
+        await api.ok("/api/staff/remove", OWNER, id=RIDER["id"])
         assert bot.store.get_order(o2.id).rider_id is None
         assert h.all_text(RIDER2["id"]).count(o2.code) > offers
         assert (await api.post("/api/staff/board", RIDER)).status_code == 403

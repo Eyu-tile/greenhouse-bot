@@ -1,4 +1,7 @@
-"""The GREEN HOUSE team: owner, admins (cashiers), kitchen and riders.
+"""The GREEN HOUSE team: the owner, cashiers (stored as the "admin" role), kitchen and riders.
+
+The owner runs everything: the team, the shop settings, the menu, the map, reports. A cashier works the
+orders only: accept or reject, assign riders, check receipts, move orders on, take riders' cash.
 
 Everyone works from the same Mini App, which shows each person the screen for their role:
   owner / admin  the live order board: accept (with a prep time) or reject, check transfer receipts,
@@ -39,7 +42,7 @@ log = logging.getLogger("greenhouse-bot")
 
 OWNER, ADMIN, KITCHEN, RIDER = "owner", "admin", "kitchen", "rider"
 ROLES = (OWNER, ADMIN, KITCHEN, RIDER)
-ROLE_LABEL = {OWNER: "Owner", ADMIN: "Admin / cashier", KITCHEN: "Kitchen", RIDER: "Rider"}
+ROLE_LABEL = {OWNER: "Owner", ADMIN: "Cashier", KITCHEN: "Kitchen", RIDER: "Rider"}   # "admin" is the cashier's stored role name
 MANAGERS = (OWNER, ADMIN)
 
 # action -> (statuses it can start from, new status or None to keep it, roles allowed)
@@ -414,7 +417,7 @@ class StaffMixin:
                     "in the app.", self.staff_app_button()), "code lock alert")
             raise ActionError("That code doesn't match, and that was the last try. Call the manager to finish "
                               "this delivery.")
-        raise ActionError("That code doesn't match. Ask the customer to check it, or call the admin.")
+        raise ActionError("That code doesn't match. Ask the customer to check it, or call the cashier.")
 
     async def offer_job(self, ctx, o: Order, head: str, skip: int | None = None) -> None:
         """A delivery that needs a rider: to everyone on duty, or a warning to the admins if nobody is."""
@@ -711,7 +714,7 @@ class StaffMixin:
         # new member their own dashboard. Older t.me/<bot>?start=join-<code> links still work in the chat.
         return f"https://t.me/{self.app.bot.username}?startapp=join-{code}"
 
-    JOBS = {ADMIN: "You'll get every new order here, and you can run the whole board from the app.",
+    JOBS = {ADMIN: "You'll get every new order here. Run the orders from the app: accept, assign riders, check receipts.",
             KITCHEN: "Accepted orders come to you as tickets. Tap Ready when the food is done.",
             RIDER: "Deliveries come to you here. Tap “Take” to grab one, then mark it picked up and delivered.",
             OWNER: "You can run everything from the app."}
@@ -917,7 +920,7 @@ class StaffMixin:
                              "username": m.get("username") or "", "phone": m.get("phone") or "",
                              "fixed": m["user_id"] in self.cfg.owner_ids, "on_duty": bool(m.get("on_duty", 1)),
                              "vehicle": m.get("vehicle") or "", "plate": m.get("plate") or ""} for m in self.team()],
-                "can_invite": [r for r in (ADMIN, KITCHEN, RIDER) if viewer_role == OWNER or r != ADMIN],
+                "can_invite": [ADMIN, KITCHEN, RIDER] if viewer_role == OWNER else [],
                 **self.team_extra()}
 
     def customer_orders(self, user_id: int) -> list[dict]:

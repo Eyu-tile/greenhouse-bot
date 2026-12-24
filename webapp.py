@@ -7,7 +7,7 @@ The page itself is static (webapp/); this module serves it, plus a small JSON AP
   POST /api/my-orders       the customer's live order tracker
   POST /api/staff/board     the team's view of today's orders (what each role sees differs)
   POST /api/staff/action    accept / reject / ready / assign / take / out / done
-  POST /api/staff/receipt   a transfer receipt screenshot (admins)
+  POST /api/staff/receipt   a transfer receipt screenshot (owner and cashier)
   POST /api/staff/team, /invite, /remove, /menu, /profile   team and shop settings
   POST /api/quote, /history, /places, /lang, /cancel, /rate, /verify-phone, /pay-status   customer extras
   POST /api/staff/duty, /applications, /application, /photo, /rules, /promos, /block, /cash, /report,
@@ -620,8 +620,10 @@ def routes(app) -> list:
         if not user:
             return None, None, body, JSONResponse({"error": "Please open this from the bot in Telegram."}, 401)
         role = bot.role_of(user["id"])
-        if role is None or (roles and role not in roles):
+        if role is None:
             return user, role, body, JSONResponse({"error": "This screen is for the GREEN HOUSE team."}, 403)
+        if roles and role not in roles:
+            return user, role, body, JSONResponse({"error": "Only the owner can do this." if roles == (OWNER,) else "This isn't part of your job here."}, 403)
         return user, role, body, None
 
     async def board(request: Request):
@@ -678,11 +680,11 @@ def routes(app) -> list:
         return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=3600"})
 
     async def team(request: Request):
-        _, role, _, err = await _staff(request, OWNER, ADMIN)
+        _, role, _, err = await _staff(request, OWNER)
         return err or JSONResponse(bot.team_json(role))
 
     async def invite(request: Request):
-        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        user, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         new_role = str(body.get("role", ""))
@@ -692,15 +694,15 @@ def routes(app) -> list:
         return JSONResponse({"link": bot.invite_link(code), "role": new_role})
 
     async def remove(request: Request):
-        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        user, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         target = as_int(body.get("id"))
         their_role = bot.role_of(target)
         if target in bot.cfg.owner_ids:
             return JSONResponse({"error": "Owners are set in the hosting settings (OWNER_IDS)."}, 403)
-        if target == user["id"] or (their_role in (OWNER, ADMIN) and role != OWNER):
-            return JSONResponse({"error": "Only the owner can remove an admin."}, 403)
+        if target == user["id"]:
+            return JSONResponse({"error": "You can't remove yourself."}, 403)
         if their_role == RIDER:
             problem = bot.rider_leave_problem(target)
             if problem:
@@ -712,9 +714,12 @@ def routes(app) -> list:
         return JSONResponse(bot.team_json(role))
 
     async def shop(request: Request):
-        _, _, body, err = await _staff(request, OWNER, ADMIN)
+        """The shop's open/closed switch (owner and cashier); its map location and sold-out dishes (owner only)."""
+        _, role, body, err = await _staff(request, OWNER, ADMIN)
         if err:
             return err
+        if role != OWNER and (body.get("shop_location") or body.get("item")):
+            return JSONResponse({"error": "Only the owner can change this."}, 403)
         if body.get("shop_location"):
             where = body["shop_location"]
             point = valid_point(*(list(where) + [None, None])[:2]) if isinstance(where, (list, tuple)) else None
@@ -902,11 +907,11 @@ def routes(app) -> list:
         return JSONResponse(bot.board(user["id"], role))
 
     async def applications(request: Request):
-        _, _, _, err = await _staff(request, OWNER, ADMIN)
+        _, _, _, err = await _staff(request, OWNER)
         return err or JSONResponse({"applications": bot.applications_json()})
 
     async def application(request: Request):
-        user, _, body, err = await _staff(request, OWNER, ADMIN)
+        user, _, body, err = await _staff(request, OWNER)
         if err:
             return err
         try:
@@ -916,7 +921,7 @@ def routes(app) -> list:
         return JSONResponse({"applications": bot.applications_json()})
 
     async def photo(request: Request):
-        _, _, body, err = await _staff(request, OWNER, ADMIN)
+        _, _, body, err = await _staff(request, OWNER)
         if err:
             return err
         a = bot.store.application(as_int(body.get("id") or 0))
@@ -930,8 +935,8 @@ def routes(app) -> list:
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
     async def announcement(request: Request):
-        """The pop-up in the customer app: owners and admins read it, and change it with `save`."""
-        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        """The pop-up in the customer app: the owner reads it, and changes it with `save`."""
+        user, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         if body.get("save") is not None and role != OWNER and R.has_account_number(body["save"]):
@@ -956,8 +961,8 @@ def routes(app) -> list:
                                                                         for c in bot.menu.categories]})
 
     async def daily(request: Request):
-        """The daily message to customers: owners and admins read it, change it with `save`, try it with `test`."""
-        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        """The daily message to customers: the owner reads it, changes it with `save`, tries it with `test`."""
+        user, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         if body.get("save") is not None and role != OWNER and R.has_account_number(body["save"]):
@@ -992,7 +997,7 @@ def routes(app) -> list:
                         headers={"Cache-Control": "public, max-age=604800, immutable"})
 
     async def rules_(request: Request):
-        _, role, body, err = await _staff(request, OWNER, ADMIN)
+        _, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         if body.get("rules") is not None:
@@ -1006,7 +1011,7 @@ def routes(app) -> list:
                              "restaurant_fee": bot.menu.restaurant.delivery_fee})
 
     async def promos(request: Request):
-        _, role, body, err = await _staff(request, OWNER, ADMIN)
+        _, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         from rules import clean_code, clean_promo
@@ -1033,7 +1038,7 @@ def routes(app) -> list:
     async def payments(request: Request):
         """Cash on/off and the accounts customers transfer to. Managers see them; only the owner changes them,
         because a changed account number sends customers' money somewhere else."""
-        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        user, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         live = True
@@ -1057,8 +1062,8 @@ def routes(app) -> list:
                              if wait else None})
 
     async def builder_settings(request: Request):
-        """Build your own burger: owners and admins set the pieces and their prices, and switch it on."""
-        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        """Build your own burger: the owner sets the pieces and their prices, and switches it on."""
+        user, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         if body.get("save") is not None:
@@ -1104,7 +1109,7 @@ def routes(app) -> list:
             return 1
 
     async def report(request: Request):
-        _, _, body, err = await _staff(request, OWNER, ADMIN)
+        _, _, body, err = await _staff(request, OWNER)
         if err:
             return err
         rep = bot.report(_days(body))
@@ -1112,7 +1117,7 @@ def routes(app) -> list:
         return JSONResponse(rep)
 
     async def csv_(request: Request):
-        user, _, body, err = await _staff(request, OWNER, ADMIN)
+        user, _, body, err = await _staff(request, OWNER)
         if err:
             return err
         try:
@@ -1123,7 +1128,7 @@ def routes(app) -> list:
 
     async def menu_edit(request: Request):
         """Change a price, hide a dish, or add / remove an extra dish (on top of the website menu)."""
-        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        user, role, body, err = await _staff(request, OWNER)
         if err:
             return err
         if role != OWNER and R.has_account_number({k: v for k, v in body.items() if k not in ("item", "price")}):

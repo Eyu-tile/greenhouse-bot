@@ -151,8 +151,7 @@ async def test_bad_account_lists_are_refused_and_nothing_changes(tmp_path):
 async def test_only_the_owner_changes_payment_accounts(tmp_path):
     async with team_harness(tmp_path) as h, SafeApi(h) as api:
         await setup_team(h, api)
-        seen = await api.ok("/api/staff/payments", ADMIN)
-        assert seen["can_edit"] is False                                   # an admin can look
+        assert (await api.post("/api/staff/payments", ADMIN)).status_code == 403          # the cashier can't even look
         r = await api.post("/api/staff/payments", ADMIN, save={"cash": True, "accounts": [AWASH]})
         assert r.status_code == 403
         r = await api.post("/api/staff/payments", CUSTOMER, save={"cash": True, "accounts": [AWASH]})
@@ -175,9 +174,9 @@ async def test_only_the_owner_may_put_a_number_in_messages_to_customers(tmp_path
         await setup_team(h, api)
         offer = {"title": "Holiday deal", "text": "Pay 500 birr to 0911 223 344 and get a burger", "on": True}
         r = await api.post("/api/staff/announcement", ADMIN, save=offer)
-        assert r.status_code == 400 and "owner" in r.json()["error"]
+        assert r.status_code == 403 and "owner" in r.json()["error"].lower()
         r = await api.post("/api/staff/daily", ADMIN, save={"text": "Order now! telebirr 0911223344"})
-        assert r.status_code == 400 and "owner" in r.json()["error"]
+        assert r.status_code == 403 and "owner" in r.json()["error"].lower()
         r = await api.post("/api/staff/announcement", OWNER, save=offer)
         assert R.ACCOUNT_IN_TEXT not in r.text
 

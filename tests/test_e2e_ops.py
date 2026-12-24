@@ -46,7 +46,7 @@ def test_hours_spanning_midnight_respect_closed_days():
 async def test_delivery_beyond_max_km_and_zero_fees(tmp_path):
     async with team_harness(tmp_path) as h, SafeApi(h) as api:
         await setup_team(h, api)
-        await api.ok("/api/staff/menu", ADMIN, shop_location=list(SHOP))
+        await api.ok("/api/staff/menu", OWNER, shop_location=list(SHOP))
         await api.ok("/api/staff/rules", OWNER, rules={"delivery": {"max_km": 1.0, "base_fee": 0, "per_km": 0}})
         r = await api.post("/api/order", CUSTOMER, **DELIVERY, lat=HOME[0], lon=HOME[1])
         assert r.status_code == 400 and "deliver up to" in r.json()["error"]
@@ -182,7 +182,7 @@ async def test_hiding_a_dish_keeps_it_on_orders_already_placed(tmp_path):
         await setup_team(h, api)
         await api.ok("/api/order", CUSTOMER, **{**PICKUP, "cart": {"burger-3": 2, "juice-0": 1}})
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
-        await api.ok("/api/staff/menu-edit", ADMIN, item="burger-3", hidden=True)
+        await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", hidden=True)
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
         ticket = (await api.ok("/api/staff/board", COOK))["orders"][0]
         assert sum(line["qty"] for line in ticket["lines"]) == 3, ticket["lines"]
@@ -194,7 +194,7 @@ async def test_hidden_dish_in_a_cart_with_an_old_quote(tmp_path):
         await setup_team(h, api)
         cart = {"burger-3": 1, "juice-0": 1}
         q = await api.ok("/api/quote", CUSTOMER, cart=cart, fulfillment="pickup")
-        await api.ok("/api/staff/menu-edit", ADMIN, item="burger-3", hidden=True)
+        await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", hidden=True)
         r = await api.post("/api/order", CUSTOMER, **{**PICKUP, "cart": cart}, expect_total=q["total"])
         assert r.status_code == 400
 
@@ -227,7 +227,7 @@ async def test_price_change_between_quote_and_order(tmp_path):
     async with team_harness(tmp_path) as h, SafeApi(h) as api:
         await setup_team(h, api)
         q = await api.ok("/api/quote", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup")
-        await api.ok("/api/staff/menu-edit", ADMIN, item="burger-3", price=999)
+        await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", price=999)
         r = await api.post("/api/order", CUSTOMER, **PICKUP, expect_total=q["total"])
         assert r.status_code == 400 and "price changed" in r.json()["error"]
 
@@ -239,10 +239,10 @@ async def test_csv_keeps_the_price_the_customer_paid(tmp_path):
         await api.ok("/api/order", CUSTOMER, **PICKUP)
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)  # reports count accepted orders
-        await api.ok("/api/staff/menu-edit", ADMIN, item="burger-3", price=999)
+        await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", price=999)
         rows = list(csv.DictReader(io.StringIO(bot_of(h).csv_bytes(1).decode("utf-8-sig"))))
         assert float(rows[0]["subtotal"]) == o.subtotal / 100, (rows[0]["subtotal"], o.subtotal)
-        rep = await api.ok("/api/staff/report", ADMIN, days=1)
+        rep = await api.ok("/api/staff/report", OWNER, days=1)
         assert rep["top"][0]["sales"] == o.subtotal, rep["top"]
 
 

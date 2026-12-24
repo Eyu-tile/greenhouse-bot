@@ -5,7 +5,7 @@ import json
 import time
 
 from tests.test_flow import CUSTOMER, STAFF_CHAT, Harness
-from tests.test_staff import TOKEN, Api, setup_team, team_harness
+from tests.test_staff import OWNER, TOKEN, Api, setup_team, team_harness
 from webapp import sign_init_data
 
 
@@ -67,7 +67,7 @@ async def test_headers_and_pop_up_picture(tmp_path):
         png = io.BytesIO()
         Image.new("RGB", (30, 20), (0, 200, 0)).save(png, "PNG")
         from tests.test_staff import ADMIN
-        res = await api.ok("/api/staff/announcement", ADMIN, save={
+        res = await api.ok("/api/staff/announcement", OWNER, save={
             "title": "Hi", "image": "data:image/png;base64," + base64.b64encode(png.getvalue()).decode()})
         pic = await api.c.get(res["live"]["image"])
         assert pic.headers["content-type"] == "image/png" and pic.headers["x-content-type-options"] == "nosniff"

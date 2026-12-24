@@ -5,7 +5,7 @@ import time
 
 from staff import distance_km, pin_from_address, ride_minutes
 from tests.test_flow import CUSTOMER
-from tests.test_staff import ADMIN, RIDER, Api, place_delivery, setup_team, team_harness
+from tests.test_staff import ADMIN, OWNER, RIDER, Api, place_delivery, setup_team, team_harness
 
 HOME = (7.6781, 36.8344)
 SHOP = (7.6669, 36.8361)
@@ -29,7 +29,7 @@ async def edit_live_location(h, user, message_id, lat, lon):
 async def test_live_rider_on_the_customers_map(tmp_path):
     async with team_harness(tmp_path) as h, Api(h) as api:
         await setup_team(h, api)
-        await api.ok("/api/staff/menu", ADMIN, shop_location=list(SHOP))
+        await api.ok("/api/staff/menu", OWNER, shop_location=list(SHOP))
         # the customer pins their door on the map (and adds a landmark)
         await place_delivery(api, lat=HOME[0], lon=HOME[1], address="green gate")
         bot = h.app.bot_data["restaurant_bot"]

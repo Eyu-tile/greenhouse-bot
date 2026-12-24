@@ -41,17 +41,19 @@ async def test_rider_signs_up_and_an_admin_approves(tmp_path):
         assert "+251911000999" in h.last(APPLICANT["id"]).text and "3-A12345" in h.last(APPLICANT["id"]).text
         await h.press("Send application", user=APPLICANT)
         assert "Application sent" in h.last(APPLICANT["id"]).text
-        # the admins get a card with approve / reject; the app lists it too
-        assert "New rider application" in h.last(ADMIN["id"]).text
-        apps = (await api.ok("/api/staff/applications", ADMIN))["applications"]
+        # the owner gets a card with approve / reject (the cashier doesn't); the app lists it too
+        assert "New rider application" in h.last(OWNER["id"]).text
+        assert "New rider application" not in h.all_text(ADMIN["id"])
+        apps = (await api.ok("/api/staff/applications", OWNER))["applications"]
         assert [a["name"] for a in apps] == ["Kaleb M."] and apps[0]["plate"] == "3-A12345"
         board = await api.ok("/api/staff/board", OWNER)
         assert board["applications"] == 1
         # a second tap of /rider while pending doesn't start again
         await h.say("/rider", user=APPLICANT)
         assert "with the team" in h.last(APPLICANT["id"]).text
-        await h.press("Approve", chat_id=ADMIN["id"], user=ADMIN)
-        assert "Approved by Sara" in h.last(ADMIN["id"]).text
+        assert (await api.post("/api/staff/applications", ADMIN)).status_code == 403
+        await h.press("Approve", chat_id=OWNER["id"], user=OWNER)
+        assert "Approved by" in h.last(OWNER["id"]).text
         assert "You're in!" in h.all_text(APPLICANT["id"])
         assert (await api.ok("/api/me", APPLICANT))["role"] == "rider"
         member = bot_of(h).store.staff_member(APPLICANT["id"])
@@ -68,11 +70,11 @@ async def test_application_can_be_rejected_in_the_app(tmp_path):
         await h.press("Bicycle", user=APPLICANT)
         await h.send(user=APPLICANT, photo=[{"file_id": "selfie", "file_unique_id": "s", "width": 9, "height": 9}])
         await h.press("Send application", user=APPLICANT)
-        assert h.last(ADMIN["id"]).photo  # the card carries the photo
-        r = await api.post("/api/staff/photo", ADMIN, id=APPLICANT["id"])
+        assert h.last(OWNER["id"]).photo  # the card carries the photo
+        r = await api.post("/api/staff/photo", OWNER, id=APPLICANT["id"])
         assert r.status_code == 200 and r.content.startswith(b"\xff\xd8")
         assert (await api.post("/api/staff/photo", RIDER, id=APPLICANT["id"])).status_code == 403
-        await api.ok("/api/staff/application", ADMIN, id=APPLICANT["id"], approve=False)
+        await api.ok("/api/staff/application", OWNER, id=APPLICANT["id"], approve=False)
         assert "can't take you on" in h.last(APPLICANT["id"]).text
         assert (await api.ok("/api/me", APPLICANT))["role"] is None
 
@@ -248,7 +250,7 @@ def test_rules_helpers():
 async def test_fee_by_distance_zone_and_promo(tmp_path):
     async with team_harness(tmp_path) as h, Api(h) as api:
         await setup_team(h, api)
-        await api.ok("/api/staff/menu", ADMIN, shop_location=list(SHOP))
+        await api.ok("/api/staff/menu", OWNER, shop_location=list(SHOP))
         assert (await api.post("/api/staff/rules", ADMIN, rules={"delivery": {"per_km": 1000}})).status_code == 403
         await api.ok("/api/staff/rules", OWNER, rules={"delivery": {"base_fee": 2000, "per_km": 1000, "free_km": 1,
                                                                     "max_km": 1.2}})
@@ -275,7 +277,7 @@ async def test_fee_by_distance_zone_and_promo(tmp_path):
         # the price the app showed is checked
         r = await api.post("/api/order", CUSTOMER, cart=cart, fulfillment="pickup", payment="cash", expect_total=1)
         assert "price changed" in r.json()["error"]
-        promos = (await api.ok("/api/staff/promos", ADMIN))["promos"]
+        promos = (await api.ok("/api/staff/promos", OWNER))["promos"]
         assert promos[0]["code"] == "LUNCH10" and promos[0]["used"] == 1
 
 
@@ -364,12 +366,12 @@ async def test_reports_csv_and_daily_summary(tmp_path):
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         await place_delivery(api)
         await api.ok("/api/staff/action", ADMIN, id=bot.store.latest_order(CUSTOMER["id"]).id, action="reject")
-        rep = await api.ok("/api/staff/report", ADMIN, days=7)
+        rep = await api.ok("/api/staff/report", OWNER, days=7)
         assert rep["orders"] == 1 and rep["rejected"] == 1 and rep["sales"] == o.total
         assert rep["top"][0]["qty"] == 2 and rep["riders"][0]["name"] == "Dawit T." and rep["riders"][0]["deliveries"] == 1
         assert (await api.post("/api/staff/report", RIDER, days=1)).status_code == 403
-        await api.ok("/api/staff/csv", ADMIN, days=1)
-        assert h.fake.last(ADMIN["id"]).method == "sendDocument"
+        await api.ok("/api/staff/csv", OWNER, days=1)
+        assert h.fake.last(OWNER["id"]).method == "sendDocument"
         csv_text = bot.csv_bytes(1).decode("utf-8-sig")
         assert o.code in csv_text and "rejected" in csv_text
         # the summary goes out once a day after closing
@@ -391,7 +393,7 @@ async def test_history_order_again_places_and_rider_rating(tmp_path):
         hist = (await api.ok("/api/history", CUSTOMER))["orders"]
         assert hist[0]["code"] == o.code and hist[0]["lines"][0] == {
             "key": "burger-3", "name": hist[0]["lines"][0]["name"], "qty": 2, "available": True}
-        await api.ok("/api/staff/menu", ADMIN, item="burger-3", sold_out=True)
+        await api.ok("/api/staff/menu", OWNER, item="burger-3", sold_out=True)
         assert (await api.ok("/api/history", CUSTOMER))["orders"][0]["lines"][0]["available"] is False
         # saved places
         places = (await api.ok("/api/places", CUSTOMER, key="home", place={"address": "Hermata", "lat": HOME[0],
@@ -418,7 +420,7 @@ async def test_history_order_again_places_and_rider_rating(tmp_path):
         board = await api.ok("/api/staff/board", ADMIN)
         assert any(x.get("feedback") == res["feedback"] for x in board["orders"])
         assert "Very tasty" in bot_of(h).csv_bytes(1).decode("utf-8")
-        rep = await api.ok("/api/staff/report", ADMIN, days=1)
+        rep = await api.ok("/api/staff/report", OWNER, days=1)
         assert rep["riders"][0]["rating"] == 4.0 and rep["rating"] == 5.0
 
 
@@ -465,14 +467,14 @@ async def test_menu_edits(tmp_path):
         await setup_team(h, api)
         bot = bot_of(h)
         old = bot.menu.item("burger-3").from_price
-        edits = await api.ok("/api/staff/menu-edit", ADMIN, item="burger-3", price=999)
+        edits = await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", price=999)
         assert next(i for i in edits["items"] if i["id"] == "burger-3")["new_price"] == 99900
         assert bot.menu.item("burger-3").price == 99900 != old
         q = await api.ok("/api/quote", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup")
         assert q["subtotal"] == 99900
-        await api.ok("/api/staff/menu-edit", ADMIN, item="burger-3", price="")
+        await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", price="")
         assert bot.menu.item("burger-3").price == old
-        await api.ok("/api/staff/menu-edit", ADMIN, item="burger-3", hidden=True)
+        await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", hidden=True)
         assert bot.menu.item("burger-3") is None
         menu = (await api.c.get("/api/menu")).json()
         assert all(i["id"] != "burger-3" for i in menu["items"])
@@ -485,7 +487,7 @@ async def test_menu_edits(tmp_path):
         assert res["total"] == 36000
         await api.ok("/api/staff/menu-edit", OWNER, item=new["id"], delete=True)
         assert bot.menu.item(new["id"]) is None
-        assert (await api.post("/api/staff/menu-edit", ADMIN, add={"name": "x", "price": 1,
+        assert (await api.post("/api/staff/menu-edit", OWNER, add={"name": "x", "price": 1,
                                                                    "photo": "http://x"})).status_code == 400
 
 
@@ -597,7 +599,7 @@ async def test_admin_posts_a_pop_up_offer(tmp_path):
         offer = {"theme": "holiday", "title": "Holiday  special", "text": "20% off all pizzas this week!",
                  "code": "holiday20", "action": "code", "days": 7}
         # the code has to exist first; customers and the kitchen can't post
-        r = await api.post("/api/staff/announcement", ADMIN, save=offer)
+        r = await api.post("/api/staff/announcement", OWNER, save=offer)
         assert r.status_code == 400 and "no promo code HOLIDAY20" in r.json()["error"]
         assert (await api.post("/api/staff/announcement", COOK, save=offer)).status_code == 403
         assert (await api.post("/api/staff/announcement", CUSTOMER, save=offer)).status_code == 403
@@ -606,7 +608,7 @@ async def test_admin_posts_a_pop_up_offer(tmp_path):
         jpg = io.BytesIO()
         Image.new("RGB", (40, 20), (200, 30, 30)).save(jpg, "JPEG")
         photo = "data:image/jpeg;base64," + base64.b64encode(jpg.getvalue()).decode()
-        res = await api.ok("/api/staff/announcement", ADMIN, save={**offer, "image": photo})
+        res = await api.ok("/api/staff/announcement", OWNER, save={**offer, "image": photo})
         live = res["live"]
         assert live["title"] == "Holiday special" and live["emoji"] == "🎉" and live["code"] == "HOLIDAY20"
         assert live["offer"] == "20%" and live["action"] == "code" and live["until"] > time.time() + 6 * 86400
@@ -621,7 +623,7 @@ async def test_admin_posts_a_pop_up_offer(tmp_path):
         bot_of(h).store.set_setting("promos", '{"HOLIDAY20": {"kind": "percent", "value": 20, "active": false}}')
         assert (await menu()).json()["announcement"]["code"] == ""
         # switched off: gone from the app
-        await api.ok("/api/staff/announcement", ADMIN, save={"on": False})
+        await api.ok("/api/staff/announcement", OWNER, save={"on": False})
         assert (await menu()).json()["announcement"] is None
 
 
@@ -635,15 +637,15 @@ async def test_the_offer_goes_out_as_a_telegram_message(tmp_path):
             await h.send(user=u, text="/start")
         b = bot_of(h)
         # nothing live yet: can't send
-        r = await api.post("/api/staff/announcement", ADMIN, broadcast=True)
+        r = await api.post("/api/staff/announcement", OWNER, broadcast=True)
         assert r.status_code == 400 and "Post the pop-up first" in r.json()["error"]
         await api.ok("/api/staff/promos", OWNER, code="EID15", promo={"kind": "percent", "value": 15})
-        res = await api.ok("/api/staff/announcement", ADMIN, save={"theme": "holiday", "title": "Eid <b>special</b>",
+        res = await api.ok("/api/staff/announcement", OWNER, save={"theme": "holiday", "title": "Eid <b>special</b>",
                                                                     "text": "Pizza for the family", "code": "EID15",
                                                                     "action": "code", "days": 3})
         assert res["can_send"] == "" and res["reach"] >= 2
         assert (await api.post("/api/staff/announcement", CUSTOMER, broadcast=True)).status_code == 403
-        await api.ok("/api/staff/announcement", ADMIN, broadcast=True)
+        await api.ok("/api/staff/announcement", OWNER, broadcast=True)
         for _ in range(100):
             if b.broadcast_info.get("done"):
                 break
@@ -653,11 +655,11 @@ async def test_the_offer_goes_out_as_a_telegram_message(tmp_path):
         msg = h.last(CUSTOMER["id"])
         assert "Eid &lt;b&gt;special&lt;/b&gt;" in msg.text and "EID15" in msg.text and "15%" in msg.text
         assert any("No more offers" in label for label, _ in msg.buttons())
-        assert "reached" in h.last(ADMIN["id"]).text            # the sender is told how it went
+        assert "reached" in h.last(OWNER["id"]).text            # the sender is told how it went
         # once per pop-up, and once a day
-        again = await api.post("/api/staff/announcement", ADMIN, broadcast=True)
+        again = await api.post("/api/staff/announcement", OWNER, broadcast=True)
         assert again.status_code == 400 and "already sent" in again.json()["error"]
-        await api.ok("/api/staff/announcement", ADMIN, save={"title": "New burger", "days": 2})
+        await api.ok("/api/staff/announcement", OWNER, save={"title": "New burger", "days": 2})
         again = await api.post("/api/staff/announcement", OWNER, broadcast=True)
         assert again.status_code == 400 and "One a day" in again.json()["error"]
 

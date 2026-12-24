@@ -57,9 +57,9 @@ async def join(h: Harness, api: Api, inviter: dict, user: dict, role: str) -> No
 
 async def setup_team(h: Harness, api: Api) -> None:
     await join(h, api, OWNER, ADMIN, "admin")
-    await join(h, api, ADMIN, COOK, "kitchen")
-    await join(h, api, ADMIN, RIDER, "rider")
-    await join(h, api, ADMIN, RIDER2, "rider")
+    await join(h, api, OWNER, COOK, "kitchen")
+    await join(h, api, OWNER, RIDER, "rider")
+    await join(h, api, OWNER, RIDER2, "rider")
     await api.ok("/api/staff/profile", RIDER, phone="0911222333")
 
 
@@ -85,18 +85,20 @@ async def test_team_roles_and_invites(tmp_path):
         team = await api.ok("/api/staff/team", OWNER)
         assert [m["role"] for m in team["members"]] == ["owner", "admin", "kitchen", "rider", "rider"]
         assert team["can_invite"] == ["admin", "kitchen", "rider"]
-        # an admin can't invite or remove admins; the kitchen can't manage the team at all
-        assert (await api.post("/api/staff/invite", ADMIN, role="admin")).status_code == 403
+        # only the owner manages the team: not the cashier, not the kitchen
+        assert (await api.post("/api/staff/invite", ADMIN, role="rider")).status_code == 403
+        assert (await api.post("/api/staff/team", ADMIN)).status_code == 403
+        assert (await api.post("/api/staff/remove", ADMIN, id=RIDER["id"])).status_code == 403
         assert (await api.post("/api/staff/team", COOK)).status_code == 403
         # an invite works once
-        link = (await api.ok("/api/staff/invite", ADMIN, role="rider"))["link"]
+        link = (await api.ok("/api/staff/invite", OWNER, role="rider"))["link"]
         await h.say("/start " + link.rsplit("=", 1)[1], user=STRANGER)
         await h.say("/start " + link.rsplit("=", 1)[1], user={**STRANGER, "id": 5010})
         assert "expired or was already used" in h.all_text(5010)
         # removing someone takes them off the team
-        await api.ok("/api/staff/remove", ADMIN, id=STRANGER["id"])
+        await api.ok("/api/staff/remove", OWNER, id=STRANGER["id"])
         assert (await api.ok("/api/me", STRANGER))["role"] is None
-        assert (await api.post("/api/staff/remove", ADMIN, id=OWNER["id"])).status_code == 403
+        assert (await api.post("/api/staff/remove", OWNER, id=OWNER["id"])).status_code == 403
 
 
 async def test_one_order_through_the_whole_team(tmp_path):
@@ -180,7 +182,7 @@ async def test_admin_assigns_and_reassigns_riders(tmp_path):
 async def test_sold_out_and_closed(tmp_path):
     async with team_harness(tmp_path) as h, Api(h) as api:
         await setup_team(h, api)
-        await api.ok("/api/staff/menu", ADMIN, item="burger-3", sold_out=True)
+        await api.ok("/api/staff/menu", OWNER, item="burger-3", sold_out=True)
         m = (await api.c.get("/api/menu")).json()
         assert next(i for i in m["items"] if i["id"] == "burger-3")["sold_out"]
         r = await api.post("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
@@ -192,7 +194,7 @@ async def test_sold_out_and_closed(tmp_path):
         await h.press("Add to cart")
         alert = [p for a, p in h.fake.calls if a == "answerCallbackQuery"][-1]
         assert "sold out" in alert["text"]
-        await api.ok("/api/staff/menu", ADMIN, item="burger-3", sold_out=False)
+        await api.ok("/api/staff/menu", OWNER, item="burger-3", sold_out=False)
 
         await api.ok("/api/staff/menu", OWNER, open=False)
         assert (await api.ok("/api/me", CUSTOMER))["open"] is False
@@ -361,3 +363,33 @@ async def test_saving_only_bookkeeping_fields_wakes_no_phone(tmp_path):
         assert bot.watch.version(ANY_ORDER) == v
         bot.store.update_order(o.id, eta_min=30)
         assert bot.watch.version(ANY_ORDER) > v
+
+
+async def test_the_cashier_works_the_orders_and_only_the_owner_runs_the_rest(tmp_path):
+    """The owner has the last word on everything; a cashier (stored as "admin") gets the order board only."""
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        await place_delivery(api)
+        o = h.app.bot_data["restaurant_bot"].store.latest_order(CUSTOMER["id"])
+        # the order work: the board, accept, assign a rider, open or close the shop
+        board = await api.ok("/api/staff/board", ADMIN)
+        assert any(x["id"] == o.id for x in board["orders"])
+        assert (await api.act(ADMIN, o.id, "accept", eta=15)).status_code == 200
+        assert (await api.act(ADMIN, o.id, "assign", rider=RIDER["id"])).status_code == 200
+        await api.ok("/api/staff/menu", ADMIN, open=False)
+        await api.ok("/api/staff/menu", ADMIN, open=True)
+        # everything else is the owner's, refused on the server (not only hidden in the app)
+        owner_only = ["team", "invite", "remove", "applications", "application", "photo", "announcement", "daily",
+                      "rules", "promos", "payments", "builder", "report", "csv", "menu-edit"]
+        for path in owner_only:
+            r = await api.post("/api/staff/" + path, ADMIN)
+            assert r.status_code == 403 and r.json()["error"] == "Only the owner can do this.", path
+        assert (await api.post("/api/staff/menu", ADMIN, shop_location=[7.67, 36.83])).status_code == 403
+        assert (await api.post("/api/staff/menu", ADMIN, item="burger-3", sold_out=True)).status_code == 403
+        # the owner can do all of it
+        for path in ("team", "rules", "payments", "builder", "report"):
+            assert (await api.post("/api/staff/" + path, OWNER)).status_code == 200, path
+        await api.ok("/api/staff/menu", OWNER, item="burger-3", sold_out=True)
+        # the team list names the role "Cashier", and only the owner may add people
+        assert (await api.ok("/api/staff/team", OWNER))["can_invite"] == ["admin", "kitchen", "rider"]
+        assert "joined the team as <b>Cashier</b>" in h.all_text(OWNER["id"])

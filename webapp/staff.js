@@ -1,5 +1,6 @@
 /* GREEN HOUSE team screens, inside the same Mini App:
-     owner / admin  order board (accept, reject, receipts, riders), sold-out dishes, shop open/closed, team
+     owner          everything: the order board and the Map, Menu, Team, Stats and Shop tabs
+     cashier        the order board only (stored as the "admin" role): accept, reject, receipts, riders, riders' cash, shop open/closed
      kitchen        a kitchen display: coming in, cooking (timer, big READY button), ready; sound on new tickets
      rider          open delivery jobs (first tap wins) and my deliveries: call, map, picked up, delivered
    Uses the helpers app.js shares as window.GH. */
@@ -33,8 +34,9 @@
   // rider GPS while the app is open
   let watchId = null, pollId = null, lastSent = 0, lastFix = null, gpsError = "";
 
-  const MANAGER = () => role === "owner" || role === "admin";
-  const ROLE_LABEL = { owner: "Owner", admin: "Admin", kitchen: "Kitchen", rider: "Rider" };
+  const MANAGER = () => role === "owner" || role === "admin";   // both run the order board
+  const OWNER = () => role === "owner";                          // only the owner sees the other tabs (team, shop, menu, map, stats)
+  const ROLE_LABEL = { owner: "Owner", admin: "Cashier", kitchen: "Kitchen", rider: "Rider" };   // "admin" is the cashier's stored role
   const FILTERS = [
     { id: "new", label: "New", st: ["new"] },
     { id: "cooking", label: "Cooking", st: ["accepted"] },
@@ -187,7 +189,8 @@
     if (fromPoll && MANAGER() && FORM_TABS.includes(tab)) return;
     const active = document.activeElement;
     if (fromPoll && active && (active.tagName === "SELECT" || active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && active.closest("#staff-body")))) return; // don't yank it while someone types or picks
-    const tabs = MANAGER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] : [];
+    if (!OWNER()) tab = "orders";
+    const tabs = OWNER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] : [];
     $("#app").innerHTML =
       '<div class="top staff-top"><div class="brand"><img src="/assets/logo-192.webp" alt="">STAFF</div><div class="top-r">' +
       '<span class="role-pill">' + esc(ROLE_LABEL[role] || role) + "</span>" +
@@ -199,14 +202,15 @@
     if (B) afterPaint();
   }
   function afterPaint() {
-    if (MANAGER() && tab === "menu") filterStaffMenu();
-    if (MANAGER() && tab === "map") drawFleet().catch(() => {});
+    if (OWNER() && tab === "menu") filterStaffMenu();
+    if (OWNER() && tab === "map") drawFleet().catch(() => {});
     if (role === "rider" && document.getElementById("rider-slot")) drawRider().catch(() => {});
     if (role === "kitchen") keepAwake();
   }
   function body() {
     if (role === "kitchen") return kitchen();
     if (role === "rider") return rider();
+    if (!OWNER()) return board();
     if (tab === "map") return mapTab();
     if (tab === "menu") return menuTab();
     if (tab === "team") return teamTab();
@@ -226,17 +230,26 @@
       "</b></div><div><small>TO COLLECT</small><b>" + money(s.cash_open || 0) + "</b></div></div>" +
       (B.shop_open ? (B.open_info && !B.open_info.open ? '<div class="closed">🕒 Closed by the opening hours' + (B.open_info.opens_at ? ": opens " + esc(B.open_info.opens_at) : "") + ". Customers can still order for later.</div>" : "") :
         '<div class="closed">😴 The shop is CLOSED: customers can\'t order. Tap CLOSED above to open.</div>') +
-      (B.applications ? '<button class="banner-btn" data-tab="team">🛵 ' + B.applications + " rider application" + (B.applications > 1 ? "s" : "") + " waiting <b>Review →</b></button>" : "") +
+      (B.applications && OWNER() ? '<button class="banner-btn" data-tab="team">🛵 ' + B.applications + " rider application" + (B.applications > 1 ? "s" : "") + " waiting <b>Review →</b></button>" : "") +
+      cashCard() +
       '<nav class="chips staff-chips">' + FILTERS.map((x) => '<button class="chip' + (x.id === filter ? " on" : "") + '" data-filter="' + x.id + '">' + x.label +
         (counts[x.id] ? '<b class="cnt' + (x.id === "new" ? " hot" : "") + '">' + counts[x.id] + "</b>" : "") + "</button>").join("") + "</nav>" +
       (list.length ? list.map(managerCard).join("") : '<div class="empty">' + (f.id === "new" ? "No new orders. New ones pop up here (and in your Telegram chat)." : "Nothing here right now.") + "</div>") +
       '<div style="height:40px"></div>';
   }
+  // riders holding customers' cash: the cashier (or owner) takes it and confirms here
+  function cashCard() {
+    const due = (B.riders || []).filter((r) => r.cash && r.cash.amount);
+    if (!due.length) return "";
+    return '<div class="sub-h">💵 CASH FROM RIDERS</div><div class="card list">' + due.map((r) => '<div class="li wrap"><span><b>' + esc(r.name) + '</b><br><small class="muted">holds <b class="cash-due">' +
+      money(r.cash.amount) + "</b>" + (r.cash.orders ? " · " + r.cash.orders + " order" + (r.cash.orders > 1 ? "s" : "") : "") + '</small></span><span class="li-btns">' + phoneLink(r.phone, "📞") +
+      '<button class="mini" data-cash="' + r.id + '" data-amount="' + money(r.cash.amount) + '" data-name="' + esc(r.name) + '">Received ✓</button></span></div>').join("") + "</div>";
+  }
   function riderPicker(o) {
     if (o.fulfillment !== "delivery" || !["new", "accepted", "ready"].includes(o.status)) {
       return o.rider_name ? '<div class="oc-rider">🛵 ' + esc(o.rider_name) + "</div>" : "";
     }
-    if (!B.riders || !B.riders.length) return '<div class="oc-rider muted">🛵 No riders yet: invite one in Team</div>';
+    if (!B.riders || !B.riders.length) return '<div class="oc-rider muted">🛵 No riders yet: ' + (OWNER() ? "invite one in Team" : "ask the owner to add one") + "</div>";
     return '<label class="oc-rider pick">🛵 <select data-assign="' + o.id + '"><option value="">' + (o.rider_id ? "— remove rider —" : "Choose a rider…") + "</option>" +
       B.riders.map((r) => '<option value="' + r.id + '"' + (r.id === o.rider_id ? " selected" : "") + ">" + (r.on_duty ? "🟢 " : "⚪️ ") + esc(r.name) + (r.busy ? " · " + r.busy + " active" : r.on_duty ? " · free" : " · off duty") + "</option>").join("") +
       "</select></label>";
@@ -362,7 +375,7 @@
       gpsCard(mine.length > 0) +
       (pinned.length ? '<div class="card map-card"><div id="rider-slot" class="map-slot"></div></div>' : "") +
       '<div class="stats"><div><small>DELIVERED TODAY</small><b>' + (doneToday.delivered || 0) + "</b></div><div><small>CASH IN HAND</small><b>" + money(cash.amount) + "</b></div></div>" +
-      (cash.amount ? '<p class="hint" style="margin:-4px 18px 10px">' + cash.orders + " cash order" + (cash.orders > 1 ? "s" : "") + " not handed over yet. Give it to the admin; they confirm it in their app.</p>" : "") +
+      (cash.amount ? '<p class="hint" style="margin:-4px 18px 10px">' + cash.orders + " cash order" + (cash.orders > 1 ? "s" : "") + " not handed over yet. Give it to the cashier; they confirm it in their app.</p>" : "") +
       (B.phone ? "" : '<div class="card"><h3>Your phone number</h3><p class="hint" style="margin:0 0 8px">Customers see it when you\'re on the way.</p><input class="field" id="my-phone" inputmode="tel" placeholder="09…"><button class="btn block sm" style="margin-top:10px" data-savephone>SAVE <i>✓</i></button></div>') +
       '<div class="sub-h">MY DELIVERIES</div>' +
       (mine.length ? mine.map((o) => riderCard(o, true)).join("") : '<div class="empty">No deliveries yet. Take one below.</div>') +
@@ -539,7 +552,7 @@
   // ---------------- managers: team ----------------
   function teamTab() {
     if (!team) { loadTeam(); return '<div class="empty">Loading…</div>'; }
-    const labels = { admin: "🧾 Admin / cashier", kitchen: "🍳 Kitchen", rider: "🛵 Rider" };
+    const labels = { admin: "🧾 Cashier", kitchen: "🍳 Kitchen", rider: "🛵 Rider" };
     const bot = G.menu().bot_username;
     const apps = team.applications || [];
     for (const a of apps) if (a.photo && !photos[a.id]) loadPhoto(a.id);
@@ -555,7 +568,7 @@
       '<div class="sub-h">THE TEAM · ' + team.members.length + "</div>" +
       '<div class="card list">' + team.members.map((m) => '<div class="li"><span><b>' + esc(m.name || "Owner") + "</b>" + (m.username ? ' <small class="muted">@' + esc(m.username) + "</small>" : "") +
         "<br><small class=\"muted\">" + esc(ROLE_LABEL[m.role] || m.role) + (m.role === "rider" ? (m.on_duty ? " · 🟢 on duty" : " · ⚪️ off duty") : "") + (m.phone ? " · " + esc(m.phone) : "") + (m.plate ? " · " + esc(m.plate) : "") + "</small></span>" +
-        (m.fixed || (m.role === "admin" && role !== "owner") ? "" : '<button class="mini danger" data-remove="' + m.id + '" data-name="' + esc(m.name) + '">Remove</button>') + "</div>").join("") + "</div>" +
+        (m.fixed ? "" : '<button class="mini danger" data-remove="' + m.id + '" data-name="' + esc(m.name) + '">Remove</button>') + "</div>").join("") + "</div>" +
       ((team.blocked || []).length ? '<div class="sub-h">BLOCKED CUSTOMERS</div><div class="card list">' + team.blocked.map((b) => '<div class="li"><span><b>' + esc(b.name || "Customer") + '</b><br><small class="muted">id ' + b.id + "</small></span>" +
         '<button class="mini" data-unblock="' + b.id + '">Unblock</button></div>').join("") + "</div>" : "") +
       '<p class="hint" style="margin:14px 18px">Owners are set once in the hosting settings (OWNER_IDS). Anyone can send /myid to the bot to see their number.</p><div style="height:40px"></div>';
@@ -614,7 +627,7 @@
         '<p class="hint" style="margin:8px 0 0">Example: 3 km away = ' + money(exampleFee(d, 3)) + ". Leave “furthest” empty for no limit.</p></div>" +
       '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>Open orders per customer' + num("limits.max_open", R.limits.max_open, "max") + "</label></div></div>" +
-      '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind admins after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
+      '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind the cashier after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
         "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Order for later</h3><div class="hint">Customers pick a time; the kitchen gets a reminder.</div></div>' + tog("schedule.enabled", R.schedule.enabled) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>At least ahead' + num("schedule.min_ahead", R.schedule.min_ahead, "min") + "</label><label>Up to" + num("schedule.max_days", R.schedule.max_days, "days") + "</label></div></div>" +
@@ -757,7 +770,7 @@
         '<label>Max uses (all)<input class="field" id="pr-max" inputmode="numeric" placeholder="no limit"></label><label>Valid for (days)<input class="field" id="pr-days" inputmode="numeric" placeholder="no end"></label></div>' +
         '<button class="btn block sm" style="margin-top:12px" data-addpromo>ADD CODE <i>＋</i></button></div>' : "");
   }
-  // ---------------- owner and admins: "build your burger" pieces and prices ----------------
+  // ---------------- the owner: "build your burger" pieces and prices ----------------
   let bData = null;
   const B_GROUPS = [["bun", "Buns", "bun"], ["patty", "Patties", "patty"], ["cheese", "Cheese", "cheese"], ["topping", "Toppings", "topping"], ["sauce", "Sauces", "sauce"]];
   const LOOK_NAMES = { "bun-sesame": "Sesame bun", "bun-brioche": "Brioche bun", "bun-wheat": "Whole wheat bun", "patty-beef": "Beef patty",
@@ -894,7 +907,7 @@
       '<p class="hint" style="margin:0 0 12px">Ask the customer for the <b>4-digit code</b> in their app or chat.' + (o.payment === "cash" ? " Collect <b>" + money(o.total) + "</b> cash." : " It's paid: nothing to collect.") + "</p>" +
       '<input class="field code-in" id="drop-code" inputmode="numeric" maxlength="4" placeholder="• • • •" autocomplete="one-time-code">' +
       '<button class="btn block" style="margin-top:14px" data-confirmdrop="' + o.id + '">CONFIRM DELIVERED <i>✓</i></button>' +
-      '<p class="hint">No code? Call the admin: they can mark it delivered.</p>');
+      '<p class="hint">No code? Call the cashier: they can mark it delivered.</p>');
     setTimeout(() => { const i = $("#drop-code"); if (i) i.focus(); }, 250);
   }
   function dishSheet(id) {

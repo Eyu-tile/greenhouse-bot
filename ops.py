@@ -1,7 +1,7 @@
 """Running the shop day to day, on top of staff.py:
 
   rider sign-up    "Become a rider" in the bot: own phone (shared from Telegram), vehicle, plate, a
-                   photo → the admins approve or reject (in the chat or the staff app)
+                   photo → the owner approves or rejects (in the chat or the staff app)
   on/off duty      only riders on duty get new delivery jobs
   watchdog         every minute: re-ping admins about orders nobody answered, apologise to a
                    customer kept waiting, warn when a ready delivery has no rider, remind the
@@ -976,8 +976,8 @@ class OpsMixin:
         parts = (q.data or "").split(":")
         user = q.from_user
         if parts[1] in ("ok", "no"):
-            if self.role_of(user.id) not in MANAGERS:
-                return await q.answer("Only an admin can decide.", show_alert=True)
+            if self.role_of(user.id) != OWNER:
+                return await q.answer("Only the owner can add riders.", show_alert=True)
             try:
                 result = await self.decide_application(int(parts[2]), parts[1] == "ok", user.id)
             except ValueError as e:
@@ -1078,7 +1078,7 @@ class OpsMixin:
                 f"</a>{username}\n📱 {escape(a['phone'])} (verified)\n{VEHICLES.get(a['vehicle'], '')}{plate}")
         kb = Kb([[Btn("✅ Approve", callback_data=f"ap:ok:{a['user_id']}"),
                   Btn("❌ Reject", callback_data=f"ap:no:{a['user_id']}")]])
-        for uid in self.ids_with_role(*MANAGERS):
+        for uid in self.ids_with_role(OWNER):   # adding people to the team is the owner's
             try:
                 if a["photo_file"]:
                     await ctx.bot.send_photo(uid, a["photo_file"], caption=text, reply_markup=kb)

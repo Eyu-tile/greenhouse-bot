@@ -91,23 +91,22 @@ async def test_a_built_burger_is_ordered_paid_and_cooked_like_any_dish(tmp_path)
         assert o
 
 
-async def test_owner_and_admin_set_prices_and_the_owner_hears_of_admin_changes(tmp_path):
+async def test_only_the_owner_sets_the_burger_pieces_and_prices(tmp_path):
     async with team_harness(tmp_path) as h, SafeApi(h) as api:
         await setup_team(h, api)
         await _switch_on(api)
-        b = await api.ok("/api/staff/builder", ADMIN)
+        b = await api.ok("/api/staff/builder", OWNER)
         for p in b["pieces"]:
             if p["id"] == "beef":
                 p["birr"] = 350
-        await api.ok("/api/staff/builder", ADMIN, save=b)
+        await api.ok("/api/staff/builder", OWNER, save=b)
         q = await api.ok("/api/quote", CUSTOMER, cart={"build:sesame-beef": 1}, fulfillment="pickup")
         assert q["total"] == (40 + 350) * 100
-        assert "Beef patty: ETB 320 → ETB 350" in h.all_text(OWNER["id"])
-        r = await api.post("/api/staff/builder", COOK, save=b)
-        assert r.status_code == 403
-        b["pieces"][0]["name"] = "Pay 0911223344"
-        r = await api.post("/api/staff/builder", ADMIN, save=b)
-        assert r.status_code == 400
+        for who in (ADMIN, COOK):                 # the cashier and the kitchen can't change them, or read them
+            assert (await api.post("/api/staff/builder", who, save=b)).status_code == 403
+            assert (await api.post("/api/staff/builder", who)).status_code == 403
+        b["pieces"][0]["name"] = "Pay 0911223344"      # the owner may put a number in a piece name; nobody else gets near it
+        await api.ok("/api/staff/builder", OWNER, save=b)
 
 
 async def test_a_hidden_piece_takes_its_burgers_off_the_menu(tmp_path):

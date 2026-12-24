@@ -34,11 +34,11 @@ async def test_the_daily_message_goes_out_once_at_its_time(tmp_path):
         # only managers can see or change it
         assert (await api.post("/api/staff/daily", RIDER)).status_code == 403
         assert (await api.post("/api/staff/daily", CUSTOMER)).status_code == 403
-        r = await api.ok("/api/staff/daily", ADMIN)
+        r = await api.ok("/api/staff/daily", OWNER)
         assert r["daily"]["on"] is False and r["next"] is None and r["reach"] >= 2
-        bad = await api.post("/api/staff/daily", ADMIN, save={"on": True, "time": "25:00"})
+        bad = await api.post("/api/staff/daily", OWNER, save={"on": True, "time": "25:00"})
         assert bad.status_code == 400 and "11:30" in bad.json()["error"]
-        bad = await api.post("/api/staff/daily", ADMIN, save={"on": True, "days": []})
+        bad = await api.post("/api/staff/daily", OWNER, save={"on": True, "days": []})
         assert bad.status_code == 400 and "day" in bad.json()["error"]
         # Monday to Saturday at 11:30, a different dish each day
         r = await api.ok("/api/staff/daily", OWNER, save={"on": True, "time": "11:30", "days": [0, 1, 2, 3, 4, 5],
@@ -103,16 +103,16 @@ async def test_the_daily_message_waits_for_the_shop_and_steps_aside_for_an_offer
         assert b.daily_run["date"] == "2026-12-23"
 
 
-async def test_a_test_send_goes_only_to_the_manager(tmp_path):
+async def test_a_test_send_goes_only_to_the_owner(tmp_path):
     async with team_harness(tmp_path, webapp_url="https://gh.example/app") as h, Api(h) as api:
         await setup_team(h, api)
         await h.send(user=CUSTOMER, text="/start")
-        await h.send(user=ADMIN, text="/start")
+        await h.send(user=OWNER, text="/start")
         b = h.app.bot_data["restaurant_bot"]
         before = h.last(CUSTOMER["id"])
-        r = await api.ok("/api/staff/daily", ADMIN, test=True, draft={"text": "Try our new wrap", "dish": "auto"})
+        r = await api.ok("/api/staff/daily", OWNER, test=True, draft={"text": "Try our new wrap", "dish": "auto"})
         assert r["daily"]["text"] == ""                       # the test didn't save anything
-        msg = h.last(ADMIN["id"])
+        msg = h.last(OWNER["id"])
         assert "Try our new wrap" in msg.text and msg.photo
         assert h.last(CUSTOMER["id"]) is before or h.last(CUSTOMER["id"]).text == before.text
         assert not b.daily_run
