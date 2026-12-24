@@ -686,6 +686,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
             prices = [LabeledPrice(f"{n_} × {n}"[:32], t) for _, n, n_, t in m.cart_lines(s.cart)]
             if s.fulfillment == "delivery" and q["fee"]:
                 prices.append(LabeledPrice("Delivery", q["fee"]))
+            for x in q.get("pack") or []:
+                prices.append(LabeledPrice(f"{x['qty']} × {tr(lang, 'pack_' + x['kind'])}"[:32], x["total"]))
             if q["discount"]:
                 prices.append(LabeledPrice("Discount", -q["discount"]))
             items = ", ".join(f"{n_}× {n}" for _, n, n_, _ in m.cart_lines(s.cart))
@@ -921,7 +923,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         """Save the order with a snapshot of its lines (names, sizes, prices as the customer saw them)."""
         o = self.store.create_order(s, self.menu.restaurant.order_prefix, q["subtotal"], q["fee"], payment, paid,
                                     discount=q["discount"], promo=q["promo"], scheduled_for=scheduled_for,
-                                    order_key=order_key, items=self.menu.snapshot(s.cart))
+                                    order_key=order_key, items=self.menu.snapshot(s.cart), pack=q.get("pack"))
         return self.pin_order(o)
 
     @staticmethod
@@ -1055,6 +1057,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
             prices = [LabeledPrice(f"{n_} × {n}"[:32], t) for _, n, n_, t in m.cart_lines(cart)]
             if q["fee"]:
                 prices.append(LabeledPrice("Delivery", q["fee"]))
+            for x in q.get("pack") or []:
+                prices.append(LabeledPrice(f"{x['qty']} × {tr(lang, 'pack_' + x['kind'])}"[:32], x["total"]))
             if q["discount"]:  # the loyalty reward
                 prices.append(LabeledPrice("Discount", -q["discount"]))
             try:

@@ -29,7 +29,14 @@ DEFAULT_RULES = {
     "alarms": {"new_min": 3, "customer_min": 10, "norider_min": 3},
     "loyalty": {"enabled": False, "every": 10, "reward": 10000},
     "schedule": {"enabled": True, "min_ahead": 30, "max_days": 2},
+    # take-away packing, per item: a box for each pizza, foil for each other dish (drinks and extras get
+    # nothing). Prices in cents, 0 = not charged. kinds: a category's own choice, over the default.
+    "packaging": {"box": 0, "foil": 0, "kinds": {}},
 }
+PACK_KINDS = ("box", "foil", "none")
+_NO_PACK_WORDS = ("shake", "juice", "beverage", "drink", "coffee", "tea", "soda", "water", "smoothie", "extra",
+                  "topping", "sauce", "add-on", "addon")
+_CAT_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 _TIME = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
@@ -84,6 +91,14 @@ def clean_rules(new: dict, current: dict) -> dict:
     num("loyalty", "reward", 0, 10_000_00)
     num("schedule", "min_ahead", 10, 24 * 60)
     num("schedule", "max_days", 1, 14)
+    num("packaging", "box", 0, 1000_00)
+    num("packaging", "foil", 0, 1000_00)
+    if "kinds" in new.get("packaging", {}):
+        kinds = new["packaging"]["kinds"]
+        if not isinstance(kinds, dict) or len(kinds) > 60 or not all(
+                isinstance(k, str) and _CAT_ID.match(k) and v in PACK_KINDS for k, v in kinds.items()):
+            raise ValueError("Packing: each menu section is a box, foil or nothing")
+        out["packaging"]["kinds"] = dict(kinds)
     for group, key in (("limits", "verify_cash"), ("hours", "enabled"), ("loyalty", "enabled"),
                        ("schedule", "enabled")):
         if key in new.get(group, {}):
@@ -100,6 +115,47 @@ def clean_rules(new: dict, current: dict) -> dict:
             raise ValueError("Closed days must be weekdays")
         out["hours"]["closed_days"] = sorted(set(days))
     return out
+
+
+# ---- take-away packing ------------------------------------------------------------
+def default_pack_kind(cat_id: str, name: str = "") -> str:
+    """Pizza goes in a box, drinks and extras in nothing, every other dish in foil."""
+    words = f"{cat_id} {name}".lower()
+    if "pizza" in words:
+        return "box"
+    if any(w in words for w in _NO_PACK_WORDS):
+        return "none"
+    return "foil"
+
+
+def pack_kind(pack: dict, cat_id: str, name: str = "") -> str:
+    kinds = pack.get("kinds")
+    kind = kinds.get(cat_id) if isinstance(kinds, dict) else None
+    return kind if kind in PACK_KINDS else default_pack_kind(cat_id, name)
+
+
+def packaging_lines(menu: Menu, cart: dict, pack: dict) -> list[dict]:
+    """[{"kind": "box"|"foil", "qty", "unit", "total"}] for this cart: one box or foil per item, cents.
+    Only what the owner charges for (a price above 0)."""
+    qty = {"box": 0, "foil": 0}
+    for key, n in cart.items():
+        r = menu.resolve(key)
+        if not r or n <= 0:
+            continue
+        cat = menu.category(r[2])
+        kind = pack_kind(pack, r[2], cat.name if cat else "")
+        if kind in qty:
+            qty[kind] += n
+    out = []
+    for kind in ("box", "foil"):
+        unit = int(pack.get(kind) or 0)
+        if unit > 0 and qty[kind]:
+            out.append({"kind": kind, "qty": qty[kind], "unit": unit, "total": unit * qty[kind]})
+    return out
+
+
+def packaging_total(lines: list | None) -> int:
+    return sum(int(x.get("total") or 0) for x in lines or [])
 
 
 # ---- opening hours -------------------------------------------------------------

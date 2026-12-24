@@ -155,6 +155,7 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "rider_rating", "INTEGER"),
                  ("orders", "cash_handover", "INTEGER"),
                  ("orders", "items", "TEXT"),            # what was ordered, frozen at order time (JSON)
+                 ("orders", "pack", "TEXT"),             # pizza boxes and foil charged, at order time (JSON)
                  ("orders", "order_key", "TEXT"),        # the app's retry key: one order per key
                  ("orders", "code_fails", "INTEGER DEFAULT 0"),
                  ("orders", "feedback", "TEXT DEFAULT ''"),     # the customer's words after the order
@@ -196,7 +197,7 @@ _UNSET = object()
 
 ORDER_FIELDS = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id", "rider_name",
                 "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon", "alarms", "drop_code",
-                "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment", "items",
+                "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment", "items", "pack",
                 "code_fails", "feedback", "reject_reason", "receipt_check"}
 
 
@@ -207,9 +208,10 @@ def _check(fields, allowed, what: str) -> None:
 
 
 def _order_values(fields: dict) -> dict:
-    """items is stored as JSON text."""
-    if "items" in fields and not isinstance(fields["items"], (str, type(None))):
-        fields = {**fields, "items": json.dumps(fields["items"])}
+    """items and pack are stored as JSON text."""
+    for key in ("items", "pack"):
+        if key in fields and not isinstance(fields[key], (str, type(None))):
+            fields = {**fields, key: json.dumps(fields[key])}
     return fields
 
 
@@ -310,6 +312,7 @@ class Order:
     rider_rating: int | None = None
     cash_handover: int | None = None
     items: list = field(default_factory=list)  # [{"key","name","qty","unit","total","note"?}], cents
+    pack: list = field(default_factory=list)   # [{"kind": "box"|"foil", "qty", "unit", "total"}], cents
     order_key: str = ""
     code_fails: int = 0
     feedback: str = ""         # what the customer wrote after the order (quick tags, then their words)
@@ -319,6 +322,11 @@ class Order:
     @property
     def is_delivery(self) -> bool:
         return self.fulfillment == "delivery"
+
+    @property
+    def packaging(self) -> int:
+        """Pizza boxes and foil, cents."""
+        return sum(int(x.get("total") or 0) for x in self.pack or [])
 
 
 RECEIPT_KEEP_DAYS = 90   # payment receipts uploaded in the app are kept this long
@@ -574,7 +582,7 @@ class Store:
     # ---- orders --------------------------------------------------------
     def create_order(self, s: Session, prefix: str, subtotal: int, delivery_fee: int, payment: str,
                      paid: bool, discount: int = 0, order_key: str | None = None, items: list | None = None,
-                     **extra) -> Order:
+                     pack: list | None = None, **extra) -> Order:
         """Save a new order. With an order_key, the same key again gives back the first order."""
         order_key = order_key or None
         if order_key:
@@ -591,9 +599,12 @@ class Store:
             extra["drop_code"] = f"{secrets.randbelow(9000) + 1000}"
         if items is not None:
             extra["items"] = items
+        packaging = sum(int(x.get("total") or 0) for x in pack or [])
+        if pack:
+            extra["pack"] = pack
         row = {"user_id": s.user_id, "chat_id": s.chat_id, "customer_name": s.name, "cart": json.dumps(s.cart),
                "notes": s.notes, "fulfillment": s.fulfillment, "address": s.address, "phone": s.phone,
-               "subtotal": subtotal, "delivery_fee": delivery_fee, "total": subtotal + delivery_fee - discount,
+               "subtotal": subtotal, "delivery_fee": delivery_fee, "total": subtotal + delivery_fee + packaging - discount,
                "payment": payment, "paid": int(paid), "status": NEW, "created_at": now, "updated_at": now,
                "order_key": order_key, **_order_values(extra)}
         insert = (f"INSERT INTO orders ({', '.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
@@ -759,7 +770,8 @@ class Store:
             out_at=row["out_at"], done_at=row["done_at"], lat=row["lat"], lon=row["lon"],
             alarms=row["alarms"] or "", drop_code=row["drop_code"] or "", discount=row["discount"] or 0,
             promo=row["promo"] or "", scheduled_for=row["scheduled_for"], rider_rating=row["rider_rating"],
-            cash_handover=row["cash_handover"], items=_json(row["items"], []), order_key=row["order_key"] or "",
+            cash_handover=row["cash_handover"], items=_json(row["items"], []), pack=_json(row["pack"], []),
+            order_key=row["order_key"] or "",
             code_fails=row["code_fails"] or 0, feedback=row["feedback"] or "",
             reject_reason=row["reject_reason"] or "", receipt_check=row["receipt_check"] or "",
         )

@@ -192,6 +192,9 @@ def menu_payload(bot) -> dict:
         "tz": bot.cfg.tz_offset_hours,
         "loyalty": ({"every": rules["loyalty"]["every"], "reward": rules["loyalty"]["reward"]}
                     if rules["loyalty"]["enabled"] else None),
+        # take-away packing: what each menu section goes in, and the price of each box / foil (cents)
+        "packaging": {"box": rules["packaging"]["box"], "foil": rules["packaging"]["foil"],
+                      "kinds": {c.id: R.pack_kind(rules["packaging"], c.id, c.name) for c in m.categories}},
         "restaurant": {
             "name": r.name, "tagline": r.tagline,
             "location": ({"lat": bot.shop_location[0], "lon": bot.shop_location[1]} if bot.shop_location else None), "subtitle": r.subtitle, "currency": r.currency,
@@ -1007,8 +1010,11 @@ def routes(app) -> list:
                 bot.save_rules(body["rules"])
             except (TypeError, ValueError) as e:
                 return JSONResponse({"error": str(e) or "Check the rules."}, 400)
+        pack = bot.rules["packaging"]
         return JSONResponse({"rules": bot.rules, "open_info": bot.open_info(),
-                             "restaurant_fee": bot.menu.restaurant.delivery_fee})
+                             "restaurant_fee": bot.menu.restaurant.delivery_fee,
+                             "sections": [{"id": c.id, "name": c.name, "kind": R.pack_kind(pack, c.id, c.name)}
+                                          for c in bot.menu.categories]})
 
     async def promos(request: Request):
         _, role, body, err = await _staff(request, OWNER)

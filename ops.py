@@ -813,9 +813,12 @@ class OpsMixin:
         if not promo and loyalty and loyalty["ready"]:
             discount, promo = min(r["loyalty"]["reward"], subtotal + fee), "LOYALTY"
         discount = min(discount, subtotal + fee)
+        pack = R.packaging_lines(m, cart, r["packaging"])   # a box per pizza, foil per other dish
+        packaging = R.packaging_total(pack)
         return {"subtotal": subtotal, "fee": fee, "km": round(km, 1) if km is not None else None,
+                "pack": pack, "packaging": packaging,
                 "discount": discount, "promo": promo, "promo_error": promo_error,
-                "total": subtotal + fee - discount, "error": error, "loyalty": loyalty}
+                "total": subtotal + fee + packaging - discount, "error": error, "loyalty": loyalty}
 
     def loyalty(self, user_id: int) -> dict | None:
         cfg = self.rules["loyalty"]
@@ -1374,7 +1377,7 @@ class OpsMixin:
         out = io.StringIO()
         w = csv.writer(out)
         w.writerow(["code", "date", "time", "status", "customer", "phone", "type", "address", "items", "subtotal",
-                    "delivery_fee", "discount", "promo", "total", "payment", "paid", "rider", "scheduled_for",
+                    "delivery_fee", "packaging", "discount", "promo", "total", "payment", "paid", "rider", "scheduled_for",
                     "minutes_to_deliver", "rating", "rider_rating", "feedback"])
         m = self.menu
         for o in self.store.orders_between(start):
@@ -1382,7 +1385,7 @@ class OpsMixin:
             lines = order_lines(m, o, self.source.menu)
             row = [o.code, time.strftime("%Y-%m-%d", t_), time.strftime("%H:%M", t_), o.status, o.customer_name,
                    o.phone, o.fulfillment, o.address, "; ".join(f"{q}x {n}" for _, n, q, _ in lines),
-                   o.subtotal / 100, o.delivery_fee / 100, o.discount / 100, o.promo, o.total / 100,
+                   o.subtotal / 100, o.delivery_fee / 100, o.packaging / 100, o.discount / 100, o.promo, o.total / 100,
                    o.payment, "yes" if o.paid else "no", o.rider_name,
                    self.when_text(o.scheduled_for) if o.scheduled_for else "",
                    round((o.done_at - o.created_at) / 60) if o.done_at else "", o.rating or "",
@@ -1586,7 +1589,7 @@ class OpsMixin:
         base = self.cfg.webhook_url.rstrip("/")
         snapshot = {"cart": s.cart, "notes": s.notes, "fulfillment": s.fulfillment, "address": s.address,
                     "phone": s.phone, "name": s.name, "chat_id": s.chat_id, "fee": q["fee"], "discount": q["discount"],
-                    "promo": q["promo"], "subtotal": q["subtotal"], "total": q["total"],
+                    "promo": q["promo"], "subtotal": q["subtotal"], "total": q["total"], "pack": q.get("pack") or [],
                     "scheduled_for": scheduled_for, "items": m.snapshot(s.cart)}
         self.store.create_payment(tx_ref, s.user_id, q["total"], snapshot)
         username = self.app.bot.username
@@ -1662,7 +1665,7 @@ class OpsMixin:
         o = self.store.create_order(snap, self.menu.restaurant.order_prefix, d["subtotal"], d["fee"], "chapa", True,
                                     discount=d.get("discount", 0), promo=d.get("promo", ""),
                                     scheduled_for=d.get("scheduled_for"), order_key="chapa:" + tx_ref,
-                                    items=d.get("items") or self.menu.snapshot(d["cart"]))
+                                    items=d.get("items") or self.menu.snapshot(d["cart"]), pack=d.get("pack"))
         o = self.pin_order(o)
         self.store.set_payment(tx_ref, order_id=o.id)
         return o
@@ -1703,7 +1706,7 @@ class OpsMixin:
                                scheduled_for: float | None = None, order_key: str | None = None) -> Order:
         o = self.store.create_order(s, self.menu.restaurant.order_prefix, q["subtotal"], q["fee"], payment, paid,
                                     discount=q["discount"], promo=q["promo"], scheduled_for=scheduled_for,
-                                    order_key=order_key, items=self.menu.snapshot(s.cart))
+                                    order_key=order_key, items=self.menu.snapshot(s.cart), pack=q.get("pack"))
         return self.pin_order(o)
 
     # convenience for screens / APIs

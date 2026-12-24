@@ -74,12 +74,15 @@
   }
   function phoneLink(p, label) { return p ? '<a class="call" href="tel:' + esc(p.replace(/\s/g, "")) + '">' + (label || "📞 " + esc(p)) + "</a>" : ""; }
   function payLine(o) {
-    const off = o.discount ? ' <span class="muted">(' + money(o.discount) + " off" + (o.promo ? " · " + esc(o.promo === "LOYALTY" ? "🎁 loyalty" : o.promo) : "") + ")</span>" : "";
+    // the total includes the pizza boxes and foil: say so, so a receipt for that amount adds up
+    const pk = (o.pack || []).map((x) => (x.kind === "box" ? "📦 " + x.qty + " box" + (x.qty > 1 ? "es" : "") : "🧻 " + x.qty + " foil") + " " + money(x.total)).join(" · ");
+    const off = (o.discount ? ' <span class="muted">(' + money(o.discount) + " off" + (o.promo ? " · " + esc(o.promo === "LOYALTY" ? "🎁 loyalty" : o.promo) : "") + ")</span>" : "") +
+      (pk ? ' <span class="muted">(incl. ' + pk + ")</span>" : "");
     if (o.payment === "cash") return '<span class="pay-tag cash">💵 Cash · collect ' + money(o.total) + "</span>" + off;
     if (o.payment === "chapa") return '<span class="pay-tag ok">✅ Paid online · ' + money(o.total) + "</span>" + off;
     if ((o.payment || "").startsWith("transfer")) {
       const name = o.payment.split(":")[1] || "Transfer";
-      return '<span class="pay-tag ' + (o.paid ? "ok" : "warn") + '">📱 ' + esc(name) + " · " + money(o.total) + (o.paid ? " ✓" : " · check receipt") + "</span>" +
+      return '<span class="pay-tag ' + (o.paid ? "ok" : "warn") + '">📱 ' + esc(name) + " · " + money(o.total) + (o.paid ? " ✓" : " · check receipt") + "</span>" + off +
         (o.has_receipt ? '<button class="mini" data-receipt="' + o.id + '">🧾 View receipt</button>' : "") +
         (o.receipt_note ? '<span class="rc-note' + (o.receipt_note.includes("⚠️") ? " warn" : "") + '">' + esc(o.receipt_note) + "</span>" : "");
     }
@@ -625,6 +628,7 @@
         '<div class="grid2"><label>Base fee' + num("delivery.base_fee", d.base_fee == null ? birr(shopRules.restaurant_fee) : birr(d.base_fee), "birr") + "</label><label>Per extra km" + num("delivery.per_km", birr(d.per_km), "birr") + "</label>" +
         "<label>First km free" + num("delivery.free_km", d.free_km, "km") + "</label><label>Furthest we go" + num("delivery.max_km", d.max_km || "", "km") + "</label></div>" +
         '<p class="hint" style="margin:8px 0 0">Example: 3 km away = ' + money(exampleFee(d, 3)) + ". Leave “furthest” empty for no limit.</p></div>" +
+      packCard(R.packaging, num, dis) +
       '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>Open orders per customer' + num("limits.max_open", R.limits.max_open, "max") + "</label></div></div>" +
       '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind the cashier after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
@@ -635,6 +639,18 @@
         '<div class="grid2" style="margin-top:10px"><label>Every' + num("loyalty.every", R.loyalty.every, "orders") + "</label><label>Reward" + num("loyalty.reward", birr(R.loyalty.reward), "birr off") + "</label></div></div>" +
       (owner ? '<div style="margin:0 16px"><button class="btn block" data-saverules>SAVE SHOP RULES <i>✓</i></button></div>' : "") +
       promosCard(owner) + builderCard() + paymentsCard() + '<div style="height:40px"></div>';
+  }
+  // the owner: what each take-away item is packed in, and what the customer pays for it
+  const PACK_LABEL = { box: "📦 Box", foil: "🧻 Foil", none: "— None" };
+  function packCard(P, num, dis) {
+    const secs = shopRules.sections || [];
+    return '<div class="card"><h3>Pizza box and foil</h3><p class="hint" style="margin:0 0 8px">Added to the bill for every item: 2 pizzas = 2 boxes. ' +
+      "Set a price to 0 to stop charging it.</p>" +
+      '<div class="grid2"><label>Pizza box' + num("packaging.box", birr(P.box), "birr each") + "</label><label>Foil" + num("packaging.foil", birr(P.foil), "birr each") + "</label></div>" +
+      (secs.length ? '<div class="hint" style="margin-top:12px">Each menu section goes in</div><div class="list">' + secs.map((c) =>
+        '<div class="li wrap"><span><b>' + esc(c.name) + '</b></span><span class="inv-row pack">' + ["box", "foil", "none"].map((k) =>
+          '<button class="chip' + (c.kind === k ? " on" : "") + '" data-packkind="' + esc(c.id) + '" data-kind="' + k + '"' + dis + ">" + PACK_LABEL[k] + "</button>").join("") + "</span></div>").join("") + "</div>" : "") +
+      '<p class="hint" style="margin:8px 0 0">Example: 2 pizzas and 1 burger = ' + money(2 * P.box + P.foil) + " packing.</p></div>";
   }
   // ---------------- managers: the pop-up in the customer app ----------------
   const ANN_LOOKS = [["holiday", "🎉", "Holiday"], ["hot", "🔥", "Offer"], ["new", "🍔", "New dish"], ["info", "📢", "News"]];
@@ -884,6 +900,8 @@
     for (const k of ["new_min", "customer_min", "norider_min"]) R.alarms[k] = n("alarms." + k) || R.alarms[k];
     R.schedule.min_ahead = n("schedule.min_ahead") || 30; R.schedule.max_days = n("schedule.max_days") || 2;
     R.loyalty.every = n("loyalty.every") || 10; R.loyalty.reward = cents(val("loyalty.reward") || 0);
+    R.packaging.box = cents(val("packaging.box") || 0); R.packaging.foil = cents(val("packaging.foil") || 0);
+    R.packaging.kinds = Object.fromEntries((shopRules.sections || []).map((c) => [c.id, c.kind]));
     return R;
   }
 
@@ -1111,6 +1129,11 @@
       const [g, k] = d.rtoggle.split(".");
       const R = readRules(); R[g][k] = !R[g][k]; shopRules.rules = R;
       lastSig = ""; paint(); return;
+    }
+    if (d.packkind) {
+      const R = readRules(); const c = (shopRules.sections || []).find((x) => x.id === d.packkind);
+      if (c) { c.kind = d.kind; R.packaging.kinds[c.id] = d.kind; }
+      shopRules.rules = R; lastSig = ""; paint(); haptic("light"); return;
     }
     if (d.day !== undefined) {
       const R = readRules(); const i = Number(d.day);

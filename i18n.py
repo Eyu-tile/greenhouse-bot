@@ -160,6 +160,14 @@ T = {
         "om": "✅ Ajajni <b>{code}</b> galmaa'eera! Maaloo yeroo fudhattan {total} kaffalaa.",
     },
     "conf_for": {"en": "\n🗓 For <b>{when}</b>", "am": "\n🗓 ለ<b>{when}</b>", "om": "\n🗓 <b>{when}</b>f"},
+    # the bill: every line of what the customer pays
+    "pack_box": {"en": "Pizza box", "am": "የፒዛ ሳጥን", "om": "Saanduqa piizaa"},
+    "pack_foil": {"en": "Foil", "am": "ፎይል", "om": "Foyilii"},
+    "bill_h": {"en": "🧾 <b>Your bill</b>", "am": "🧾 <b>የእርስዎ ሂሳብ</b>", "om": "🧾 <b>Herrega keessan</b>"},
+    "bill_delivery": {"en": "Delivery", "am": "ማድረሻ", "om": "Geejjiba"},
+    "bill_free": {"en": "Free", "am": "ነጻ", "om": "bilisa"},
+    "bill_discount": {"en": "Discount", "am": "ቅናሽ", "om": "Hir'isa"},
+    "bill_total": {"en": "Total", "am": "ጠቅላላ", "om": "Waliigala"},
     "conf_sending": {
         "en": "\n⏳ Sending it to the team…",
         "am": "\n⏳ ለቡድኑ እየላክን ነው…",

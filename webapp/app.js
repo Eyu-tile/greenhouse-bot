@@ -80,7 +80,24 @@
   function fresh() { return quote && quoteKey === JSON.stringify(quoteBody()) ? quote : null; }
   function fee() { const q = fresh(); return form.fulfillment === "delivery" ? (q ? q.fee : baseFee()) : 0; }
   function discount() { const q = fresh(); return q ? q.discount : 0; }
-  function total() { const q = fresh(); return q ? q.total : subtotal() + fee(); }
+  // take-away packing: a box for each pizza, foil for each other dish (the owner sets the prices; 0 = none)
+  function packLines() {
+    const q = fresh();
+    if (q && q.pack) return q.pack;
+    const P = M.packaging || {};
+    const n = { box: 0, foil: 0 };
+    lines().forEach((l) => {
+      const kind = (P.kinds || {})[l.r.item.category] || (l.r.item.build ? "foil" : "none");
+      if (kind in n) n[kind] += l.qty;
+    });
+    return ["box", "foil"].filter((k) => P[k] > 0 && n[k]).map((k) => ({ kind: k, qty: n[k], unit: P[k], total: P[k] * n[k] }));
+  }
+  function packTotal() { return packLines().reduce((a, x) => a + x.total, 0); }
+  function total() { const q = fresh(); return q ? q.total : subtotal() + fee() + packTotal(); }
+  function packRows(pack) {
+    return (pack || []).map((x) => '<div class="sum"><span>' + (x.kind === "box" ? "📦 " : "🧻 ") + x.qty + " × " + T("pack_" + x.kind) +
+      ' <small class="muted">· ' + money(x.unit) + "</small></span><span>" + money(x.total) + "</span></div>").join("");
+  }
   function itemQty(id) { return lines().filter((l) => l.r.item.id === id).reduce((a, l) => a + l.qty, 0); }
   function add(key, n) {
     cart[key] = Math.max(0, Math.min(99, (cart[key] || 0) + n));
@@ -556,7 +573,7 @@
       '<div class="track-hero"><div class="kicker">' + esc(stepLabel(o)) + '</div><h1 class="display">' + esc(liveHint(o) || (o.status === "delivered" ? t("enjoy") : "")) + "</h1></div>" +
       code + rider + mapCard + stepper + rate +
       '<div class="card receipt"><h3>' + (o.fulfillment === "pickup" ? T("pickup_order") : T("delivery_order")) + "</h3>" + o.lines.map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.name) +
-        "</span><span>" + money(l.total) + "</span></div>").join("") + feeLine + disc + '<div class="sum total"><span>' + T("total") + "</span><b>" + money(o.total) + "</b></div>" + cancel + "</div></div>";
+        "</span><span>" + money(l.total) + "</span></div>").join("") + packRows(o.pack) + feeLine + disc + '<div class="sum total"><span>' + T("total") + "</span><b>" + money(o.total) + "</b></div>" + cancel + "</div></div>";
     if (showMap) drawTrack(o).catch(() => {});
   }
   async function drawTrack(o) {
@@ -870,11 +887,16 @@
   function sumCard() {
     const q = fresh();
     const km = q && q.km != null && form.fulfillment === "delivery" ? ' <small class="muted">· ' + esc(kmText(q.km)) + "</small>" : "";
-    return '<div class="sum"><span>' + T("subtotal") + "</span><span>" + money(subtotal()) + '</span></div><div class="sum"><span>' + (form.fulfillment === "delivery" ? T("delivery_l") : T("pickup_l")) + km + "</span>" +
+    const pay = payments().find((p) => p.id === form.payment);
+    // the bill: every dish, each box and foil, delivery, discount, the total, and how it's paid
+    return "<h3>" + T("bill_h") + "</h3>" + lines().map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.r.name) + "</span><span>" + money(l.r.price * l.qty) + "</span></div>").join("") +
+      '<div class="sum sub"><span>' + T("subtotal") + "</span><span>" + money(subtotal()) + "</span></div>" + packRows(packLines()) +
+      '<div class="sum"><span>' + (form.fulfillment === "delivery" ? T("delivery_l") : T("pickup_l")) + km + "</span>" +
       (fee() ? "<span>" + money(fee()) + "</span>" : '<span class="free">' + T("free") + "</span>") + "</div>" +
       (discount() ? '<div class="sum disc"><span>' + T("discount") + "</span><span>−" + money(discount()) + "</span></div>" : "") +
       (form.when ? '<div class="sum"><span>🕒 ' + T("sched_line", { when: whenText(form.when) }) + "</span><span></span></div>" : "") +
-      '<div class="sum total"><span>' + T("total") + "</span><b>" + money(total()) + "</b></div>";
+      '<div class="sum total"><span>' + T("total") + "</span><b>" + money(total()) + "</b></div>" +
+      (pay ? '<div class="sum paywith"><span>' + T("bill_pay") + "</span><span>" + pay.ic + " " + esc(pay.t) + "</span></div>" : "");
   }
   function problem() {
     const gone = lines().filter((l) => l.r.item.sold_out);

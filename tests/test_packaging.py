@@ -1,0 +1,98 @@
+"""Take-away packing: a pizza box for each pizza, foil for each other dish, none for drinks and extras.
+The owner sets the prices (0 = not charged) and which menu section takes which; the customer sees every line
+of it on the bill."""
+from __future__ import annotations
+
+import pytest
+
+import rules as R
+from menu import load_menu_file, load_restaurant
+from tests.e2e_helpers import ADMIN, COOK, CUSTOMER, OWNER, bot_of, setup_team, team_harness
+from tests.test_staff import Api
+
+BOX, FOIL = 1500, 500      # ETB 15 a box, ETB 5 a foil (cents)
+CART = {"pizza-0:l": 2, "burger-0": 1, "juice-0": 1, "extra-0:m": 1}
+
+
+def _menu():
+    return load_menu_file(load_restaurant("restaurant.json"), "menu_snapshot.json")
+
+
+def test_each_section_has_a_sensible_default():
+    assert R.default_pack_kind("pizza", "Pizza") == "box"
+    for cat in ("burger", "sandwiches", "breakfast", "snacks"):
+        assert R.default_pack_kind(cat, cat.title()) == "foil", cat
+    for cat in ("shake", "juice", "beverage", "extra"):
+        assert R.default_pack_kind(cat, cat.title()) == "none", cat
+
+
+def test_one_box_or_foil_per_item_and_nothing_when_unpriced():
+    m = _menu()
+    pack = {"box": BOX, "foil": FOIL, "kinds": {}}
+    lines = R.packaging_lines(m, CART, pack)
+    assert lines == [{"kind": "box", "qty": 2, "unit": BOX, "total": 2 * BOX},
+                     {"kind": "foil", "qty": 1, "unit": FOIL, "total": FOIL}]
+    assert R.packaging_total(lines) == 2 * BOX + FOIL
+    # nothing is charged until the owner sets a price
+    assert R.packaging_lines(m, CART, {"box": 0, "foil": 0, "kinds": {}}) == []
+    # the owner's own choice for a section wins over the default
+    lines = R.packaging_lines(m, CART, {"box": BOX, "foil": FOIL, "kinds": {"burger": "none", "juice": "foil"}})
+    assert lines == [{"kind": "box", "qty": 2, "unit": BOX, "total": 2 * BOX},
+                     {"kind": "foil", "qty": 1, "unit": FOIL, "total": FOIL}]   # the juice now, not the burger
+
+
+def test_the_owner_s_packing_rules_are_checked():
+    cur = R.merge_rules("")
+    out = R.clean_rules({"packaging": {"box": 1500, "foil": 500, "kinds": {"pizza": "box", "snacks": "none"}}}, cur)
+    assert out["packaging"] == {"box": 1500, "foil": 500, "kinds": {"pizza": "box", "snacks": "none"}}
+    for bad in ({"box": -1}, {"foil": "lots"}, {"kinds": {"pizza": "bag"}}, {"kinds": ["pizza"]},
+                {"kinds": {"<b>": "box"}}):
+        with pytest.raises(ValueError):
+            R.clean_rules({"packaging": bad}, cur)
+
+
+async def test_the_bill_shows_every_box_and_foil_and_the_total_adds_up(tmp_path):
+    async with team_harness(tmp_path, webapp_url="https://gh.example/app") as h, Api(h) as api:
+        await setup_team(h, api)
+        # only the owner sets the prices
+        assert (await api.post("/api/staff/rules", ADMIN, rules={"packaging": {"box": BOX}})).status_code == 403
+        res = await api.ok("/api/staff/rules", OWNER, rules={"packaging": {"box": BOX, "foil": FOIL}})
+        sections = {c["id"]: c["kind"] for c in res["sections"]}
+        assert sections["pizza"] == "box" and sections["burger"] == "foil" and sections["juice"] == "none"
+        # the customer app knows the prices and what each section takes, so its total is right at once
+        menu = (await api.c.get("/api/menu")).json()
+        assert menu["packaging"]["box"] == BOX and menu["packaging"]["kinds"]["pizza"] == "box"
+
+        b = bot_of(h)
+        q = await api.ok("/api/quote", CUSTOMER, cart=CART, fulfillment="pickup")
+        assert q["pack"] == [{"kind": "box", "qty": 2, "unit": BOX, "total": 2 * BOX},
+                             {"kind": "foil", "qty": 1, "unit": FOIL, "total": FOIL}]
+        assert q["packaging"] == 2 * BOX + FOIL
+        assert q["total"] == q["subtotal"] + q["fee"] + q["packaging"] - q["discount"]
+
+        await api.ok("/api/order", CUSTOMER, cart=CART, fulfillment="pickup", payment="cash", phone="0917000111")
+        o = b.store.latest_order(CUSTOMER["id"])
+        assert o.packaging == 2 * BOX + FOIL and o.total == o.subtotal + o.packaging
+        # the customer's chat gets the whole bill
+        bill = h.all_text(CUSTOMER["id"])
+        assert "Your bill" in bill and "2 × Pizza box (ETB 15) — ETB 30" in bill and "1 × Foil (ETB 5) — ETB 5" in bill
+        assert f"Total — {b.menu.money(o.total)}" in bill
+        # their tracking screen lists it too
+        mine = (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]
+        assert mine["pack"] == o.pack and mine["total"] == o.total
+        # the cashier sees it on the board; the kitchen never sees money
+        board = await api.ok("/api/staff/board", ADMIN)
+        card = next(x for x in board["orders"] if x["id"] == o.id)
+        assert card["pack"] == o.pack and card["total"] == o.total
+        kitchen = await api.ok("/api/staff/board", COOK)
+        assert all("pack" not in x and "total" not in x for x in kitchen["orders"])
+        # and the sales sheet has its own column
+        csv_text = b.csv_bytes(1).decode("utf-8-sig")
+        assert "packaging" in csv_text.splitlines()[0] and ",35.0," in csv_text
+
+
+async def test_no_price_set_means_no_packing_lines(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        q = await api.ok("/api/quote", CUSTOMER, cart=CART, fulfillment="pickup")
+        assert q["pack"] == [] and q["packaging"] == 0 and q["total"] == q["subtotal"]

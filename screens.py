@@ -237,17 +237,37 @@ def ask_phone() -> tuple[str, ReplyKeyboardMarkup]:
     return "📞 What number can the rider call? Tap the button below, or type it.", kb
 
 
-def order_lines(menu: Menu, cart_: dict[str, int], delivery: bool, quote: dict | None = None) -> str:
-    body = "\n".join(f"{q} × {escape(n)} — {menu.money(t)}" for _, n, q, t in menu.cart_lines(cart_))
-    fee = quote["fee"] if quote else menu.restaurant.delivery_fee
+def bill_lines(menu: Menu, lines, pack: list | None, delivery: bool, fee: int, discount: int, promo: str,
+               total: int, km: float | None = None, lang: str = "en") -> str:
+    """Everything the customer pays, line by line: the dishes, a box per pizza and foil per dish, delivery,
+    any discount, the total."""
+    rows = [f"{q} × {escape(n)} — {menu.money(t)}" for _, n, q, t in lines]
+    for x in pack or []:
+        icon = "📦" if x.get("kind") == "box" else "🧻"
+        rows.append(f"{icon} {x['qty']} × {tr(lang, 'pack_' + x['kind'])} ({menu.money(x['unit'])}) — "
+                    f"{menu.money(x['total'])}")
     if delivery:
-        km = f" ({quote['km']:g} km)" if quote and quote.get("km") is not None else ""
-        body += f"\nDelivery{km} — {menu.money(fee) if fee else 'Free 🛵'}"
-    if quote and quote.get("discount"):
-        label = "🎁 Loyalty reward" if quote["promo"] == "LOYALTY" else f"🏷 {escape(quote['promo'])}"
-        body += f"\n{label} — −{menu.money(quote['discount'])}"
+        dist = f" ({km:g} km)" if km is not None else ""
+        rows.append(f"🛵 {tr(lang, 'bill_delivery')}{dist} — {menu.money(fee) if fee else tr(lang, 'bill_free')}")
+    if discount:
+        label = "🎁 " + tr(lang, "bill_discount") if promo in ("", "LOYALTY") else f"🏷 {escape(promo)}"
+        rows.append(f"{label} — −{menu.money(discount)}")
+    rows.append(f"<b>{tr(lang, 'bill_total')} — {menu.money(total)}</b>")
+    return "\n".join(rows)
+
+
+def order_bill(menu: Menu, o: Order, lang: str = "en") -> str:
+    """The bill of a placed order, from what was saved with it."""
+    return bill_lines(menu, lines_of(menu, o), o.pack, o.is_delivery, o.delivery_fee, o.discount, o.promo,
+                      o.total, lang=lang)
+
+
+def order_lines(menu: Menu, cart_: dict[str, int], delivery: bool, quote: dict | None = None) -> str:
+    fee = quote["fee"] if quote else menu.restaurant.delivery_fee
     total = quote["total"] if quote else menu.total(cart_, delivery)
-    return body + f"\n<b>Total — {menu.money(total)}</b>"
+    return bill_lines(menu, menu.cart_lines(cart_), (quote or {}).get("pack"), delivery, fee,
+                      (quote or {}).get("discount", 0), (quote or {}).get("promo", ""), total,
+                      km=(quote or {}).get("km"))
 
 
 def summary(menu: Menu, cart_: dict[str, int], notes: str, fulfillment_: str, address: str, phone: str,
@@ -300,7 +320,7 @@ def confirmed(menu: Menu, o: Order, lang: str = "en") -> str:
                   total=menu.money(o.total))
     if o.scheduled_for:
         head += tr(lang, "conf_for", when=when(o.scheduled_for))
-    return head + tr(lang, "conf_sending")
+    return head + "\n\n" + tr(lang, "bill_h") + "\n" + order_bill(menu, o, lang) + "\n" + tr(lang, "conf_sending")
 
 
 def human_started(menu: Menu) -> Screen:

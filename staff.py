@@ -820,7 +820,7 @@ class StaffMixin:
                        delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid)
             return out
         out.update(customer=o.customer_name, user_id=o.user_id, address=o.address, phone=o.phone,
-                   total=o.total, delivery_fee=o.delivery_fee, payment=o.payment, paid=o.paid,
+                   total=o.total, delivery_fee=o.delivery_fee, pack=o.pack, payment=o.payment, paid=o.paid,
                    has_receipt=bool(o.receipt_file), receipt_note=self._receipt_note(o), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
                    rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked,
                    reject_reason=reject_reason_text(o.reject_reason))
@@ -930,7 +930,7 @@ class StaffMixin:
                 continue
             j = self.order_json(o, KITCHEN)
             j.update(total=o.total, payment=o.payment, paid=o.paid, lat=o.lat, lon=o.lon, discount=o.discount,
-                     delivery_fee=o.delivery_fee, rider_rating=o.rider_rating, feedback=o.feedback,
+                     delivery_fee=o.delivery_fee, pack=o.pack, rider_rating=o.rider_rating, feedback=o.feedback,
                      can_cancel=o.status == db.NEW,
                      reject_reason=reject_reason_text(o.reject_reason, self.lang_for(user_id))
                      if o.status == db.REJECTED else "",
