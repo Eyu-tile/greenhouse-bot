@@ -96,3 +96,38 @@ async def test_no_price_set_means_no_packing_lines(tmp_path):
         await setup_team(h, api)
         q = await api.ok("/api/quote", CUSTOMER, cart=CART, fulfillment="pickup")
         assert q["pack"] == [] and q["packaging"] == 0 and q["total"] == q["subtotal"]
+
+
+async def test_the_receipt_step_shows_the_whole_bill(tmp_path):
+    """Paying by transfer: the screen that takes the receipt lists the boxes, foil and delivery too, and
+    still does after the app is closed and opened again."""
+    async with team_harness(tmp_path, transfer=True, webapp_url="https://gh.example/app") as h, Api(h) as api:
+        await setup_team(h, api)
+        await api.ok("/api/staff/rules", OWNER, rules={"packaging": {"box": BOX, "foil": FOIL}})
+        res = await api.ok("/api/order", CUSTOMER, cart=CART, fulfillment="delivery", payment="tr:0",
+                           address="Hermata, blue gate", phone="0917000111")
+        assert res["next"] == "receipt"
+        bill = res["bill"]
+        assert bill["pack"] == [{"kind": "box", "qty": 2, "unit": BOX, "total": 2 * BOX},
+                                {"kind": "foil", "qty": 1, "unit": FOIL, "total": FOIL}]
+        assert bill["delivery"] is True and "fee" in bill
+        assert bill["total"] == res["total"] == bill["subtotal"] + bill["fee"] + 2 * BOX + FOIL - bill["discount"]
+        assert [x["qty"] for x in bill["lines"]] == [2, 1, 1, 1]
+        # opened again later: the same bill comes back with the account to pay
+        me = await api.ok("/api/me", CUSTOMER)
+        assert me["awaiting_receipt"]["bill"] == bill and me["awaiting_receipt"]["total"] == res["total"]
+
+
+async def test_the_chat_transfer_message_has_the_whole_bill(tmp_path):
+    import screens
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        await api.ok("/api/staff/rules", OWNER, rules={"packaging": {"box": BOX, "foil": FOIL}})
+        b = bot_of(h)
+        s = b.store.get_session(CUSTOMER["id"], CUSTOMER["id"])
+        s.cart, s.fulfillment = dict(CART), "pickup"
+        q = b.session_quote(s)
+        account = {"name": "telebirr", "account": "0917000000"}
+        text = screens.transfer_instructions(b.menu, account, q["total"], "en", b.bill_of(s, q)).text
+        assert "Your bill" in text and "2 × Pizza box (ETB 15) — ETB 30" in text and "1 × Foil (ETB 5) — ETB 5" in text
+        assert f"Total — {b.menu.money(q['total'])}" in text

@@ -647,6 +647,13 @@ class RestaurantBot(StaffMixin, OpsMixin):
             return tr(lang, "zone_error", error=escape(q["error"]))
         return None
 
+    def bill_of(self, s: Session, q: dict) -> dict:
+        """The whole bill the customer was shown (dishes, boxes and foil, delivery, discount, total), kept
+        with a transfer so the receipt screen can show what the money is for."""
+        return {"lines": [{"name": n, "qty": qty, "total": t} for _, n, qty, t in self.menu.cart_lines(s.cart)],
+                "subtotal": q["subtotal"], "pack": q.get("pack") or [], "delivery": s.fulfillment == "delivery",
+                "fee": q["fee"], "km": q.get("km"), "discount": q["discount"], "promo": q["promo"], "total": q["total"]}
+
     def _set_pending(self, user_id: int, value: dict | None) -> None:
         """What the customer was shown for a transfer (total, promo, later time). Every payment choice
         rewrites it, so an old promo or time can never reach a later receipt."""
@@ -680,8 +687,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 s.stage = "receipt"
                 s.pay_method = accounts[n]["name"]
                 self.store.save_session(s)
-                self._set_pending(s.user_id, {"at": time.time(), "total": total, "promo": "", "scheduled_for": None})
-                return await self.render(update, ctx, screens.transfer_instructions(m, accounts[n], total, lang))
+                bill = self.bill_of(s, q)
+                self._set_pending(s.user_id, {"at": time.time(), "total": total, "promo": "", "scheduled_for": None,
+                                              "bill": bill})
+                return await self.render(update, ctx, screens.transfer_instructions(m, accounts[n], total, lang, bill))
         if method == "card" and self.cfg.payment_provider_token:
             prices = [LabeledPrice(f"{n_} × {n}"[:32], t) for _, n, n_, t in m.cart_lines(s.cart)]
             if s.fulfillment == "delivery" and q["fee"]:
@@ -861,8 +870,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
             return None
         for n, a in enumerate(self.menu.restaurant.active_transfer_accounts):
             if a["name"] == s.pay_method:
-                return {"total": total, "account": {"index": n, "name": a["name"], "account": a["account"],
-                                                    "holder": a.get("holder", ""), "kind": a.get("kind") or R.account_kind(a["name"])}}
+                bill = pending.get("bill")
+                return {"total": total, "bill": bill if isinstance(bill, dict) else None,
+                        "account": {"index": n, "name": a["name"], "account": a["account"],
+                                    "holder": a.get("holder", ""), "kind": a.get("kind") or R.account_kind(a["name"])}}
         return None
 
     def _keep_receipt(self, order_id: int, receipt: AppReceipt) -> str:
@@ -1043,11 +1054,11 @@ class RestaurantBot(StaffMixin, OpsMixin):
         if 0 <= n < len(accounts):
             # the chat that takes the receipt can't carry these; keep them for when it arrives
             self._set_pending(s.user_id, {"scheduled_for": scheduled_for, "promo": q["promo"], "at": time.time(),
-                                          "total": total})
+                                          "total": total, "bill": self.bill_of(s, q)})
             account = accounts[n]
             s.stage, s.pay_method = "receipt", account["name"]
             self.store.save_session(s)   # the app shows where to pay and takes the receipt: nothing in the chat
-            return {"ok": True, "next": "receipt", "total": total, "account": account}
+            return {"ok": True, "next": "receipt", "total": total, "account": account, "bill": self.bill_of(s, q)}
         if method == "card" and self.cfg.payment_provider_token:
             if scheduled_for or (q["discount"] and q["promo"] != "LOYALTY"):
                 raise ValueError(tr(lang, "card_no_promo"))

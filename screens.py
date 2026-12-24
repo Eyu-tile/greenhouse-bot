@@ -256,6 +256,14 @@ def bill_lines(menu: Menu, lines, pack: list | None, delivery: bool, fee: int, d
     return "\n".join(rows)
 
 
+def bill_text(menu: Menu, bill: dict, lang: str = "en") -> str:
+    """A bill kept as data (bot.bill_of) as chat text."""
+    lines = [("", str(x.get("name", "")), int(x.get("qty") or 0), int(x.get("total") or 0)) for x in bill.get("lines") or []]
+    return bill_lines(menu, lines, bill.get("pack"), bool(bill.get("delivery")), int(bill.get("fee") or 0),
+                      int(bill.get("discount") or 0), str(bill.get("promo") or ""), int(bill.get("total") or 0),
+                      km=bill.get("km"), lang=lang)
+
+
 def order_bill(menu: Menu, o: Order, lang: str = "en") -> str:
     """The bill of a placed order, from what was saved with it."""
     return bill_lines(menu, lines_of(menu, o), o.pack, o.is_delivery, o.delivery_fee, o.discount, o.promo,
@@ -296,10 +304,12 @@ def summary(menu: Menu, cart_: dict[str, int], notes: str, fulfillment_: str, ad
     return Screen(text, Kb(rows))
 
 
-def transfer_instructions(menu: Menu, account: dict, total: int, lang: str = "en") -> Screen:
+def transfer_instructions(menu: Menu, account: dict, total: int, lang: str = "en", bill: dict | None = None) -> Screen:
     holder = f"\n👤 {escape(account['holder'])}" if account.get("holder") else ""
     text = tr(lang, "transfer", name=escape(account["name"]), total=menu.money(total),
               account=escape(account["account"]), holder=holder)
+    if bill:   # what the money is for, line by line, so the amount makes sense
+        text += "\n\n" + tr(lang, "bill_h") + "\n" + bill_text(menu, bill, lang)
     return Screen(text, Kb([[Btn(tr(lang, "btn_other_pay"), callback_data="checkout")]]))
 
 

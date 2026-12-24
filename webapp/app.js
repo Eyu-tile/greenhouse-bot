@@ -884,20 +884,28 @@
       (form.promo ? '<button class="chip" data-promo="clear">' + T("remove") + "</button>" : '<button class="chip" data-promo="apply">' + T("apply") + "</button>") + "</div>" +
       '<div id="promo-note">' + promoNote() + "</div></div>";
   }
-  function sumCard() {
+  // the bill as data: what the customer is about to pay, line by line (kept for the receipt and done screens)
+  function currentBill() {
     const q = fresh();
-    const km = q && q.km != null && form.fulfillment === "delivery" ? ' <small class="muted">· ' + esc(kmText(q.km)) + "</small>" : "";
     const pay = payments().find((p) => p.id === form.payment);
-    // the bill: every dish, each box and foil, delivery, discount, the total, and how it's paid
-    return "<h3>" + T("bill_h") + "</h3>" + lines().map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.r.name) + "</span><span>" + money(l.r.price * l.qty) + "</span></div>").join("") +
-      '<div class="sum sub"><span>' + T("subtotal") + "</span><span>" + money(subtotal()) + "</span></div>" + packRows(packLines()) +
-      '<div class="sum"><span>' + (form.fulfillment === "delivery" ? T("delivery_l") : T("pickup_l")) + km + "</span>" +
-      (fee() ? "<span>" + money(fee()) + "</span>" : '<span class="free">' + T("free") + "</span>") + "</div>" +
-      (discount() ? '<div class="sum disc"><span>' + T("discount") + "</span><span>−" + money(discount()) + "</span></div>" : "") +
-      (form.when ? '<div class="sum"><span>🕒 ' + T("sched_line", { when: whenText(form.when) }) + "</span><span></span></div>" : "") +
-      '<div class="sum total"><span>' + T("total") + "</span><b>" + money(total()) + "</b></div>" +
-      (pay ? '<div class="sum paywith"><span>' + T("bill_pay") + "</span><span>" + pay.ic + " " + esc(pay.t) + "</span></div>" : "");
+    return { lines: lines().map((l) => ({ name: l.r.name, qty: l.qty, total: l.r.price * l.qty })), subtotal: subtotal(), pack: packLines(),
+      delivery: form.fulfillment === "delivery", fee: fee(), km: q && q.km != null ? q.km : null, discount: discount(), total: total(),
+      when: form.when || null, pay: pay ? pay.ic + " " + pay.t : "" };
   }
+  // every dish, each box and foil, delivery, discount, the total, and how it's paid
+  function billHTML(b) {
+    const km = b.delivery && b.km != null ? ' <small class="muted">· ' + esc(kmText(b.km)) + "</small>" : "";
+    const sub = b.subtotal != null ? b.subtotal : (b.lines || []).reduce((a, l) => a + l.total, 0);
+    return "<h3>" + T("bill_h") + "</h3>" + (b.lines || []).map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.name) + "</span><span>" + money(l.total) + "</span></div>").join("") +
+      '<div class="sum sub"><span>' + T("subtotal") + "</span><span>" + money(sub) + "</span></div>" + packRows(b.pack) +
+      '<div class="sum"><span>' + (b.delivery ? T("delivery_l") : T("pickup_l")) + km + "</span>" +
+      (b.fee ? "<span>" + money(b.fee) + "</span>" : '<span class="free">' + T("free") + "</span>") + "</div>" +
+      (b.discount ? '<div class="sum disc"><span>' + T("discount") + "</span><span>−" + money(b.discount) + "</span></div>" : "") +
+      (b.when ? '<div class="sum"><span>🕒 ' + T("sched_line", { when: whenText(b.when) }) + "</span><span></span></div>" : "") +
+      '<div class="sum total"><span>' + T("total") + "</span><b>" + money(b.total) + "</b></div>" +
+      (b.pay ? '<div class="sum paywith"><span>' + T("bill_pay") + "</span><span>" + esc(b.pay) + "</span></div>" : "");
+  }
+  function sumCard() { return billHTML(currentBill()); }
   function problem() {
     const gone = lines().filter((l) => l.r.item.sold_out);
     const q = fresh();
@@ -1056,7 +1064,7 @@
     if (form.fulfillment === "delivery" && !form.address.trim() && form.lat == null) return fail(t("need_address"));
     if (form.fulfillment === "delivery" && form.phone.replace(/\D/g, "").length < 9) return fail(t("need_phone"));
     placing = true; cartBits();
-    const placedLines = lines(), ful = form.fulfillment, when = form.when, q = fresh(), qty = count();
+    const placedLines = lines(), ful = form.fulfillment, when = form.when, q = fresh(), qty = count(), placedBill = currentBill();
     const body = { cart, fulfillment: ful, address: form.address, phone: form.phone, notes: form.notes, payment: form.payment,
       lat: form.lat, lon: form.lon, promo: form.promo, scheduled_for: when, expect_total: q ? q.total : null, order_key: orderKey() };
     let res = null;
@@ -1089,7 +1097,7 @@
       dropKey();
       tg.openInvoice(res.invoice_url, (status) => {
         placing = false;
-        if (status === "paid") { clearCart(); renderDone({ next: "paid", total: res.total, lines: placedLines, fulfillment: ful }); }
+        if (status === "paid") { clearCart(); renderDone({ next: "paid", total: res.total, lines: placedLines, fulfillment: ful, bill: placedBill }); }
         else renderCart();
       });
       return;
@@ -1101,7 +1109,8 @@
       openPayPage(res.checkout_url);
       return go("chapa");
     }
-    Object.assign(res, { lines: placedLines, fulfillment: ful, when });
+    // the server's own copy of the bill for a transfer (what it will check the receipt against), else ours
+    Object.assign(res, { lines: placedLines, fulfillment: ful, when, bill: Object.assign({}, placedBill, res.bill || {}, { pay: placedBill.pay, when }) });
     clearCart();
     renderDone(res);
   }
@@ -1202,7 +1211,7 @@
       const r = await api("/api/receipt", { file: f.data }, 60000);
       rcBusy = false; me.awaiting = null;
       renderDone({ next: "placed", code: r.code, total: r.total, drop_code: r.drop_code, fulfillment: r.fulfillment || (doneRes && doneRes.fulfillment),
-        lines: doneRes && doneRes.lines, when: doneRes && doneRes.when });
+        lines: doneRes && doneRes.lines, when: doneRes && doneRes.when, bill: doneRes && doneRes.bill });
     } catch (e) {
       rcBusy = false;
       if (btn) { btn.disabled = false; btn.innerHTML = T("upload_receipt") + " <i>📎</i>"; }
@@ -1311,9 +1320,9 @@
     if (!pendingPay()) return;   // cancelled meanwhile
     if (r.status === "paid") {
       clearInterval(payTimer); store.remove("gh_chapa");
-      const placedLines = lines(), ful = form.fulfillment;
+      const placedLines = lines(), ful = form.fulfillment, placedBill = Object.assign(currentBill(), { total: p.total });
       clearCart();
-      renderDone({ next: "paid", code: r.code, total: p.total, lines: placedLines, fulfillment: ful });
+      renderDone({ next: "paid", code: r.code, total: p.total, lines: placedLines, fulfillment: ful, bill: placedBill });
     } else if (r.status === "failed" || r.status === "unknown" || r.status === "cancelled") {
       clearInterval(payTimer); store.remove("gh_chapa");
       if (view === "chapa") { go("cart"); if (r.status !== "cancelled") showOrderErr(t("chapa_failed")); }
@@ -1357,7 +1366,8 @@
     }
     if (res.when) body += '<p class="sched-note">🕒 ' + T("sched_line", { when: whenText(res.when) }) + "</p>";
     if (res.drop_code && res.fulfillment === "delivery") body += '<div class="card code-card"><small>' + T("drop_code_h") + '</small><div class="drop">' + esc(res.drop_code) + "</div><p>" + T("drop_code_s") + "</p></div>";
-    const receipt = res.lines && res.lines.length ? '<div class="card receipt"><h3>' + (res.fulfillment === "pickup" ? T("pickup_order") : T("delivery_order")) + "</h3>" +
+    const receipt = res.bill && res.bill.lines && res.bill.lines.length ? '<div class="card receipt">' + billHTML(res.bill) + "</div>" :
+      res.lines && res.lines.length ? '<div class="card receipt"><h3>' + (res.fulfillment === "pickup" ? T("pickup_order") : T("delivery_order")) + "</h3>" +
       res.lines.map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.r.name) + "</span><span>" + money(l.qty * l.r.price) + "</span></div>").join("") +
       '<div class="sum total"><span>' + T("total") + "</span><b>" + money(res.total) + "</b></div></div>" : "";
     $("#app").innerHTML = '<div class="done"><div class="check"><span>✓</span></div>' + body + receipt +
@@ -1645,7 +1655,8 @@
     if (pendingPay()) go("chapa");   // back from the payment page
     else if (route === "track") go("track");
     else if (route === "build" && M.builder) go("build");
-    else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account });
+    else if (me.awaiting && view === "menu") renderDone({ next: "receipt", total: me.awaiting.total, account: me.awaiting.account,
+      bill: me.awaiting.bill ? Object.assign({ pay: "📱 " + me.awaiting.account.name }, me.awaiting.bill) : null });
     else if (view === "menu") renderMenu();
     if (liveNow) liveNow.finally(() => schedLive()); else kickLive();
     if (dish && view === "menu") return openSheet(dish);   // straight to today's dish
