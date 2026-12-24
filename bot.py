@@ -1030,8 +1030,10 @@ class RestaurantBot(StaffMixin, OpsMixin):
         note = await asyncio.to_thread(self._keep_receipt, o.id, AppReceipt(data, kind, check, fp))
         o = self.store.update_order(o.id, receipt_file=db.APP_RECEIPT, receipt_check=note or "")
         self._order_changed(None)
+        who = ([u for u in self.operators_on_duty() if u != actor["id"]] if self.with_operator(o)
+               else self.ids_with_role("operator", "owner", "admin"))   # (the cashier only once it's theirs)
         await self.later(("group", o.id), ("receipt alert", self._quietly(self.dm(
-            self.ctx, self.ids_with_role("operator", "owner", "admin"),
+            self.ctx, who,
             f"🧾 A receipt was added to <b>{o.code}</b> ({self.menu.money(o.total)}). Please check it.",
             self.staff_app_button("🧾 Check the receipt"), skip=actor["id"]), "receipt alert")))
         return o
@@ -1377,6 +1379,15 @@ class RestaurantBot(StaffMixin, OpsMixin):
             if "not modified" not in str(e).lower():
                 log.warning("could not update kitchen card: %s", e)
 
+    async def tell_payment_checked(self, ctx: Ctx, o: Order) -> None:
+        """The operator (or cashier) confirmed a transfer: the customer hears it before the order is accepted."""
+        if not o.has_chat:
+            return
+        lang = self.lang_for(o.user_id)
+        track = InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "track"), callback_data="track")]])
+        if await self.send(ctx, o.chat_id, tr(lang, "pay_checked", code=o.code), track):
+            self._mark(o, "paytold")
+
     async def notify_customer(self, ctx: Ctx, o: Order) -> None:
         if not o.has_chat:
             return
@@ -1385,7 +1396,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
         r = self.menu.restaurant
         paid_before = o.paid or o.payment in ("card", "chapa")   # an unchecked transfer may never have arrived
         if o.status == db.ACCEPTED:
-            paid = tr(lang, "paid_ok") if o.payment.startswith("transfer") else ""
+            # (not again if the operator's check already told them)
+            told = "paytold" in (self.store.get_order(o.id) or o).alarms.split(",")   # (read now: sent just before)
+            paid = tr(lang, "paid_ok") if o.payment.startswith("transfer") and not told else ""
             if o.scheduled_for and o.scheduled_for - time.time() > (o.eta_min or 0) * 60 + 15 * 60:
                 text = tr(lang, "accepted_later", paid=paid, code=o.code, when=screens.when(o.scheduled_for))
             else:

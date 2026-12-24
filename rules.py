@@ -26,7 +26,8 @@ DEFAULT_RULES = {
     "delivery": {"max_km": 0, "base_fee": None, "per_km": 0, "free_km": 0},
     "hours": {"enabled": False, "open": "08:00", "close": "22:00", "closed_days": []},  # 0 = Monday
     "limits": {"max_open": 2, "verify_cash": True},
-    "alarms": {"new_min": 3, "customer_min": 10, "norider_min": 3},
+    # operator_min: a receipt the operator hasn't checked by then goes to the cashier too
+    "alarms": {"new_min": 3, "customer_min": 10, "norider_min": 3, "operator_min": 5},
     "loyalty": {"enabled": False, "every": 10, "reward": 10000},
     "schedule": {"enabled": True, "min_ahead": 30, "max_days": 2},
     # take-away packing, per item: a box for each pizza, foil for each other dish (drinks and extras get
@@ -87,6 +88,7 @@ def clean_rules(new: dict, current: dict) -> dict:
     num("alarms", "new_min", 1, 60)
     num("alarms", "customer_min", 2, 120)
     num("alarms", "norider_min", 1, 60)
+    num("alarms", "operator_min", 1, 60)
     num("loyalty", "every", 2, 100)
     num("loyalty", "reward", 0, 10_000_00)
     num("schedule", "min_ahead", 10, 24 * 60)

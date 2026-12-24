@@ -166,6 +166,7 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "taken_by_name", "TEXT DEFAULT ''"),
                  ("orders", "table_no", "TEXT DEFAULT ''"),       # dine-in: the table
                  ("orders", "receipt_ok_by", "TEXT DEFAULT ''"),  # who checked the payment receipt
+                 ("orders", "receipt_ok_at", "REAL"),             # and when (the cashier's wait starts there)
                  ("receipts", "fp", "TEXT DEFAULT ''"),           # a tiny thumbnail, to spot the same screenshot twice
                  ("staff", "phone", "TEXT DEFAULT ''"),
                  ("staff", "on_duty", "INTEGER DEFAULT 1"),
@@ -203,7 +204,7 @@ _UNSET = object()
 ORDER_FIELDS = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating_asked", "rider_id", "rider_name",
                 "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon", "alarms", "drop_code",
                 "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment", "items", "pack",
-                "code_fails", "feedback", "reject_reason", "receipt_check", "receipt_ok_by",
+                "code_fails", "feedback", "reject_reason", "receipt_check", "receipt_ok_by", "receipt_ok_at",
                 "source", "taken_by", "taken_by_name", "table_no"}
 
 
@@ -329,6 +330,7 @@ class Order:
     taken_by_name: str = ""
     table_no: str = ""
     receipt_ok_by: str = ""    # the team member who checked the transfer receipt
+    receipt_ok_at: float | None = None
 
     @property
     def is_delivery(self) -> bool:
@@ -797,6 +799,7 @@ class Store:
             reject_reason=row["reject_reason"] or "", receipt_check=row["receipt_check"] or "",
             source=row["source"] or "", taken_by=row["taken_by"], taken_by_name=row["taken_by_name"] or "",
             table_no=row["table_no"] or "", receipt_ok_by=row["receipt_ok_by"] or "",
+            receipt_ok_at=row["receipt_ok_at"],
         )
 
     def board_orders(self, since: float) -> list[Order]:

@@ -22,6 +22,11 @@ T = {
         "am": "{paid}✅ ትዕዛዝ <b>{code}</b> ለ<b>{when}</b> ተረጋግጧል።",
         "om": "{paid}✅ Ajajni <b>{code}</b> <b>{when}</b>f mirkanaa'eera.",
     },
+    "pay_checked": {
+        "en": "✅ We got your payment for <b>{code}</b>. The restaurant confirms your order in a moment.",
+        "am": "✅ ለትዕዛዝ <b>{code}</b> ክፍያዎ ደርሶናል። ምግብ ቤቱ ትዕዛዝዎን በቅርቡ ያረጋግጣል።",
+        "om": "✅ Kaffaltiin ajaja <b>{code}</b> nu ga'eera. Mana nyaataa ajaja keessan yeroo muraasa keessatti ni mirkaneessa.",
+    },
     "paid_ok": {
         "en": "Payment confirmed ✅\n",
         "am": "ክፍያዎ ተረጋግጧል ✅\n",

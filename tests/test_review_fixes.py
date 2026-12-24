@@ -16,12 +16,12 @@ async def test_a_transfer_phone_order_cant_be_accepted_without_a_receipt(tmp_pat
         store = h.app.bot_data["restaurant_bot"].store
         r = await api.ok("/api/staff/order", OPER, **phone_order(payment="tr:0", fulfillment="pickup", address=""))
         oid = r["order"]["id"]
-        bad = await api.act(ADMIN, oid, "accept", eta=20)
+        bad = await api.act(OWNER, oid, "accept", eta=20)   # (even the owner, who may skip the operator)
         assert bad.status_code == 409 and "no receipt" in bad.json()["error"]
         o = store.get_order(oid)
         assert o.status == db.NEW and not o.paid
         await api.ok("/api/staff/attach", OPER, id=oid, file=JPEG)
-        await api.ok("/api/staff/action", ADMIN, id=oid, action="accept", eta=20)   # with a receipt: fine
+        await api.ok("/api/staff/action", OWNER, id=oid, action="accept", eta=20)   # with a receipt: fine
 
 
 async def test_one_screenshot_attached_to_two_phone_orders_is_flagged(tmp_path):

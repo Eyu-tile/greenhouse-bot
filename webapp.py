@@ -963,10 +963,13 @@ def routes(app) -> list:
 
     # ---- running the shop ------------------------------------------------------
     async def duty(request: Request):
-        user, role, body, err = await _staff(request, RIDER)
+        user, role, body, err = await _staff(request, RIDER, OPERATOR)
         if err:
             return err
-        bot.set_duty(user["id"], bool(body.get("on")))
+        on = bool(body.get("on"))
+        bot.set_duty(user["id"], on)
+        if role == OPERATOR:
+            await bot.operator_duty_changed(user["id"], on)
         return JSONResponse(bot.board(user["id"], role))
 
     async def applications(request: Request):

@@ -11,7 +11,6 @@
 
   let role = null;
   let tab = "orders";        // managers: orders | map | menu | team | reports | shop
-  let filter = "new";        // managers' order filter
   let B = null;              // the last board from the server
   let team = null;
   let invite = null;         // { role, link } just created
@@ -37,13 +36,6 @@
   const MANAGER = () => role === "owner" || role === "admin";   // both run the order board
   const OWNER = () => role === "owner";                          // only the owner sees the other tabs (team, shop, menu, map, stats)
   const ROLE_LABEL = { owner: "Owner", admin: "Cashier", operator: "Operator", waiter: "Waiter", kitchen: "Kitchen", rider: "Rider" };   // "admin" is the cashier's stored role
-  const FILTERS = [
-    { id: "new", label: "New", st: ["new"] },
-    { id: "cooking", label: "Cooking", st: ["accepted"] },
-    { id: "ready", label: "Ready", st: ["ready"] },
-    { id: "out", label: "On the way", st: ["out_for_delivery"] },
-    { id: "done", label: "Done", st: ["delivered", "rejected", "cancelled"] },
-  ];
 
   // ---------------- helpers ----------------
   const birr = (c) => (c == null ? "" : String(Math.round(c) / 100));
@@ -147,10 +139,10 @@
     if (nb.v != null) boardV = nb.v;
     B = nb;
     if (offline) { offline = false; showOffline(); }
-    const newCount = B.orders.filter((o) => o.status === "new").length;
-    if (MANAGER() && lastNew >= 0 && newCount > lastNew) { haptic("ok"); toast("🔔 New order!"); }
+    const newCount = B.orders.filter((o) => o.status === "new" && !o.with_operator).length;
+    if (MANAGER() && lastNew >= 0 && newCount > lastNew && !(tab === "orders" && G._view === "staff")) { haptic("ok"); toast("🔔 New order!"); }
     lastNew = newCount;
-    const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + Math.floor(B.now / 60);
+    const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + B.operators_on_duty + Math.floor(B.now / 60);
     if (force || sig !== lastSig) { lastSig = sig; paint(!force); }
     nagRider();
     return "ok";
@@ -218,7 +210,7 @@
     if (OWNER() && tab === "menu") filterStaffMenu();
     if (OWNER() && tab === "map") drawFleet().catch(() => {});
     if (role === "rider" && document.getElementById("rider-slot")) drawRider().catch(() => {});
-    if (role === "kitchen") keepAwake();
+    if (role === "kitchen" || (role === "admin" && tab === "orders")) keepAwake();
   }
   function body() {
     if (role === "kitchen") return kitchen();
@@ -234,24 +226,67 @@
     return board();
   }
 
-  // ---------------- managers: board ----------------
+  // ---------------- managers: the cashier's screen ----------------
+  // Like the kitchen's: one lane per step, the oldest first, one big button for the next step on every card.
+  // TO ACCEPT (approved, or paid in cash or online) → COOKING → READY (a rider, or the customer) → ON THE WAY.
+  // A transfer the operator is still checking waits, dim and without buttons, above the lanes.
+  // Side by side on a tablet or a computer, one under the other on a phone; a sound when one comes in.
+  const isNew = (o) => o.status === "new" && !o.with_operator;
   function board() {
+    cashierAlerts();
     const s = B.stats || {};
-    const counts = Object.fromEntries(FILTERS.map((f) => [f.id, B.orders.filter((o) => f.st.includes(o.status)).length]));
-    const f = FILTERS.find((x) => x.id === filter) || FILTERS[0];
-    const list = B.orders.filter((o) => f.st.includes(o.status));
-    if (f.id !== "done") list.sort((a, b) => a.created - b.created);
-    return '<div class="stats"><div><small>ORDERS</small><b>' + (s.orders || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
-      "</b></div><div><small>TO COLLECT</small><b>" + money(s.cash_open || 0) + "</b></div></div>" +
+    const by = (st) => B.orders.filter((o) => o.status === st);
+    const old = (a, b) => a.created - b.created;
+    const due = (o) => (o.accepted || o.created) + (o.eta || 0) * 60;
+    const checking = B.orders.filter((o) => o.with_operator).sort(old);
+    const fresh = B.orders.filter(isNew).sort(old);
+    const cooking = by("accepted").sort((a, b) => due(a) - due(b));
+    const ready = by("ready").sort((a, b) => (a.ready || 0) - (b.ready || 0));
+    const out = by("out_for_delivery").sort((a, b) => (a.out || 0) - (b.out || 0));
+    const done = B.orders.filter((o) => ["delivered", "rejected", "cancelled"].includes(o.status)).sort((a, b) => (b.done || b.created) - (a.done || a.created));
+    const col = (cls, title, list, empty) => '<section class="kcol ' + cls + '"><div class="kcol-h"><b>' + title + "</b><span>" + list.length + "</span></div>" +
+      (list.length ? list.map(managerCard).join("") : '<div class="kempty">' + empty + "</div>") + "</section>";
+    return '<div class="kbar"><div class="kstats">' +
+        "<span><small>ORDERS</small><b>" + (s.orders || 0) + "</b></span><span><small>SALES</small><b>" + money(s.sales || 0) + "</b></span>" +
+        (s.cash_open ? "<span><small>TO COLLECT</small><b>" + money(s.cash_open) + "</b></span>" : "") + "</div>" +
+        '<div class="kbtns"><button class="mini' + (kSoundOn() ? " on" : "") + '" data-ksound>' + (kSoundOn() ? (kAudioReady() ? "🔔 Sound on" : "🔔 Tap to allow sound") : "🔕 Sound off") + "</button>" +
+        (canFull() ? '<button class="mini" data-kfull>⛶ Full screen</button>' : "") + "</div></div>" +
       (B.shop_open ? (B.open_info && !B.open_info.open ? '<div class="closed">🕒 Closed by the opening hours' + (B.open_info.opens_at ? ": opens " + esc(B.open_info.opens_at) : "") + ". Customers can still order for later.</div>" : "") :
         '<div class="closed">😴 The shop is CLOSED: customers can\'t order. Tap CLOSED above to open.</div>') +
       (B.applications && OWNER() ? '<button class="banner-btn" data-tab="team">🛵 ' + B.applications + " rider application" + (B.applications > 1 ? "s" : "") + " waiting <b>Review →</b></button>" : "") +
       cashCard() +
       (OWNER() ? '<div class="take-wrap take-row"><button class="mini" data-take="phone">📞 Take a phone order</button><button class="mini" data-take="table">🍽 Take a table order</button></div>' : "") +
-      '<nav class="chips staff-chips">' + FILTERS.map((x) => '<button class="chip' + (x.id === filter ? " on" : "") + '" data-filter="' + x.id + '">' + x.label +
-        (counts[x.id] ? '<b class="cnt' + (x.id === "new" ? " hot" : "") + '">' + counts[x.id] + "</b>" : "") + "</button>").join("") + "</nav>" +
-      (list.length ? list.map(managerCard).join("") : '<div class="empty">' + (f.id === "new" ? "No new orders. New ones pop up here (and in your Telegram chat)." : "Nothing here right now.") + "</div>") +
+      (checking.length ? '<div class="sub-h">🧾 THE OPERATOR IS CHECKING THE PAYMENT · ' + checking.length + "</div>" +
+        '<div class="opcheck">' + checking.map(checkingCard).join("") + "</div>" :
+        B.operators_on_duty === 0 && B.has_operators ? '<p class="hint" style="margin:8px 18px 0">⚪️ No operator on duty: you check the transfer receipts.</p>' : "") +
+      '<div class="kds cashier">' +
+        col("k-coming", "TO ACCEPT", fresh, "No new orders.<br><small>Approved and cash orders come here, with a sound.</small>") +
+        col("k-cook", "COOKING", cooking, '<span class="em">🍳</span>Nothing cooking.') +
+        col("k-ready", "READY", ready, "Nothing waiting.") +
+        col("k-out", "ON THE WAY", out, "No rider out.") +
+      "</div>" +
+      (done.length ? '<button class="kdone-h" data-showdone aria-expanded="' + showDone + '">DONE TODAY · ' + done.length + (showDone ? " ▴" : " ▾") + "</button>" + (showDone ? done.map(managerCard).join("") : "") : "") +
       '<div style="height:40px"></div>';
+  }
+  let showDone = false;
+  // a transfer whose receipt the operator hasn't approved yet: the cashier sees it coming, nothing to press
+  function checkingCard(o) {
+    return '<div class="oc ticket faded-soft"><div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
+      sourceTag(o) + schedTag(o) + itemsHtml(o) +
+      '<div class="oc-meta"><div>' + payLine(o) + "</div></div>" +
+      '<div class="kwait">' + (o.has_receipt ? "🧾 Waiting for the operator to approve it" : "⏳ Waiting for the customer's receipt") + "</div>" +
+      '<div class="oc-act"><button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button></div></div>';
+  }
+  // an order reaching TO ACCEPT (new, or just approved by the operator): sound, buzz, flash. Quiet on the first look.
+  let cSeen = null;
+  function cashierAlerts() {
+    const now = B.now, ids = new Set(B.orders.filter(isNew).map((o) => o.id));
+    if (cSeen) {
+      const came = B.orders.filter((o) => isNew(o) && !cSeen.has(o.id));
+      came.forEach((o) => { kFresh[o.id] = now; });
+      if (came.length) { beep([880, 660, 880], 0.18); haptic("ok"); if (navigator.vibrate) navigator.vibrate([200, 100, 200]); toast("🔔 New order to accept: " + came.map((o) => o.code).join(", ")); }
+    }
+    cSeen = ids;
   }
   // riders holding customers' cash: the cashier (or owner) takes it and confirms here
   function cashCard() {
@@ -291,7 +326,7 @@
       actions = '<button class="btn block sm" data-act="done" data-id="' + o.id + '">DELIVERED <i>✓</i></button>';
     }
     const live = !["delivered", "rejected", "cancelled"].includes(o.status);
-    return '<div class="oc">' +
+    return '<div class="oc' + (kFresh[o.id] && B.now - kFresh[o.id] < 25 ? " fresh" : "") + '">' +
       '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
       sourceTag(o) + schedTag(o) + itemsHtml(o) +
       '<div class="oc-meta"><div>👤 ' + esc(o.customer || "Customer") + " " + phoneLink(o.phone) + "</div>" +
@@ -312,7 +347,7 @@
   function takerCard(o, checking) {
     let actions = "";
     if (checking && o.has_receipt) {
-      actions = '<button class="btn block sm" data-act="receipt_ok" data-id="' + o.id + '">RECEIPT OK <i>✓</i></button>' +
+      actions = '<button class="btn block sm" data-act="receipt_ok" data-id="' + o.id + '">' + (role === "operator" ? "APPROVE" : "RECEIPT OK") + " <i>✓</i></button>" +
         '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Problem</button>';
     } else if (checking && o.source === "operator" && role === "operator") {
       actions = '<button class="btn block sm" data-attach="' + o.id + '">📎 ADD THE RECEIPT</button>';
@@ -332,7 +367,10 @@
     const s = B.stats || {};
     const check = B.orders.filter((o) => o.status === "new" && (o.payment || "").startsWith("transfer") && !o.paid).sort((a, b) => a.created - b.created);
     const mine = B.orders.filter((o) => o.source === "operator" && !check.includes(o)).sort((a, b) => b.created - a.created);
-    return '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
+    return '<div class="card duty' + (B.on_duty ? " on" : "") + '"><div class="row-between"><div><b>' + (B.on_duty ? "🟢 On duty" : "⚪️ Off duty") + '</b><div class="hint">' +
+        (B.on_duty ? "Every transfer receipt comes to you first. Approve it, and the cashier gets the order." : "Receipts go straight to the cashier. Switch on when you're at your desk.") + "</div></div>" +
+        '<button class="toggle' + (B.on_duty ? " on" : "") + '" data-duty="' + (B.on_duty ? 0 : 1) + '" aria-pressed="' + !!B.on_duty + '" aria-label="On duty"><i></i></button></div></div>' +
+      '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
       "</b></div><div><small>TO CHECK</small><b>" + (s.to_check || 0) + "</b></div></div>" +
       (B.shop_open ? "" : '<div class="closed">😴 The shop is CLOSED: no orders can go in.</div>') +
       '<div class="take-wrap"><button class="btn block take-btn" data-take="phone">📞 NEW PHONE ORDER <i>→</i></button></div>' +
@@ -451,7 +489,7 @@
   // keep a kitchen tablet's screen on while the board is open
   let kLock = null;
   async function keepAwake() {
-    if (role !== "kitchen" || G._view !== "staff" || document.hidden || kLock) return;
+    if ((role !== "kitchen" && role !== "admin") || G._view !== "staff" || document.hidden || kLock) return;
     try { kLock = await navigator.wakeLock.request("screen"); kLock.addEventListener("release", () => { kLock = null; }); } catch (e) { kLock = null; }
   }
   const canFull = () => !!(tg && tg.requestFullscreen && tg.isVersionAtLeast && tg.isVersionAtLeast("8.0") && !tg.isFullscreen);
@@ -726,7 +764,7 @@
       '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>Open orders per customer' + num("limits.max_open", R.limits.max_open, "max") + "</label></div></div>" +
       '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind the cashier after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
-        "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label></div></div>" +
+        "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label><label>Receipt unchecked by the operator: to the cashier after" + num("alarms.operator_min", R.alarms.operator_min, "min") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Order for later</h3><div class="hint">Customers pick a time; the kitchen gets a reminder.</div></div>' + tog("schedule.enabled", R.schedule.enabled) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>At least ahead' + num("schedule.min_ahead", R.schedule.min_ahead, "min") + "</label><label>Up to" + num("schedule.max_days", R.schedule.max_days, "days") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Loyalty reward</h3><div class="hint">After every N delivered orders, the next one is cheaper.</div></div>' + tog("loyalty.enabled", R.loyalty.enabled) + "</div>" +
@@ -991,7 +1029,7 @@
     R.delivery.base_fee = val("delivery.base_fee") === "" ? null : cents(val("delivery.base_fee"));
     R.delivery.per_km = cents(val("delivery.per_km") || 0); R.delivery.free_km = n("delivery.free_km") || 0; R.delivery.max_km = n("delivery.max_km") || 0;
     R.limits.max_open = n("limits.max_open") || 2;
-    for (const k of ["new_min", "customer_min", "norider_min"]) R.alarms[k] = n("alarms." + k) || R.alarms[k];
+    for (const k of ["new_min", "customer_min", "norider_min", "operator_min"]) R.alarms[k] = n("alarms." + k) || R.alarms[k];
     R.schedule.min_ahead = n("schedule.min_ahead") || 30; R.schedule.max_days = n("schedule.max_days") || 2;
     R.loyalty.every = n("loyalty.every") || 10; R.loyalty.reward = cents(val("loyalty.reward") || 0);
     R.packaging.box = cents(val("packaging.box") || 0); R.packaging.foil = cents(val("packaging.foil") || 0);
@@ -1053,7 +1091,7 @@
   // ---------------- clicks ----------------
   document.addEventListener("click", async (e) => {
     if (G._view !== "staff") return;
-    if (role === "kitchen" && kSoundOn()) unlockAudio();
+    if ((role === "kitchen" || MANAGER()) && kSoundOn()) unlockAudio();
     const t = e.target.closest("button, a");
     if (!t) return;
     const d = t.dataset;
@@ -1064,7 +1102,7 @@
     if (t.hasAttribute("data-kfull")) { try { tg.requestFullscreen(); } catch (err) { /* not offered here */ } setTimeout(() => { lastSig = ""; paint(); }, 600); return; }
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
     if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; dmData = null; dmDraft = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
-    if (d.filter) { filter = d.filter; lastSig = ""; paint(); haptic("light"); return; }
+    if (t.hasAttribute("data-showdone")) { showDone = !showDone; lastSig = ""; paint(); haptic("light"); return; }
     if (t.hasAttribute("data-dmon")) { dmCollect(); dmDraft.on = !dmDraft.on; lastSig = ""; paint(); haptic("light"); return; }
     if (d.dmday != null) { dmCollect(); const i = Number(d.dmday); dmDraft.days = dmDraft.days.includes(i) ? dmDraft.days.filter((x) => x !== i) : dmDraft.days.concat(i).sort(); lastSig = ""; paint(); haptic("light"); return; }
     if (t.hasAttribute("data-dmsave")) {
@@ -1184,7 +1222,7 @@
       t.disabled = true; actGen++;
       try {
         B = await api("/api/staff/duty", { on: d.duty === "1" }); actGen++; haptic("ok");
-        toast(B.on_duty ? "🟢 You're on duty" : liveOn() ? "⚪️ Off duty. Stop your live location in the bot chat too." : "⚪️ Off duty");
+        toast(B.on_duty ? "🟢 You're on duty" : role === "rider" && liveOn() ? "⚪️ Off duty. Stop your live location in the bot chat too." : "⚪️ Off duty");
       } catch (err) { toast(err.message); }
       lastSig = ""; paint(); return;
     }

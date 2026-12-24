@@ -111,13 +111,14 @@ async def test_operator_checks_every_receipt(tmp_path):
         board = await api.ok("/api/staff/board", OPER)
         assert [x["id"] for x in board["orders"]] == [o.id] and board["stats"]["to_check"] == 1
         assert (await api.post("/api/staff/receipt", OPER, id=o.id)).status_code == 200
+        assert "New order" not in h.all_text(ADMIN["id"])   # the cashier hears once it's approved
         # the operator can't accept the order itself
         assert (await api.act(OPER, o.id, "accept", eta=15)).status_code == 409
         await api.ok("/api/staff/action", OPER, id=o.id, action="receipt_ok")
         o = store.get_order(o.id)
         assert o.paid and o.receipt_ok_by == "Hana" and o.status == "new"   # the cashier still accepts it
         await asyncio.sleep(0.05)
-        assert "checked the receipt" in h.all_text(ADMIN["id"])
+        assert "Approved</b> by Hana" in h.all_text(ADMIN["id"])
         card = next(x for x in (await api.ok("/api/staff/board", ADMIN))["orders"] if x["id"] == o.id)
         assert card["paid"] and card["receipt_ok_by"] == "Hana"
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)

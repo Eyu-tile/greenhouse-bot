@@ -515,6 +515,22 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .k-ready .ticket { border-left: 8px solid var(--green-2); }
 .ticket.fresh { animation: kflash 1s ease-in-out 4; }
 @keyframes kflash { 0%, 100% { box-shadow: 0 12px 24px -20px rgba(16,41,30,.7); } 50% { box-shadow: 0 0 0 5px #F3C24B, 0 12px 30px -10px rgba(243,194,75,.9); } }
+/* the cashier's lanes */
+.kds.cashier .k-coming { order: 1; } .kds.cashier .k-ready { order: 2; } .kds.cashier .k-cook { order: 3; } .kds.cashier .k-out { order: 4; }
+.k-out .kcol-h span { background: #3D7BD9; color: #fff; }
+.k-out .oc { border-left: 8px solid #3D7BD9; }
+.kds.cashier .k-coming .oc { border-left: 8px solid #E0533F; }
+.kds.cashier .k-cook .oc { border-left: 8px solid #F3C24B; }
+.kds.cashier .k-ready .oc { border-left: 8px solid var(--green-2); }
+.kds.cashier .oc.fresh { animation: kflash 1s ease-in-out 4; }
+.opcheck .oc { margin-top: 10px; }
+.kdone-h { display: block; width: calc(100% - 32px); margin: 18px 16px 0; padding: 12px; border: 2px dashed rgba(16,41,30,.15); border-radius: 18px; background: none; font: 800 12px Orbitron; letter-spacing: 1.5px; color: var(--muted); }
+@media (min-width: 820px) {
+  .kds.cashier { grid-template-columns: repeat(4, minmax(0, 1fr)); height: auto; min-height: 60vh; }
+  .kds.cashier .kcol { max-height: calc(100vh - 140px); }
+  .opcheck { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 0 10px; padding: 0 8px; }
+  .opcheck .oc { margin: 10px 8px 0; }
+}
 /* a tablet or TV on the kitchen wall: three columns side by side, each scrolling on its own */
 @media (min-width: 820px) {
   .kds { display: grid; grid-template-columns: 1fr 1.35fr 1fr; gap: 6px; padding: 0 8px; height: calc(100vh - 150px); }
