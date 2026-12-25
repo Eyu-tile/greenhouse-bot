@@ -195,6 +195,8 @@
     const active = document.activeElement;
     if (fromPoll && active && (active.tagName === "SELECT" || active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && active.closest("#staff-body")))) return; // don't yank it while someone types or picks
     if (!OWNER()) tab = "orders";
+    document.documentElement.dataset.tab = tab;
+    document.documentElement.dataset.role = role;
     const tabs = OWNER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] : [];
     $("#app").innerHTML =
       '<div class="top staff-top"><div class="brand"><img src="/assets/logo-192.webp" alt="">STAFF</div><div class="top-r">' +

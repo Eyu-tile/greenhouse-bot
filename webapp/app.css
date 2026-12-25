@@ -15,7 +15,21 @@
   --tile: #E9EEE7;
   --line: rgba(15, 42, 31, .08);
   --radius: 26px;
+  /* the edges the phone or Telegram covers. In Telegram's full screen the status bar and Telegram's own
+     Close and menu buttons sit over the top of the page: telegram-web-app.js gives their heights as
+     --tg-safe-area-inset-* (status bar, notch, home bar) and --tg-content-safe-area-inset-* (its buttons) */
+  --safe-t: env(safe-area-inset-top, 0px);
   --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-l: env(safe-area-inset-left, 0px);
+  --safe-r: env(safe-area-inset-right, 0px);
+}
+@supports (padding: max(0px, 1px)) {
+  :root {
+    --safe-t: calc(max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top, 0px)) + var(--tg-content-safe-area-inset-top, 0px));
+    --safe-b: calc(max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px)) + var(--tg-content-safe-area-inset-bottom, 0px));
+    --safe-l: max(env(safe-area-inset-left, 0px), var(--tg-safe-area-inset-left, 0px));
+    --safe-r: max(env(safe-area-inset-right, 0px), var(--tg-safe-area-inset-right, 0px));
+  }
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.4 "DM Sans", system-ui, sans-serif; }
@@ -24,6 +38,8 @@ body { overscroll-behavior-y: none; overflow-wrap: break-word; }
    and anything that still sticks out is cut off rather than making the whole page scroll sideways */
 html, body { overflow-x: hidden; }
 @supports (overflow: clip) { html, body { overflow-x: clip; } }
+/* nothing under Telegram's header or the notch: every screen starts below them */
+#app { padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
 button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; }
 input, textarea { font: inherit; color: var(--ink); }
 img { display: block; }
@@ -41,6 +57,8 @@ img { display: block; }
 
 /* ---------- top bar (notched tab like the banner) ---------- */
 .top { position: sticky; top: 0; z-index: 20; background: var(--bg); padding: 10px 16px 8px; display: flex; align-items: center; justify-content: space-between; }
+/* (the sticky bar reaches up behind Telegram's header, so the page never shows through there; its buttons stay below) */
+.top { margin-top: calc(-1 * var(--safe-t)); padding-top: calc(10px + var(--safe-t)); }
 .brand { display: flex; align-items: center; gap: 9px; font-family: Orbitron; font-weight: 800; letter-spacing: 4px; font-size: 13px; color: var(--deep); }
 .brand img { width: 30px; height: 30px; border-radius: 50%; }
 .cart-pill { position: relative; width: 42px; height: 42px; border-radius: 50%; background: var(--card); display: grid; place-items: center; box-shadow: 0 6px 16px -8px rgba(16,41,30,.35); }
@@ -81,7 +99,7 @@ img { display: block; }
 .search { margin: 16px 16px 0; height: 46px; border-radius: 23px; background: var(--card); display: flex; align-items: center; gap: 10px; padding: 0 16px; box-shadow: 0 6px 16px -12px rgba(16,41,30,.4); }
 .search svg { width: 18px; height: 18px; opacity: .45; flex: none; }
 .search input { flex: 1; border: 0; outline: 0; background: none; height: 100%; }
-.chips { position: sticky; top: 60px; z-index: 15; background: var(--bg); display: flex; gap: 8px; overflow-x: auto; padding: 12px 16px 10px; scrollbar-width: none; }
+.chips { position: sticky; top: calc(60px + var(--safe-t)); z-index: 15; background: var(--bg); display: flex; gap: 8px; overflow-x: auto; padding: 12px 16px 10px; scrollbar-width: none; }
 .chips::-webkit-scrollbar { display: none; }
 .chip { flex: none; height: 38px; padding: 0 15px; border-radius: 20px; background: var(--card); display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 14px; color: var(--ink-2); box-shadow: 0 4px 12px -8px rgba(16,41,30,.35); transition: background .2s, color .2s; }
 .chip.on { background: var(--deep); color: #fff; }
@@ -110,7 +128,7 @@ img { display: block; }
 .foot b { font-family: Orbitron; letter-spacing: 3px; color: var(--deep); font-size: 11px; display: block; margin-bottom: 4px; }
 
 /* ---------- floating cart bar ---------- */
-.bar { position: fixed; left: 12px; right: 12px; bottom: calc(12px + var(--safe-b)); z-index: 30; height: 62px; border-radius: 34px 34px 34px 8px; display: flex; align-items: center; justify-content: space-between; padding: 0 7px 0 20px;
+.bar { position: fixed; left: calc(12px + var(--safe-l)); right: calc(12px + var(--safe-r)); bottom: calc(12px + var(--safe-b)); z-index: 30; height: 62px; border-radius: 34px 34px 34px 8px; display: flex; align-items: center; justify-content: space-between; padding: 0 7px 0 20px;
   background: linear-gradient(100deg, #173D2D, #1E7A4C); color: #fff; box-shadow: 0 18px 30px -14px rgba(15,42,31,.9), inset 0 2px 0 rgba(255,255,255,.15); transform: translateY(140%); transition: transform .35s cubic-bezier(.2,.9,.3,1.2); }
 .bar.show { transform: none; }
 .bar .l { display: flex; flex-direction: column; }
@@ -120,7 +138,7 @@ img { display: block; }
 
 /* ---------- bottom sheet (dish) ---------- */
 .backdrop { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 40; background: rgba(15,42,31,.38); backdrop-filter: blur(2px); animation: fade .2s; }
-.sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 41; max-height: 92vh; overflow-y: auto; background: var(--bg); border-radius: 30px 30px 0 0; padding: 10px 18px calc(18px + var(--safe-b)); animation: up .32s cubic-bezier(.2,.9,.3,1); }
+.sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 41; max-height: calc(100vh - max(8vh, var(--safe-t) + 12px)); overflow-y: auto; background: var(--bg); border-radius: 30px 30px 0 0; padding: 10px 18px calc(18px + var(--safe-b)); animation: up .32s cubic-bezier(.2,.9,.3,1); }
 @keyframes up { from { transform: translateY(100%); } }
 @keyframes fade { from { opacity: 0; } }
 .grab { width: 40px; height: 5px; border-radius: 3px; background: rgba(15,42,31,.15); margin: 0 auto 10px; }
@@ -519,13 +537,13 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .kdone-h { display: block; width: calc(100% - 32px); margin: 18px 16px 0; padding: 12px; border: 2px dashed rgba(16,41,30,.15); border-radius: 18px; background: none; font: 800 12px Orbitron; letter-spacing: 1.5px; color: var(--muted); }
 @media (min-width: 820px) {
   .kds.cashier { grid-template-columns: repeat(4, minmax(0, 1fr)); height: auto; min-height: 60vh; }
-  .kds.cashier .kcol { max-height: calc(100vh - 140px); }
+  .kds.cashier .kcol { max-height: calc(100vh - 140px - var(--safe-t)); }
   .opcheck { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 0 10px; padding: 0 8px; }
   .opcheck .oc { margin: 10px 8px 0; }
 }
 /* a tablet or TV on the kitchen wall: three columns side by side, each scrolling on its own */
 @media (min-width: 820px) {
-  .kds { display: grid; grid-template-columns: 1fr 1.35fr 1fr; gap: 6px; padding: 0 8px; height: calc(100vh - 150px); }
+  .kds { display: grid; grid-template-columns: 1fr 1.35fr 1fr; gap: 6px; padding: 0 8px; height: calc(100vh - 150px - var(--safe-t)); }
   .kcol { order: 0 !important; overflow-y: auto; background: rgba(16,41,30,.035); border-radius: 26px; padding-bottom: 16px; }
   .kcol .oc { margin: 10px 10px 0; }
   .k-cook .oc-items.big { font-size: 22px; }
@@ -548,7 +566,7 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .oc-feedback { margin-top: 8px; padding: 8px 10px; border-radius: 12px; background: var(--tile); font-size: 13px; color: var(--ink-2); font-style: italic; }
 .rs h2 + .btn { margin-top: 22px; } .rs-done + h2 { text-align: center; }
 /* ---- the shop's pop-up (offers, news) ---- */
-.ann-wrap { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 22px; background: rgba(10,28,20,.55); backdrop-filter: blur(4px); animation: fade .2s; }
+.ann-wrap { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: calc(22px + var(--safe-t)) 22px calc(22px + var(--safe-b)); background: rgba(10,28,20,.55); backdrop-filter: blur(4px); animation: fade .2s; }
 .ann-wrap.out { opacity: 0; transition: opacity .18s; }
 .ann { --a: #1E7A4C; --b: #2FA968; --c: #E9F7EF; position: relative; width: min(100%, 380px); max-height: 88vh; overflow: hidden auto; border-radius: 30px; background: var(--card);
   box-shadow: 0 30px 60px -20px rgba(0,0,0,.55); animation: annIn .45s cubic-bezier(.2,1.2,.3,1); }
@@ -700,3 +718,36 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .oc.ready-glow { box-shadow: 0 0 0 2px var(--green, #2E9E5B), 0 6px 18px rgba(46, 158, 91, .18); }
 .rr.rider-pick { text-align: left; font-size: 15px; padding: 13px 14px; }
 .take-row { display: flex; gap: 8px; } .take-row .mini { flex: 1; }
+
+/* ---------- other screen sizes ---------- */
+/* very small phones (320 px): the team's top bar keeps to the screen */
+@media (max-width: 359px) {
+  .staff-top .brand { font-size: 0; gap: 0; }
+  .staff-top .top-r { gap: 5px; }
+  .staff-top .role-pill { padding: 6px 7px; letter-spacing: 0; }
+  .inv-row.pack { flex-wrap: wrap; }
+}
+/* phones held sideways: the dish picture leaves room for the Add button */
+@media (max-height: 500px) {
+  .sheet .stage { height: 38vh; min-height: 130px; }
+  .hero { height: 250px; }
+  .kds, .kds.cashier { height: auto; }
+  .kds .kcol, .kds.cashier .kcol { max-height: none; }
+}
+/* tablets and Telegram Desktop in full screen: the customer app sits in a centred column, the menu gets
+   more dishes per row, and pop-ups stay a comfortable width instead of stretching across the screen */
+@media (min-width: 640px) {
+  html:not([data-view="staff"]) #app { max-width: 1080px; margin: 0 auto; }
+  html[data-view="cart"] #app, html[data-view="history"] #app, html[data-view="track"] #app,
+  html[data-view="chapa"] #app, html[data-view="rider"] #app, html[data-view="build"] #app { max-width: 720px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+  .sheet { max-width: 620px; margin: 0 auto; border-radius: 30px 30px 0 0; }
+  .bar { max-width: 560px; margin: 0 auto; }
+  .dock { max-width: 720px; margin: 0 auto; }
+  .hero { height: 320px; }
+  .slide .dish { width: 320px; height: 250px; top: 40px; right: 24px; }
+  .slide .glow { right: 40px; width: 300px; height: 300px; }
+  /* the team: the order boards use the whole width; forms and lists don't stretch */
+  html[data-view="staff"]:not([data-tab="orders"]):not([data-tab="map"]) #staff-body { max-width: 860px; margin: 0 auto; }
+  html[data-view="staff"][data-role="rider"] #staff-body { max-width: 720px; margin: 0 auto; }
+}

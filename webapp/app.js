@@ -1534,7 +1534,7 @@
     if (was === "track" && v !== "track") { dropMaps(""); trackSig = ""; }
     if (window.GHStaff) window.GHStaff.stop();
     if (v === "staff" && take) endTake(false);   // back to the dashboard: their own cart again
-    if (v === "staff" && window.GHStaff) { stopLive(); window.GHStaff.open(me.role); syncBack(); return; }
+    if (v === "staff" && window.GHStaff) { stopLive(); document.documentElement.dataset.view = "staff"; window.GHStaff.open(me.role); syncBack(); return; }
     if (v === "track") { renderTrack(); kickLive(); }
     else if (v === "cart") renderCart();
     else if (v === "history") renderHistory();
@@ -1543,6 +1543,7 @@
     else if (v === "build" && window.GHBuild && M.builder) window.GHBuild.open();
     else { view = "menu"; renderMenu(); }
     if (v !== "track" && was === "staff") schedLive();   // back from the team screens: the customer poll resumes
+    document.documentElement.dataset.view = view;   // (the layout for wide screens depends on the screen)
     window.scrollTo(0, 0);
     syncBack();
   }
