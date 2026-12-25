@@ -534,8 +534,7 @@ class Store:
         """This instance runs the timed jobs (alarms, offer and daily messages). During a deploy two instances
         run for a while; only the one holding Turso's lease (it keeps the copy) does them, so nobody gets
         every message twice."""
-        c = self.conn
-        return not hasattr(c, "backlog") or bool(getattr(c, "_owner", True) or getattr(c, "local", None) is not None)
+        return bool(getattr(self.conn, "primary", True))
 
     def lost_writes(self) -> int:
         """Changes Turso refused after the app had already said they were saved."""

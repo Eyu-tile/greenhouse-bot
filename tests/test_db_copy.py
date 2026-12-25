@@ -297,11 +297,13 @@ def test_a_change_turso_refuses_is_reported_and_the_rest_saved(behind):
 
 def test_a_deploy_hands_the_copy_over_without_missing_a_write(behind, monkeypatch):
     monkeypatch.setattr(turso, "LEASE_SECONDS", 60)
+    monkeypatch.setattr(turso, "BEAT_SECONDS", 0.2)
     old = open_store()
     busy_day(old)
-    new = Store("unused.db", "http://fake")         # starts while the old one still runs
-    time.sleep(0.3)
-    assert new.conn.local is None                   # no copy yet: it reads and writes straight to Turso
+    new = Store("unused.db", "http://fake")         # starts while the old one still runs (waits for the hand-over)
+    # both keep a copy for reads and save every change on Turso first: nobody waits for Turso
+    assert new.conn.local is not None and new.conn.shared and old.conn.shared
+    assert not new.conn.primary and old.conn.primary   # the timed jobs stay on the old one meanwhile
     s = old.get_session(9, 9, "Late")
     late = old.create_order(s, "GH", 700, 0, "cash", False)   # the old instance still taking orders
     new.set_setting("from_new", "1")
@@ -376,3 +378,73 @@ def test_lease_steps_survive_a_dropped_idle_connection():
             raise turso.httpx.RemoteProtocolError("Server disconnected without sending a response.")
         return "ok"
     assert turso._again(flaky, "UPDATE") == "ok" and len(calls) == 2
+
+
+def _until(check, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_during_a_deploy_nobody_waits_and_both_see_every_order(behind, monkeypatch):
+    """Two instances at once: each answers from its own copy, saves on Turso first, and picks up the other's
+    orders within a moment. Turso numbers every order, and both copies find it by that number."""
+    monkeypatch.setattr(turso, "LEASE_SECONDS", 60)
+    monkeypatch.setattr(turso, "BEAT_SECONDS", 0.2)
+    old = open_store()
+    busy_day(old)
+    new = Store("unused.db", "http://fake")
+    FakeTurso.delay = 0.02                       # every Turso request takes a while from here on
+    made = []
+    for n in range(6):                           # orders arrive on both, in turns
+        store = (old, new)[n % 2]
+        s = store.get_session(100 + n, 100 + n, f"C{n}")
+        t0 = time.monotonic()
+        o = store.create_order(s, "GH", 1000 + n, 0, "cash", False, order_key=f"d{n}")
+        assert time.monotonic() - t0 < 1         # never held for the hand-over
+        assert store.get_order(o.id).customer_name == f"C{n}"   # found here by Turso's number at once
+        made.append(o)
+    assert len({o.id for o in made}) == 6 and len({o.code for o in made}) == 6
+    def everywhere(o):
+        return all((st.get_order(o.id) and st.get_order(o.id).code) == o.code for st in (old, new))
+    for o in made:                               # and the other instance sees it too, soon
+        assert _until(lambda: everywhere(o))
+    # reads come from each copy: they never wait for Turso, even while it's slow
+    class NoTurso:
+        def __getattr__(self, name):
+            raise AssertionError("a read went to Turso")
+    for st in (old, new):
+        remote, st.conn.remote = st.conn.remote, NoTurso()
+        try:
+            for o in made:
+                assert st.get_order(o.id).code == o.code
+        finally:
+            st.conn.remote = remote
+    FakeTurso.delay = 0.0
+    # the old one stops: the new one takes over and goes back to answering writes from its copy
+    assert old.close()
+    assert _until(lambda: new.conn._owner and not new.conn.shared, 8)
+    assert new.conn.primary
+    ready(new)
+    assert dump(new.conn.local) == dump(behind)
+    new.close()
+
+
+def test_the_old_instance_carries_on_alone_if_the_new_one_goes_away(behind, monkeypatch):
+    monkeypatch.setattr(turso, "LEASE_SECONDS", 60)
+    monkeypatch.setattr(turso, "BEAT_SECONDS", 0.2)
+    monkeypatch.setattr(turso, "OTHERS_SECONDS", 1)
+    old = open_store()
+    new = Store("unused.db", "http://fake")
+    assert old.conn.shared and new.conn.shared
+    new.close()                                  # the new one fails and stops (it never held the lease)
+    assert _until(lambda: not old.conn.shared, 8)
+    s = old.get_session(1, 1, "A")
+    o = old.create_order(s, "GH", 500, 0, "cash", False)
+    ready(old)
+    assert behind.execute("SELECT customer_name FROM orders WHERE id = ?", (o.id,)).fetchone()[0] == "A"
+    assert dump(old.conn.local) == dump(behind)
+    old.close()

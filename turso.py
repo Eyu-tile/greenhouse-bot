@@ -9,6 +9,7 @@ import atexit
 import base64
 import collections
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -173,8 +174,12 @@ class Turso:
 SYNC_TABLE = "replica_sync"   # on Turso only: which instance keeps the copy, and the last batch it saved
 LEASE_SECONDS = 60            # an instance that hasn't said it's alive for this long has stopped
 BEAT_SECONDS = 5              # how often the instance with the copy says it's alive (and looks for a newer one)
-HANDOVER_WAIT = 20            # a new instance holds its writes this long, at most, while the old one drops its copy
-OTHERS_SECONDS = 10           # another instance said it's running within this long: nobody keeps a copy
+HANDOVER_WAIT = 20            # a new instance holds its writes this long, at most, while the old one stops numbering
+OTHERS_SECONDS = 30           # another instance said it's running within this long: both save on Turso directly
+STARTUP_WAIT = 75             # a new instance waits this long, at most, for the hand-over before it starts serving
+                              # (longer than LEASE_SECONDS: an instance that died without letting go is waited out)
+SHARED_REFRESH = 5            # while two instances run, each reloads its copy at least this often (and whenever
+                              # Turso's change mark moves)
 BATCH_STATEMENTS = 300        # writes sent to Turso in one round trip, at most
 QUIET_TRIES = 3               # loads of the copy that may be dropped for a write made meanwhile, before pausing writes
 RETRY_WAITS = (0.5, 1, 2, 5, 10)
@@ -232,6 +237,17 @@ class Replica:
         self._stale = False    # Turso answered differently than the copy: load it again when nothing is queued
         self._closing = False
         self._busy_loads = 0
+        # Two instances at once (a deploy): both keep a copy for reads, and both save every change on Turso
+        # first ("shared"), so Turso numbers every new row and nobody waits. Every write moves Turso's change
+        # mark (SYNC_TABLE.pos); an instance that sees it move without its own write loads its copy again.
+        self._shared = False
+        self._seen_pos: str | None = None   # Turso's change mark that the copy here includes
+        self._turso_pos: str | None = None  # the mark as last seen on Turso
+        self._loaded_at = 0.0
+        self._wn = 0                        # writes this instance saved on Turso directly
+        self._other_alive = False           # (without the lease) another instance holds it and is running
+        self._ready = threading.Event()     # the copy is loaded and this instance may write: serve requests
+        self._pinger: Turso | None = None
         self.lost = 0          # writes Turso refused after the app was told they were saved
         self._worker: threading.Thread | None = None
 
@@ -242,6 +258,20 @@ class Replica:
             self._worker.start()
             # a script or a stopped bot that never called close() still saves what's waiting on its way out
             atexit.register(self.close)
+            # A deploy: the old instance must stop numbering rows in its copy before this one writes. Waiting for
+            # that here, before the web server starts, means no request ever waits for it.
+            if not self._ready.wait(STARTUP_WAIT):
+                log.warning("starting without the database copy ready (Turso slow or the old instance busy); "
+                            "it is loaded in the background")
+
+    @property
+    def primary(self) -> bool:
+        """This instance runs the timed jobs: it holds the lease, or no other instance is running."""
+        return self._owner or not self._other_alive
+
+    @property
+    def shared(self) -> bool:
+        return self._shared
 
     # ---- the same calls as Turso -------------------------------------------------
     def execute(self, sql: str, params: tuple = ()) -> Result:
@@ -271,8 +301,11 @@ class Replica:
     def ping(self) -> bool:
         """Is Turso itself reachable (not just the copy)? Its own connection, so it can run in a thread."""
         try:
-            return Turso(self.url, self.token, timeout=5).execute("SELECT 1 AS ok").fetchone() is not None
+            if self._pinger is None:   # (one connection, kept: the health check asks every 30 s)
+                self._pinger = Turso(self.url, self.token, timeout=5)
+            return self._pinger.execute("SELECT 1 AS ok").fetchone() is not None
         except Exception:
+            self._pinger = None
             return False
 
     def flush(self, timeout: float | None = 30) -> bool:
@@ -334,7 +367,9 @@ class Replica:
                     self.flush(30)        # (after what's still on its way, to keep the order)
                 return self.remote.transaction(statements) if together \
                     else self.remote.execute_many(statements, tolerate)
-            if not self.behind:
+            if not self.behind or self._shared:
+                if self._pending:
+                    self.flush(30)    # (only right after losing the lease: what's queued goes first, in order)
                 return self._write_through(statements, together, tolerate)
             db, out, done = self.local, [], []
             try:
@@ -361,26 +396,73 @@ class Replica:
             return out
 
     def _write_through(self, statements, together: bool, tolerate):
+        """Save on Turso first (it numbers new rows), then the same in the copy. Each write also moves Turso's
+        change mark; if it had moved since the copy was loaded, another instance wrote meanwhile and the
+        copy is loaded again (in the background: this write is answered at once)."""
+        self._wn += 1
+        pos = f"{self.me}:w{self._wn}"
+        mark = (f"UPDATE {SYNC_TABLE} SET prev_pos = pos, pos = ? WHERE id = 1 RETURNING prev_pos", (pos,))
         try:
-            res = self.remote.transaction(statements) if together \
-                else self.remote.execute_many(statements, tolerate)
+            if together:
+                try:
+                    res = self.remote.transaction([mark, *statements])
+                except TursoError as e:
+                    if SYNC_TABLE not in str(e) and "prev_pos" not in str(e):
+                        raise
+                    _lease_table(self.remote)      # (the mark's table was removed by hand: make it again)
+                    res = self.remote.transaction([mark, *statements])
+            else:
+                # (an error about the mark itself never fails the caller's own statements)
+                res = self.remote.execute_many([mark, *statements], (*tolerate, SYNC_TABLE, "prev_pos"))
         except TursoError:
             if together:
                 raise              # Turso answered: it rolled back, nothing changed
-            self._drop()           # some may have run before the error: load the copy again
+            self._unsure_copy()    # some may have run before the error
             raise
         except Exception:
-            self._drop()           # no answer: we can't know whether it was saved
+            self._unsure_copy()    # no answer: we can't know whether it was saved
             raise
-        pairs = [(s, r) for s, r in zip(statements, res) if r is not None]
+        m, res = res[0], res[1:]
+        prev = (m.fetchone() or {}).get("prev_pos") if m is not None else None
+        if m is not None and prev == self._seen_pos:
+            self._seen_pos = self._turso_pos = pos   # nobody else wrote in between: the copy is still whole
+        else:
+            self._seen_pos = None
+            self._stale = True
         try:
-            for (sql, params), r in pairs:
-                _same(_local_result(self.local.execute(sql, params)), r, sql)
+            for (sql, params), theirs in zip(statements, res):
+                if theirs is None:
+                    continue
+                _number_like(self.local, sql, theirs)
+                mine = _local_result(self.local.execute(sql, params))
+                _align(self.local, sql, mine, theirs)
+                _same(mine, theirs, sql)
             self.local.commit()
         except Exception as e:
-            log.warning("database copy out of step (%s); loading it again from Turso", e)
-            self._drop()
+            try:
+                self.local.rollback()
+            except sqlite3.Error:
+                pass
+            if not self._shared:
+                log.warning("database copy out of step (%s); loading it again from Turso", e)
+            self._unsure_copy()
         return res
+
+    def _unsure_copy(self) -> None:
+        """The copy may not match Turso. Alone, stop using it until it's loaded again (reads ask Turso
+        meanwhile). During a deploy, keep reading it: it's loaded again within a second or so, and
+        nobody waits for Turso."""
+        if self._shared:
+            self._out_of_step()
+        else:
+            self._drop()
+
+    def _out_of_step(self) -> None:
+        """The copy may differ from Turso: load it again soon (reads use it meanwhile; Turso has the truth)."""
+        with self._cv:
+            self._stale = True
+            self._seen_pos = None
+            self._cv.notify_all()
 
     def _queue(self, done) -> None:
         if done:
@@ -406,7 +488,7 @@ class Replica:
                 with self._cv:
                     if self._closing and not self._pending:
                         break
-                    if self._owner and not self._pending and not self._closing \
+                    if self._owner and not self._pending and not self._closing and not self._shared \
                             and self.local is not None and not self._stale:
                         self._cv.wait(max(0.0, beat + BEAT_SECONDS - time.monotonic()))
                     items, count = [], 0
@@ -423,24 +505,45 @@ class Replica:
                 elif not self._owner:
                     if self._claim(remote):
                         beat, said = time.monotonic(), False
-                    else:
-                        if not said:
-                            log.info("another instance still keeps the database copy; using Turso directly "
-                                     "until it stops")
-                            said = True
-                        with self._cv:
-                            self._cv.wait(1)
+                        if self.local is not None:
+                            self._shared = True   # (until the copy is loaded fresh: the old one may just have written)
                         continue
-                elif self._others:
-                    # another instance is running (a deploy): no copy here either, Turso numbers every row
-                    if self.local is not None:
-                        log.info("another instance started: saving what's waiting, then using Turso directly")
-                        self._drop()
-                        continue          # (the writes still queued go out first)
-                    self._beat(remote)    # says the copy is gone, and looks whether the other one still runs
-                    beat = time.monotonic()
+                    if self._other_copy:
+                        # the old instance still numbers new rows in its own copy: it stops when it sees us
+                        if not said:
+                            log.info("another instance still keeps the database copy; waiting for it to hand over")
+                            said = True
+                    else:
+                        self._shared = True
+                        self._keep_shared(remote)
                     with self._cv:
                         self._cv.wait(1)
+                    continue
+                elif self._others:
+                    # another instance is running (a deploy): both save every change on Turso directly
+                    if not self._shared:
+                        with self._lock, self._cv:
+                            if not self._pending:
+                                self._shared = True
+                        if not self._shared:
+                            continue      # (the writes still queued go out first)
+                        log.info("another instance started: both save every change on Turso directly")
+                    self._beat(remote)    # says so, and looks whether the other one still runs
+                    beat = time.monotonic()
+                    self._keep_shared(remote)
+                    with self._cv:
+                        self._cv.wait(1)
+                    continue
+                elif self._shared:
+                    # alone again (the other one stopped, or this one just took over): a fresh copy, then back
+                    # to saving in the copy first
+                    if self._refresh_shared(remote, unshare=True):
+                        log.info("this instance alone again: the copy answers writes too")
+                        self._beat(remote)
+                        beat = time.monotonic()
+                    else:
+                        with self._cv:
+                            self._cv.wait(0.2)
                     continue
                 elif self.local is None or self._stale:
                     self._load_copy(remote)
@@ -450,11 +553,15 @@ class Replica:
                 elif time.monotonic() - beat >= BEAT_SECONDS:
                     self._beat(remote)
                     beat = time.monotonic()
+                if self.local is not None and not self._stale:
+                    self._ready.set()
                 tries = 0
             except _LeaseLost:
-                log.error("another instance took over the database copy; using Turso directly")
-                self._owner = False
-                self._drop()
+                log.error("another instance took over the database copy; saving on Turso directly")
+                with self._lock:
+                    self._owner = False
+                    self._shared = True
+                self._out_of_step()
             except Exception as e:
                 wait = RETRY_WAITS[min(tries, len(RETRY_WAITS) - 1)]
                 n, age = self.backlog()
@@ -473,6 +580,42 @@ class Replica:
                             e, LEASE_SECONDS)
             self._owner = False
 
+    def _keep_shared(self, remote: Turso) -> None:
+        """While two instances run: load the copy again when Turso changed (or now and then)."""
+        if (self.local is None or self._stale or self._turso_pos != self._seen_pos
+                or time.monotonic() - self._loaded_at > SHARED_REFRESH):
+            self._refresh_shared(remote)
+        if self.local is not None:
+            self._ready.set()
+
+    def _refresh_shared(self, remote: Turso, unshare: bool = False) -> bool:
+        """A fresh copy that no write overlapped (Turso's change mark the same before and after)."""
+        with self._lock:
+            version = self._version
+        got = self._load_consistent(remote)
+        if got is None:
+            return False
+        fresh, pos = got
+        with self._lock:
+            if version != self._version or (unshare and (self._pending or self._others)):
+                fresh.close()
+                return False
+            self._swap(fresh, quiet=True)
+            self._seen_pos, self._turso_pos, self._loaded_at = pos, pos, time.monotonic()
+            if unshare:
+                self._shared = False
+            return True
+
+    def _load_consistent(self, remote: Turso):
+        """(copy, change mark) if nothing was written on Turso while loading, else None."""
+        before = _pos(remote)
+        fresh = self._load(remote)
+        after = _pos(remote)
+        if before != after:
+            fresh.close()
+            return None
+        return fresh, after
+
     def _claim(self, remote: Turso) -> bool:
         _lease_table(remote)
         now = time.time()
@@ -481,13 +624,18 @@ class Replica:
         row = None
         if r.rowcount != 1:   # someone else has it: say we're running, and see whether it still keeps a copy
             _again(remote.execute, f"UPDATE {SYNC_TABLE} SET wants = ?, wants_at = ? WHERE id = 1", (self.me, now))
-            row = _again(remote.execute, f"SELECT owner, beat, copy_held FROM {SYNC_TABLE} WHERE id = 1").fetchone()
+            row = _again(remote.execute,
+                         f"SELECT owner, beat, copy_held, pos FROM {SYNC_TABLE} WHERE id = 1").fetchone()
         with self._cv:
             self._owner = r.rowcount == 1
-            held = bool(row and row.get("copy_held") and now - (row.get("beat") or 0) < LEASE_SECONDS)
+            alive = bool(row and row.get("owner") and now - (row.get("beat") or 0) < LEASE_SECONDS)
+            held = bool(alive and row.get("copy_held"))
             if held and not self._other_copy:
                 self._hold_until = time.monotonic() + HANDOVER_WAIT
             self._other_copy = held
+            self._other_alive = alive and not self._owner
+            if row is not None:
+                self._turso_pos = row.get("pos")
             self._cv.notify_all()
         self._looked.set()
         return self._owner
@@ -496,18 +644,21 @@ class Replica:
         """Has another instance said it's running (lately)?"""
         self._others = bool(row and row.get("wants") and row["wants"] != self.me
                             and time.time() - (row.get("wants_at") or 0) < OTHERS_SECONDS)
+        if row and "pos" in row:
+            self._turso_pos = row.get("pos")
 
     def _beat(self, remote: Turso) -> None:
         try:
             r = _again(remote.execute, f"UPDATE {SYNC_TABLE} SET beat = ?, copy_held = ? WHERE id = 1 AND owner = ?",
-                       (time.time(), int(self.local is not None), self.me))
+                       (time.time(), int(self.local is not None and not self._shared), self.me))
         except TursoError as e:
             if "no such table" not in str(e):
                 raise
             raise _LeaseLost() from None
         if r.rowcount != 1:
             raise _LeaseLost()
-        self._see_others(_again(remote.execute, f"SELECT wants, wants_at FROM {SYNC_TABLE} WHERE id = 1").fetchone())
+        self._see_others(_again(remote.execute,
+                                f"SELECT wants, wants_at, pos FROM {SYNC_TABLE} WHERE id = 1").fetchone())
 
     def _done(self, k: int) -> None:
         with self._cv:
@@ -558,6 +709,8 @@ class Replica:
             self._unsure = (pos, len(items))
             raise
         self._n += 1
+        if not self._shared:
+            self._seen_pos = pos   # (only this instance writes: the copy has everything up to this mark)
         self._done(len(items))
         lease = res[-1].fetchone() or {}
         if self._owner and lease.get("owner") != self.me:
@@ -579,7 +732,10 @@ class Replica:
             with self._lock:
                 if self._pending:
                     return
+                pos = _pos(remote)
                 self._swap(self._load(remote))
+                self._seen_pos = self._turso_pos = pos
+                self._loaded_at = time.monotonic()
             self._busy_loads = 0
             return
         if self.refresh(remote):
@@ -587,10 +743,10 @@ class Replica:
         else:
             self._busy_loads += 1
 
-    def _swap(self, fresh: sqlite3.Connection) -> None:
+    def _swap(self, fresh: sqlite3.Connection, quiet: bool = False) -> None:
         with self._lock:
             if self.local is not None:
-                if _fingerprint(self.local) != _fingerprint(fresh):
+                if not quiet and _fingerprint(self.local) != _fingerprint(fresh):
                     log.warning("database copy differed from Turso (edited by hand?); using Turso's")
                 self.local.close()
             self.local, self.reloads, self._stale = fresh, self.reloads + 1, False
@@ -634,18 +790,22 @@ class Replica:
     def refresh(self, remote: Turso | None = None) -> bool:
         """Load a fresh copy from Turso (from a background thread) and swap it in, unless something was
         written meanwhile or is still on its way to Turso (then try again later). True if swapped."""
-        if not self._owner:
-            return False
+        if not self._owner or self._shared:
+            return False   # (while two instances run, the background thread keeps the copy fresh)
         with self._lock:
             if self._pending:
                 return False
             version = self._version
-        fresh = self._load(remote or Turso(self.url, self.token))
+        got = self._load_consistent(remote or Turso(self.url, self.token))
+        if got is None:
+            return False
+        fresh, pos = got
         with self._lock:
-            if version != self._version or self._pending or not self._owner:
+            if version != self._version or self._pending or not self._owner or self._shared:
                 fresh.close()
                 return False
             self._swap(fresh)
+            self._seen_pos, self._turso_pos, self._loaded_at = pos, pos, time.monotonic()
             return True
 
 
@@ -669,8 +829,21 @@ def _lease_table(remote: Turso) -> None:
         # a newer instance (a deploy) asks the one holding the copy to hand over
         (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN wants TEXT NOT NULL DEFAULT ''", ()),
         (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN wants_at REAL NOT NULL DEFAULT 0", ()),
-        (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN copy_held INTEGER NOT NULL DEFAULT 1", ())],
+        (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN copy_held INTEGER NOT NULL DEFAULT 1", ()),
+        # the change mark before the last write (see Replica._write_through)
+        (f"ALTER TABLE {SYNC_TABLE} ADD COLUMN prev_pos TEXT NOT NULL DEFAULT ''", ())],
         tolerate=("duplicate column",))
+
+
+def _pos(remote: Turso) -> str | None:
+    """Turso's change mark: it moves with every write any instance saves there."""
+    try:
+        row = _again(remote.execute, f"SELECT pos FROM {SYNC_TABLE} WHERE id = 1").fetchone()
+    except TursoError as e:
+        if "no such table" not in str(e):
+            raise
+        return None
+    return row.get("pos") if row else None
 
 
 def _passing(e: TursoError) -> bool:
@@ -691,6 +864,47 @@ def _same(mine: Result, theirs: Result, sql: str) -> None:
     plain_insert = head == "INSERT " and " ON CONFLICT" not in sql.upper() and mine.rowcount == 1
     if plain_insert and mine.lastrowid != theirs.lastrowid:
         raise ValueError(f"new row {mine.lastrowid} here, {theirs.lastrowid} on Turso: {sql[:60]}")
+
+
+_INSERT_INTO = re.compile(r"^\s*INSERT\s+(?:OR\s+\w+\s+)?INTO\s+([A-Za-z_][A-Za-z0-9_]*)", re.I)
+
+
+def _number_like(db: sqlite3.Connection, sql: str, theirs: Result) -> None:
+    """Before a new row goes into the copy: make the copy give it the number Turso gave it (orders, cash
+    handovers), so later steps that say last_insert_rowid() mean the same row here and on Turso."""
+    if theirs.rowcount != 1 or not theirs.lastrowid or " ON CONFLICT" in sql.upper():
+        return
+    found = _INSERT_INTO.match(sql)
+    if not found:
+        return
+    table = found.group(1)
+    auto = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? AND sql LIKE '%AUTOINCREMENT%'",
+                      (table,)).fetchone()
+    if not auto:
+        return
+    if db.execute("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", (theirs.lastrowid - 1, table)).rowcount == 0:
+        db.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table, theirs.lastrowid - 1))
+
+
+def _align(db: sqlite3.Connection, sql: str, mine: Result, theirs: Result) -> None:
+    """A new row got another number in the copy than on Turso (another instance added rows the copy hasn't
+    loaded yet): give it Turso's number here too, so the copy finds it by the number the app was given."""
+    if mine.rowcount != 1 or theirs.rowcount != 1 or mine.lastrowid == theirs.lastrowid or theirs.lastrowid is None:
+        return
+    if " ON CONFLICT" in sql.upper():
+        return
+    found = _INSERT_INTO.match(sql)
+    if not found:
+        return
+    table = found.group(1)
+    db.execute(f"UPDATE {table} SET rowid = ? WHERE rowid = ?", (theirs.lastrowid, mine.lastrowid))
+    try:
+        db.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?", (theirs.lastrowid, table))
+    except sqlite3.Error:
+        pass   # (no AUTOINCREMENT table here)
+    mine.lastrowid = theirs.lastrowid
+    if mine.rows and "id" in mine.rows[0]:   # (INSERT ... RETURNING id)
+        mine.rows[0]["id"] = theirs.lastrowid
 
 
 def _local_result(cur: sqlite3.Cursor) -> Result:
