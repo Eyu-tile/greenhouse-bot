@@ -29,6 +29,7 @@ class Watch:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: int | None = None
+        self._stopped = False
 
     def version(self, key: int) -> int:
         return self._ver.get(key, self.boot)
@@ -69,13 +70,23 @@ class Watch:
             if not waiting:
                 self._waiters.pop(k, None)
 
+    def stop(self) -> None:
+        """Shutting down: answer every waiting app now, so it asks again and reaches the next instance
+        (rather than being cut off). New requests don't wait either. Call it on the event loop."""
+        self._stopped = True
+        for waiting in list(self._waiters.values()):
+            for f in list(waiting):
+                if not f.done():
+                    f.set_result(None)
+
     async def wait(self, key: int, since, timeout: float) -> None:
         """Return when `key` moves past version `since`, or after `timeout` seconds (at most MAX_WAIT).
         At once if it already has, or if the app has no version yet."""
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
             self._loop, self._loop_thread = loop, threading.get_ident()
-        if not isinstance(since, int) or isinstance(since, bool) or since != self.version(key) or timeout <= 0:
+        if self._stopped or not isinstance(since, int) or isinstance(since, bool) or since != self.version(key) \
+                or timeout <= 0:
             return
         f = loop.create_future()
         self._waiters.setdefault(key, {})[f] = since

@@ -1942,7 +1942,18 @@ async def _serve(app: Application, cfg: Config, server) -> None:
     if now is not None and [(c.command, c.description) for c in now] != [(c.command, c.description) for c in COMMANDS]:
         if await _with_retries("setMyCommands", lambda: app.bot.set_my_commands(COMMANDS)):
             log.info("Command list updated: %s", " ".join("/" + c.command for c in COMMANDS))
-    await server.serve()  # until Render (or Ctrl+C) stops it
+    async def answer_waiting_phones() -> None:
+        # the moment shutdown starts, phones waiting for an order update get their answer and ask again,
+        # which reaches the new instance (otherwise they'd be cut off after the 2 s grace)
+        while not server.should_exit:
+            await asyncio.sleep(0.2)
+        app.bot_data["restaurant_bot"].watch.stop()
+    watcher = asyncio.ensure_future(answer_waiting_phones())
+    try:
+        await server.serve()  # until Render (or Ctrl+C) stops it
+    finally:
+        watcher.cancel()
+        app.bot_data["restaurant_bot"].watch.stop()
 
 
 def main() -> None:

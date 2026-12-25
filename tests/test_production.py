@@ -160,3 +160,21 @@ async def test_an_off_duty_rider_cant_take_a_job_from_the_staff_group(tmp_path):
             await bot.change_order(o.id, "out", me, from_group=True)
         bot.set_duty(RIDER["id"], True)
         assert (await bot.change_order(o.id, "out", me, from_group=True)).rider_id == RIDER["id"]
+
+
+async def test_shutting_down_answers_waiting_phones_at_once():
+    """At a deploy the old instance answers every held long poll right away (the phone asks again and
+    reaches the new one) instead of cutting it off; new polls aren't held either."""
+    import asyncio
+    import time as _time
+    from watch import Watch
+    w = Watch()
+    since = w.version(7)
+    t0 = _time.monotonic()
+    held = asyncio.ensure_future(w.wait(7, since, 20))
+    await asyncio.sleep(0.1)
+    assert not held.done()
+    w.stop()
+    await asyncio.wait_for(held, 1)
+    await asyncio.wait_for(w.wait(7, since, 20), 1)   # a new one comes straight back
+    assert _time.monotonic() - t0 < 1.5
