@@ -18,7 +18,8 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-RETRY_STATUS = (429, 502, 503, 504)  # the server is busy or restarting: safe to ask again
+RETRY_STATUS = (429, 502, 503, 504)  # the server is busy or restarting: safe to ask again (a read)
+REFUSED_STATUS = (429, 503)          # refused before it ran: safe to send a write again too
 BACKOFF = (0.5, 1.5)
 SLOW_SECONDS = 1.0
 
@@ -115,7 +116,8 @@ class Turso:
                     raise
                 dropped = True
                 continue
-            if r.status_code in RETRY_STATUS and busy < len(BACKOFF):
+            # 502/504 come from a gateway that may have passed the request on: only a read is safe to repeat then
+            if r.status_code in (RETRY_STATUS if read_only else REFUSED_STATUS) and busy < len(BACKOFF):
                 time.sleep(BACKOFF[busy])
                 busy += 1
                 continue

@@ -70,7 +70,8 @@ class Chapa:
         url = (data.get("data") or {}).get("checkout_url") if isinstance(data, dict) else None
         if r.status_code >= 400 or not url:
             msg = data.get("message") if isinstance(data, dict) else ""
-            log.warning("Chapa initialize failed: %s %s", r.status_code, data)
+            # (the status only: Chapa's answer can repeat the customer's name or phone)
+            log.warning("Chapa initialize failed: HTTP %s", r.status_code)
             raise ChapaError(f"Online payment failed to start: {msg if isinstance(msg, str) else 'please try again'}")
         return url
 

@@ -31,7 +31,6 @@ T_EXTRA = {
         "bad_request": "Something in that request wasn't right. Please try again.",
         "too_big": "That's too much data in one go.",
         "receipt_none": "There's no transfer waiting for a receipt. Please place your order again.",
-        "receipt_from_app": "🧾 Your payment receipt, sent from the app.",
         "bad_file": "Please choose a photo (or PDF) of the receipt, smaller than 3 MB.",
         "not_receipt": "This doesn't look like a telebirr or CBE payment. Please upload the full screenshot of "
                        "the \"Successful\" screen in your telebirr or CBE app, or of the USSD message "
@@ -45,8 +44,6 @@ T_EXTRA = {
         "slow_down": "Too many taps in a row. Please wait a few seconds and try again.",
         "rider_wait": "We couldn't take your application this time. You can apply again after {date}.",
         "payment_not_found": "Payment not found.",
-        "payment_cancelled": "OK, that online payment was cancelled. You can choose another way to pay.",
-        "payment_new": "You started a new online payment, so this one was cancelled.",
         "overdue": "⏳ Sorry, order <b>{code}</b> is taking longer than we promised. It's on its way as fast "
                    "as we can. If you need us, call {phone}.",
     },
@@ -74,7 +71,6 @@ T_EXTRA = {
         "bad_request": "በጥያቄው ውስጥ የሆነ ነገር ትክክል አልነበረም። እባክዎ እንደገና ይሞክሩ።",
         "too_big": "በአንድ ጊዜ በጣም ብዙ መረጃ ነው።",
         "receipt_none": "ደረሰኝ የሚጠብቅ ዝውውር የለም። እባክዎ እንደገና ያዝዙ።",
-        "receipt_from_app": "🧾 ከመተግበሪያው የተላከ የክፍያ ደረሰኝዎ።",
         "bad_file": "እባክዎ ከ3 MB ያነሰ የደረሰኝ ፎቶ (ወይም PDF) ይምረጡ።",
         "not_receipt": "ይህ የቴሌብር ወይም የCBE ክፍያ አይመስልም። እባክዎ ከቴሌብር ወይም ከCBE መተግበሪያዎ "
                        "የ\"Successful\" ገጹን ወይም የUSSD መልእክቱን (*889# / *127#) ሙሉ ስክሪንሾት ይላኩ፤ "
@@ -88,8 +84,6 @@ T_EXTRA = {
         "slow_down": "በጣም ብዙ ጊዜ ተጫኑ። እባክዎ ጥቂት ሰከንዶች ቆይተው ይሞክሩ።",
         "rider_wait": "በዚህ ጊዜ ማመልከቻዎን መቀበል አልቻልንም። ከ{date} በኋላ እንደገና ማመልከት ይችላሉ።",
         "payment_not_found": "ክፍያው አልተገኘም።",
-        "payment_cancelled": "እሺ፣ ያ የኦንላይን ክፍያ ተሰርዟል። ሌላ የመክፈያ መንገድ መምረጥ ይችላሉ።",
-        "payment_new": "አዲስ የኦንላይን ክፍያ ስለጀመሩ ይህኛው ተሰርዟል።",
         "overdue": "⏳ ይቅርታ፣ ትዕዛዝ <b>{code}</b> ቃል ከገባነው በላይ እየዘገየ ነው። በተቻለ ፍጥነት እያደረስን ነው። "
                    "ከፈለጉን በ{phone} ይደውሉ።",
     },
@@ -118,7 +112,6 @@ T_EXTRA = {
         "bad_request": "Gaaffii sana keessa wanti tokko sirrii hin turre. Maaloo irra deebi'aa yaalaa.",
         "too_big": "Yeroo tokkotti odeeffannoon baay'ee guddaa dha.",
         "receipt_none": "Dabarsi nagahee eegu hin jiru. Maaloo irra deebi'aa ajajaa.",
-        "receipt_from_app": "🧾 Nagahee kaffaltii keessanii, appii irraa ergame.",
         "bad_file": "Maaloo suuraa (ykn PDF) nagahee 3 MB gadi ta'e filadhaa.",
         "not_receipt": "Kun kaffaltii telebirr ykn CBE hin fakkaatu. Maaloo screenshot guutuu fuula \"Successful\" "
                        "appii telebirr ykn CBE keessanii, ykn ergaa USSD (*889# / *127#) ergaa; suuraa ykn kutaa "
@@ -132,8 +125,6 @@ T_EXTRA = {
         "slow_down": "Yeroo baay'ee walitti tuqxan. Maaloo sekondii muraasa eegaatii yaalaa.",
         "rider_wait": "Yeroo kana iyyannoo kee fudhachuu hin dandeenye. Erga {date} booda irra deebitee iyyachuu dandeessa.",
         "payment_not_found": "Kaffaltiin hin argamne.",
-        "payment_cancelled": "Tole, kaffaltiin online sun haqameera. Karaa kaffaltii biraa filachuu dandeessu.",
-        "payment_new": "Kaffaltii online haaraa waan jalqabdaniif, kun haqameera.",
         "overdue": "⏳ Dhiifama, ajajni <b>{code}</b> yeroo waadaa galle caalaa turaa jira. Hanga dandeenyu "
                    "saffisaan geessaa jirra. Yoo nu barbaaddan {phone} bilbilaa.",
     },

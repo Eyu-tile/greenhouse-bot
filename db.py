@@ -6,6 +6,7 @@ use an online database instead: Turso (TURSO_DATABASE_URL + TURSO_AUTH_TOKEN) or
 (DATABASE_URL=postgresql://...)."""
 from __future__ import annotations
 
+import collections
 import json
 import os
 import secrets
@@ -240,6 +241,12 @@ class _Rows:
         return iter(self.rows)
 
 
+# Orders built from rows, newest use last (see Store._order)
+_ORDERS: "collections.OrderedDict[tuple, Order]" = collections.OrderedDict()
+_ORDERS_LOCK = threading.Lock()
+_ORDERS_MAX = 3000
+
+
 def _json(raw, default):
     try:
         value = json.loads(raw or "")
@@ -366,6 +373,7 @@ class Store:
         self._lock = threading.RLock()
         self.on_order_change = None   # called with the customer's id (or None) after an order is saved
         self._depth = 0  # > 0 inside _atomic(): no per-statement commits, no reconnects
+        self.changes = 0  # goes up with every statement that may change something (screens cached on it)
         self._connect()
         if self.turso:
             self._migrate_turso()
@@ -453,6 +461,8 @@ class Store:
 
     def _q(self, sql: str, params: tuple = ()):
         """Run one statement. SQL is written with ? placeholders; Postgres gets %s."""
+        if not sql.lstrip()[:6].upper().startswith("SELECT"):
+            self.changes += 1
         if self.turso:  # stateless HTTP requests: nothing shared to guard
             return self.conn.execute(sql, params)
         with self._lock:
@@ -518,6 +528,22 @@ class Store:
     def backlog(self) -> tuple[int, float]:
         """Changes not yet saved on Turso, and how many seconds the oldest has waited (0, 0 if none)."""
         return self.conn.backlog() if hasattr(self.conn, "backlog") else (0, 0.0)
+
+    @property
+    def primary(self) -> bool:
+        """This instance runs the timed jobs (alarms, offer and daily messages). During a deploy two instances
+        run for a while; only the one holding Turso's lease (it keeps the copy) does them, so nobody gets
+        every message twice."""
+        c = self.conn
+        return not hasattr(c, "backlog") or bool(getattr(c, "_owner", True) or getattr(c, "local", None) is not None)
+
+    def lost_writes(self) -> int:
+        """Changes Turso refused after the app had already said they were saved."""
+        return int(getattr(self.conn, "lost", 0) or 0)
+
+    def flush(self, timeout: float = 20) -> bool:
+        """Wait until every change made so far is saved on Turso. True if it is."""
+        return self.conn.flush(timeout) if hasattr(self.conn, "backlog") else True
 
     def close(self, timeout: float = 20) -> bool:
         """At shutdown: save what's still waiting. True if nothing is left unsaved."""
@@ -781,6 +807,27 @@ class Store:
 
     @staticmethod
     def _order(row) -> Order:
+        """An Order from a row. The staff screens read the same few hundred rows every few seconds, so an
+        order whose row hasn't changed (every value the same) is built only once. Code never edits an
+        Order in place (it saves a change and reads the order again), so sharing one is safe."""
+        key = tuple(row.values()) if isinstance(row, dict) else tuple(row)
+        try:
+            with _ORDERS_LOCK:
+                hit = _ORDERS.get(key)
+                if hit is not None:
+                    _ORDERS.move_to_end(key)
+                    return hit
+        except TypeError:   # (a value that can't be a key: build it every time)
+            return Store._build_order(row)
+        o = Store._build_order(row)
+        with _ORDERS_LOCK:
+            _ORDERS[key] = o
+            while len(_ORDERS) > _ORDERS_MAX:
+                _ORDERS.popitem(last=False)
+        return o
+
+    @staticmethod
+    def _build_order(row) -> Order:
         return Order(
             id=row["id"], code=row["code"], user_id=row["user_id"], chat_id=row["chat_id"],
             customer_name=row["customer_name"], cart=_json(row["cart"], {}), notes=row["notes"] or "",

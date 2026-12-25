@@ -90,7 +90,6 @@ GROUP_ACTIONS = {"acc": "accept", "rej": "reject", "ready": "ready", "out": "out
 MAX_CODE_FAILS = 5        # wrong handover codes before the delivery is locked for the rider
 ROLE_CACHE_SECONDS = 30
 BOARD_CACHE_SECONDS = 2
-PREPAID = ("transfer", "card", "chapa")
 
 
 def order_lines(menu, o: Order, base=None) -> list[tuple[str, str, int, int]]:
@@ -477,6 +476,9 @@ class StaffMixin:
                 raise ActionError(f"Too late, {o.rider_name or 'another rider'} took {o.code}.")
         if action == "out" and o.rider_id != me and not (from_group and o.rider_id is None):
             raise ActionError("This delivery belongs to another rider.")
+        if action == "out" and o.rider_id is None and not (self.store.staff_member(me) or {}).get("on_duty", 1):
+            # (taking a job from the staff group: the same rule as in the app)
+            raise ActionError("Switch On duty first, then take the job.")
         if action == "done":
             if from_group:
                 raise ActionError("Enter the customer's code in the staff app to finish the delivery.")
@@ -941,7 +943,8 @@ class StaffMixin:
     def _receipt_note(self, o: Order) -> str:
         """What the app's receipt check made of the screenshot, for the cashier next to "View receipt"."""
         if not o.receipt_check:
-            return ""
+            # a picture the check couldn't read (or the check is off): say so, so it gets a real look
+            return "⚠️ not checked" if o.receipt_file else ""
         kind, _, same = o.receipt_check.partition("|same:")
         note = {"telebirr": "✓ telebirr screen", "cbe": "✓ CBE screen", "ussd": "✓ USSD message", "pdf": "PDF",
                 "other": "👀 other bank: check it by eye"}.get(kind, "⚠️ not checked")
@@ -950,7 +953,33 @@ class StaffMixin:
             note += f" · ⚠️ same screenshot as {other.code}"
         return note
 
-    def order_json(self, o: Order, role: str, viewer: int | None = None, prices: bool = False) -> dict:
+    def order_json(self, o: Order, role: str, viewer: int | None = None, prices: bool = False,
+                   ctx: tuple | None = None) -> dict:
+        """One order for a screen. `ctx` (from board_context) lets an order that hasn't changed be built once:
+        every staff screen asks for the same orders every few seconds."""
+        if ctx is None:
+            return self._order_json(o, role, viewer, prices)
+        key = (o.id, role, viewer if role == RIDER else None, prices)
+        hit = self._oj_cache.get(key)
+        if hit is not None and hit[0] is o and hit[1] == ctx:
+            out = dict(hit[2])
+        else:
+            out = self._order_json(o, role, viewer, prices)
+            if len(self._oj_cache) > 4000:
+                self._oj_cache.clear()
+            self._oj_cache[key] = (o, ctx, dict(out))
+        out["later"] = self.waiting_to_cook(o)   # (changes with the clock alone)
+        return out
+
+    @property
+    def _oj_cache(self) -> dict:
+        return self.__dict__.setdefault("_order_json_cache", {})
+
+    def board_context(self) -> tuple:
+        """Everything outside an order that its screen data depends on."""
+        return (id(self.menu), id(self.source.menu), self.shop_location, self.blocked_ids(), tuple(self.operators()))
+
+    def _order_json(self, o: Order, role: str, viewer: int | None, prices: bool) -> dict:
         m = self.menu
         lines = []
         for key, name, qty, line_total in order_lines(m, o, self.source.menu):
@@ -982,7 +1011,7 @@ class StaffMixin:
         out.update(customer=o.customer_name, user_id=o.user_id, address=o.address, phone=o.phone,
                    total=o.total, delivery_fee=o.delivery_fee, pack=o.pack, payment=o.payment, paid=o.paid,
                    has_receipt=bool(o.receipt_file), receipt_note=self._receipt_note(o), lat=o.lat, lon=o.lon, discount=o.discount, promo=o.promo,
-                   rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked,
+                   rider_rating=o.rider_rating, feedback=o.feedback, blocked=str(o.user_id) in self.blocked_ids(),
                    reject_reason=reject_reason_text(o.reject_reason), receipt_ok_by=o.receipt_ok_by,
                    to_pass=self.cash_to_pass(o))
         if role in MANAGERS:
@@ -1022,7 +1051,8 @@ class StaffMixin:
                       or (o.status in (db.OUT_FOR_DELIVERY, db.DELIVERED) and o.ready_at
                           and now - o.ready_at < 3600)]
         shop = self.shop_location
-        data = {"role": role, "orders": [self.order_json(o, role, user_id) for o in orders],
+        ctx = self.board_context()
+        data = {"role": role, "orders": [self.order_json(o, role, user_id, ctx=ctx) for o in orders],
                 "shop_open": self.shop_open, "now": now,
                 "shop": {"lat": shop[0], "lon": shop[1]} if shop else None}
         good = [o for o in today if o.status not in (db.REJECTED, db.CANCELLED)]

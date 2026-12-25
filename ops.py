@@ -57,11 +57,6 @@ CHAPA_RECHECK = 5 * 60        # how often the watchdog asks Chapa about unfinish
 _CSV_RISKY = ("=", "+", "-", "@", "\t", "\r")
 
 
-def snapshot_items(menu, cart: dict) -> list[dict]:
-    """The order lines as they are now (name with size, prices in cents), stored on the order."""
-    return menu.snapshot(cart)
-
-
 def csv_safe(value):
     """A spreadsheet cell that can't start a formula."""
     if isinstance(value, str) and value.startswith(_CSV_RISKY):
@@ -442,7 +437,7 @@ class OpsMixin:
                 "total": self.offer_reach(), "sent": 0, "failed": 0, "after": 0, "done": False}
         self._save_json("broadcast", info)
         log.info("offer message to %s customers started by %s", info["total"], by)
-        self.app.create_task(self.run_broadcast(), name="broadcast")
+        self.__dict__["_broadcast_task"] = self.app.create_task(self.run_broadcast(), name="broadcast")
         return info
 
     def offer_message(self, a: dict, lang: str) -> tuple[str, Kb]:
@@ -481,6 +476,8 @@ class OpsMixin:
             if not chats:
                 break
             for user_id, chat_id, lang in chats:
+                if self.stopping:   # shutting down: the next instance carries on from here
+                    break
                 info["after"] = user_id
                 if str(user_id) in blocked:
                     continue
@@ -500,6 +497,8 @@ class OpsMixin:
                     log.warning("offer message to chat %s failed: %s", chat_id, e)
             info["touched"] = time.time()
             self._save_json("broadcast", info)
+            if self.stopping:
+                return
             if self.public_announcement() is None or self.announcement.get("id") != info["ann_id"]:
                 info["stopped"] = True
                 break
@@ -513,6 +512,21 @@ class OpsMixin:
             await tg_retry(self.app.bot.send_message, info["by"], note)
         except TelegramError:
             pass
+
+    async def _watch_lost(self, ctx) -> None:
+        """Tell the owners when Turso refused changes the app had already confirmed (it should never happen)."""
+        lost, seen = self.store.lost_writes(), self.__dict__.get("_lost_seen", 0)
+        if lost > seen:
+            self.__dict__["_lost_seen"] = lost
+            await self.dm(ctx, self.ids_with_role(OWNER),
+                          f"⚠️ {lost - seen} change(s) could not be saved in the database (it refused them). "
+                          "Please check the latest orders and payments in the app.")
+
+    async def _resume_broadcast(self, ctx) -> None:
+        """A restart in the middle of sending an offer: carry on (on the instance that runs the jobs)."""
+        task = self.__dict__.get("_broadcast_task")
+        if (task is None or task.done()) and not self.stopping and self.resume_broadcast():
+            self.__dict__["_broadcast_task"] = self.app.create_task(self.run_broadcast(), name="broadcast")
 
     def resume_broadcast(self) -> bool:
         info = self.broadcast_info
@@ -636,6 +650,8 @@ class OpsMixin:
 
     async def daily_tick(self, *_args, now: float | None = None) -> None:
         """Every minute: send today's message once it's time (and the shop is taking orders)."""
+        if not self.store.primary or self.stopping:
+            return
         task = getattr(self, "_daily_task", None)
         if task and not task.done():
             return
@@ -691,6 +707,8 @@ class OpsMixin:
             if not chats:
                 break
             for user_id, chat_id, lang in chats:
+                if self.stopping:   # shutting down: the next instance carries on from here
+                    break
                 info["after"] = user_id
                 if str(user_id) in blocked:
                     continue
@@ -705,6 +723,8 @@ class OpsMixin:
                     log.warning("daily message to chat %s failed: %s", chat_id, e)
             info["touched"] = time.time()
             self._save_json("daily_run", info)
+            if self.stopping:
+                return
             if not self.daily["on"]:   # turned off halfway: stop
                 info["stopped"] = True
                 break
@@ -742,8 +762,22 @@ class OpsMixin:
                            for c in self.menu.categories for i in c.items]}
 
     @property
+    def stopping(self) -> bool:
+        """The process is shutting down (long jobs stop where they are and carry on after the restart)."""
+        return bool(self.__dict__.get("_stopping"))
+
+    @property
     def blocked(self) -> dict:
         return self._json_setting("blocked", {})
+
+    def blocked_ids(self) -> frozenset:
+        """The blocked customers' ids, read once per change of the list (the board asks for every order)."""
+        raw = self.store.get_setting("blocked", "") or ""
+        c = self.__dict__.get("_blocked_ids")
+        if c is None or c[0] != raw:
+            c = (raw, frozenset(self.blocked))
+            self.__dict__["_blocked_ids"] = c
+        return c[1]
 
     def set_blocked(self, user_id: int, block: bool, by: int, name: str = "") -> None:
         b = self.blocked
@@ -1148,8 +1182,11 @@ class OpsMixin:
     # watchdog: runs every minute
     # =========================================================================
     async def watchdog(self, ctx) -> None:
+        if not self.store.primary:   # a deploy: the other instance still runs these
+            return
         # each job on its own, so one failing doesn't stop the others
-        for job in (self._watch_orders, self._daily_summary, self._recheck_chapa, self._clear_receipts):
+        for job in (self._watch_orders, self._daily_summary, self._recheck_chapa, self._clear_receipts,
+                    self._watch_lost, self._resume_broadcast):
             try:
                 await job(ctx)
             except Exception:
@@ -1626,6 +1663,10 @@ class OpsMixin:
             self.store.set_payment(tx_ref, status="cancelled")
             raise ValueError(t(self.lang_for(s.user_id), "promo_invalid"))
         username = self.app.bot.username
+        # the payment's record must be on Turso before the customer can pay: a restart in between must not
+        # leave a payment nobody knows about
+        import asyncio
+        await asyncio.to_thread(self.store.flush, 10)
         url = await chapa.initialize(
             tx_ref=tx_ref, amount_cents=q["total"], currency=self.cfg.currency_code, first_name=s.name.split(" ")[0],
             phone=s.phone, callback_url=f"{base}/chapa/callback", return_url=f"https://t.me/{username}?start=paid",
@@ -1734,13 +1775,6 @@ class OpsMixin:
                 await self.complete_chapa(p["tx_ref"])
             except Exception:
                 log.exception("Chapa re-check of %s failed", p["tx_ref"])
-
-    async def place_order_from(self, s: Session, payment: str, paid: bool, q: dict,
-                               scheduled_for: float | None = None, order_key: str | None = None) -> Order:
-        o = self.store.create_order(s, self.menu.restaurant.order_prefix, q["subtotal"], q["fee"], payment, paid,
-                                    discount=q["discount"], promo=q["promo"], scheduled_for=scheduled_for,
-                                    order_key=order_key, items=self.menu.snapshot(s.cart), pack=q.get("pack"))
-        return self.pin_order(o)
 
     # convenience for screens / APIs
     def check_quote(self, q: dict, lang: str = "en") -> None:

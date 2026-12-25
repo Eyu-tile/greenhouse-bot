@@ -1745,8 +1745,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             minutes = max(1, self.menu.restaurant.menu_refresh_minutes)
             app.job_queue.run_repeating(self.refresh_menu, interval=minutes * 60, first=1, name="menu-sync")
             app.job_queue.run_once(self.resume_ratings, when=3, name="resume-ratings")
-            if self.resume_broadcast():   # a restart in the middle of sending an offer: carry on
-                app.job_queue.run_once(self.run_broadcast, when=15, name="resume-broadcast")
+            # (an offer message cut short by a restart carries on from the watchdog)
             app.job_queue.run_repeating(self.watchdog, interval=60, first=20, name="watchdog")
             app.job_queue.run_repeating(self.daily_tick, interval=60, first=30, name="daily-message")
             if hasattr(self.store.conn, "refresh"):   # Turso with a copy in memory: check it against Turso now and then
@@ -1887,7 +1886,10 @@ async def _with_retries(what: str, call, tries: int = 3):
 async def run_webhook(app: Application, cfg: Config) -> None:
     import uvicorn
 
-    server = uvicorn.Server(uvicorn.Config(web_app(app), host="0.0.0.0", port=cfg.port, log_level="warning"))
+    # timeout_graceful_shutdown: Render allows 30 s from "please stop" to the end. Open long polls (up to 25 s)
+    # are cut after 2 s (the phones simply ask the next instance), so that time goes to saving everything.
+    server = uvicorn.Server(uvicorn.Config(web_app(app), host="0.0.0.0", port=cfg.port, log_level="warning",
+                                           timeout_graceful_shutdown=2))
     # uvicorn stops the web server on SIGTERM (Render's "please stop"), then sends the signal again to
     # whatever handler was there before: Python's default one would end the process on the spot, before
     # the last messages and database changes below are sent. With this one, the clean-up runs.
@@ -1902,10 +1904,19 @@ async def run_webhook(app: Application, cfg: Config) -> None:
         try:
             await _serve(app, cfg, server)
         finally:
-            await app.bot_data["restaurant_bot"].settle(timeout=15)   # let the last messages go out
-            await app.stop()
+            rb = app.bot_data["restaurant_bot"]
+            rb.__dict__["_stopping"] = True   # the offer and daily messages stop and carry on after the restart
+            # start saving the waiting changes on Turso now, while the last messages go out
+            early = asyncio.ensure_future(asyncio.to_thread(rb.store.flush, 12))
+            await rb.settle(timeout=10)
+            try:   # (Telegram updates still queued, running jobs; never longer than this)
+                await asyncio.wait_for(app.stop(), 6)
+            except Exception as e:
+                log.warning("stopping the bot took too long (%s); going on", e.__class__.__name__)
+            await rb.settle(timeout=2)   # messages from the updates handled just now
+            await early
             # save the last changes on Turso and hand the database copy to the next instance
-            saved = await asyncio.to_thread(app.bot_data["restaurant_bot"].store.close, 10)   # Render waits 30 s in all
+            saved = await asyncio.to_thread(rb.store.close, 8)   # Render waits 30 s in all
             log.info("stopped%s", "" if saved else " (some changes could not be saved on Turso)")
 
 

@@ -23,6 +23,7 @@ import asyncio
 import functools
 import hashlib
 import hmac
+from gzip import compress as gzip_bytes
 import inspect
 import json
 import logging
@@ -60,6 +61,10 @@ MAX_RECEIPT = 3 << 20  # a receipt is kept in the database: a phone photo is ~0.
 MAX_UPLOAD_JSON = MAX_FILE * 4 // 3 + (64 << 10)   # that file as base64, plus the rest of the request
 MAX_RECEIPT_JSON = MAX_RECEIPT * 4 // 3 + (64 << 10)   # a receipt: refused while reading, not after unpacking
 SLOW_REQUEST = 1.0    # seconds; slower requests are logged
+UPLOAD_READ_SECONDS = 45    # a photo must arrive within this (a slow phone line sends 3 MB in well under that)
+UPLOAD_QUEUE_SECONDS = 15   # how long a photo waits for its turn before "busy, try again"
+BODY_READ_SECONDS = 20      # any other request body
+BOARD_SHARE_SECONDS = 1.5  # a board made for one person is given to others in the same job for this long
 MAX_PRICE = 10_000_000_00  # cents
 # requests per user: (bucket size, refills per second)
 LIMITS = {"order": (10, 10 / 60), "quote": (30, 30 / 60), "upload": (10, 10 / 60), "default": (60, 6.0),
@@ -154,10 +159,6 @@ def _images(assets: Path, photo: str) -> tuple[str, str, str]:
             got = (f"/assets/cutouts/{name}", pick("s"), pick("m"))
         _IMAGES[key] = got
     return got
-
-
-def _image(assets: Path, photo: str) -> str:
-    return _images(assets, photo)[0]
 
 
 def menu_payload(bot) -> dict:
@@ -459,6 +460,7 @@ def routes(app) -> list:
         return Response(body, media_type="application/json", headers=headers)
 
     uploads = asyncio.Semaphore(4)   # big bodies (photos) read at once: memory stays small on a small server
+    uploading: set[int] = set()      # people sending a photo right now
 
     async def _user(request: Request, max_age: int = MAX_AGE, limit: int = MAX_JSON) -> tuple[dict | None, dict]:
         # The app sends its Telegram sign-in in a header too: checked before the body is read, so a stranger
@@ -474,11 +476,27 @@ def routes(app) -> list:
             limit = min(limit, PRE_AUTH_JSON)
         try:
             if limit > MAX_JSON:
-                async with uploads:
-                    raw = await read_body(request, limit)
+                # a photo: one at a time per person, a few at once in all, and sent within a time limit, so
+                # someone sending very slowly can't keep everyone else's receipts waiting
+                if user["id"] in uploading:
+                    raise HttpError(429, t(lang_of_user(user), "slow_down"))
+                uploading.add(user["id"])
+                try:
+                    try:
+                        await asyncio.wait_for(uploads.acquire(), UPLOAD_QUEUE_SECONDS)
+                    except asyncio.TimeoutError:
+                        raise HttpError(503, "Busy right now. Please try again in a moment.") from None
+                    try:
+                        raw = await asyncio.wait_for(read_body(request, limit), UPLOAD_READ_SECONDS)
+                    finally:
+                        uploads.release()
+                finally:
+                    uploading.discard(user["id"])
             else:
-                raw = await read_body(request, limit)
+                raw = await asyncio.wait_for(read_body(request, limit), BODY_READ_SECONDS)
             body = json.loads(raw or b"null")
+        except asyncio.TimeoutError:
+            raise HttpError(408, "That took too long to arrive. Please try again.") from None
         except (ValueError, RecursionError):
             return None, {}
         if not isinstance(body, dict):
@@ -600,6 +618,9 @@ def routes(app) -> list:
             return JSONResponse({"error": str(e)}, 400)
 
     held: dict[int, int] = {}   # long polls each person holds right now
+    # Boards already turned into JSON: when an order changes, every staff phone asks at the same moment, and
+    # the people with the same job get the same board. (role, person or 0) -> (when, what it was made from, JSON)
+    boards: dict[tuple, tuple] = {}
 
     async def _waiting(request: Request, key: int, body: dict, who: int) -> bool:
         """Hold a long poll; note how long, so the slow-request log leaves the waiting out. At most
@@ -649,7 +670,24 @@ def routes(app) -> list:
         if not await _waiting(request, ANY_ORDER, body, user["id"]):
             return Response(status_code=204)
         v = bot.watch.version(ANY_ORDER)
-        return JSONResponse({**bot.board(user["id"], role), "v": v})
+        now = time.time()
+        # riders, operators and waiters see their own orders; everyone else in a job sees the same board
+        key = (role, user["id"] if role in (RIDER, OPERATOR, WAITER) else 0)
+        made = (v, bot.store.changes)
+        hit = boards.get(key)
+        if not (hit and hit[1] == made and now - hit[0] < BOARD_SHARE_SECONDS):
+            # ("now" is when it was made: the screens count minutes and seconds, so 1.5 s older is fine)
+            body = json.dumps({**bot.board(user["id"], role), "v": v}, ensure_ascii=False, allow_nan=False,
+                              separators=(",", ":")).encode()
+            if len(boards) > 200:
+                boards.clear()
+            hit = boards[key] = [now, made, body, None]
+        if len(hit[2]) >= 1000 and "gzip" in request.headers.get("accept-encoding", ""):
+            if hit[3] is None:   # compressed once for everyone who gets it
+                hit[3] = gzip_bytes(hit[2], 5)
+            return Response(hit[3], media_type="application/json",
+                            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+        return Response(hit[2], media_type="application/json", headers={"Vary": "Accept-Encoding"})
 
     async def action(request: Request):
         user, role, body, err = await _staff(request)

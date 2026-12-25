@@ -1,8 +1,12 @@
 .env
+.env.*
 bot.db
 __pycache__
 .pytest_cache
-tests
-preview.png
-cards
+.git
 .venv
+tests
+tools
+cards
+start_mac.command
+assets/botfather_*
