@@ -279,8 +279,8 @@ class StaffMixin:
     def ids_with_role(self, *roles: str) -> list[int]:
         return [m["user_id"] for m in self.team() if m["role"] in roles]
 
-    def operators_on_duty(self) -> list[int]:
-        return [m["user_id"] for m in self.team() if m["role"] == OPERATOR and m.get("on_duty", 1)]
+    def operators(self) -> list[int]:
+        return self.ids_with_role(OPERATOR)
 
     @staticmethod
     def unchecked(o: Order) -> bool:
@@ -298,9 +298,9 @@ class StaffMixin:
         return self.unchecked(o) or self.cash_to_pass(o)
 
     def with_operator(self, o: Order) -> bool:
-        """The operator checks it first: while one is on duty, and until it has waited too long
-        (then the cashier may take it on too)."""
-        return self.to_check(o) and "opwait" not in o.alarms.split(",") and bool(self.operators_on_duty())
+        """The operator checks it first, always: the cashier gets it only once it's approved. (Only a team with
+        no operator at all leaves it to the cashier.)"""
+        return self.to_check(o) and bool(self.operators())
 
     def staff_app_button(self, label: str = "📋 Open the staff app") -> Kb | None:
         if not self.cfg.webapp_url.startswith("https://"):
@@ -574,15 +574,15 @@ class StaffMixin:
 
     async def notify_new_order(self, ctx, o: Order) -> None:
         """A new order: the admins get it in private, with quick accept buttons. A transfer order goes to the
-        operators on duty first: the cashier hears about it once its receipt is approved."""
+        operators first: the cashier hears about it once it is approved."""
         self.forget_board()
         if self.with_operator(o):
             if self.cash_to_pass(o):
-                await self.dm(ctx, self.operators_on_duty(), f"💵 <b>New cash order to check</b> · {o.code} · "
+                await self.dm(ctx, self.operators(), f"💵 <b>New cash order to check</b> · {o.code} · "
                               f"{self.menu.money(o.total)}\n{self._brief(o)}\nCheck it (call the customer if it looks "
                               "wrong), then pass it to the cashier.", self.staff_app_button("📋 Check the order"))
             elif o.receipt_file:
-                await self.dm(ctx, self.operators_on_duty(), f"🧾 <b>New order to check</b> · {o.code} · "
+                await self.dm(ctx, self.operators(), f"🧾 <b>New order to check</b> · {o.code} · "
                               f"{self.menu.money(o.total)} ({escape(o.payment.partition(':')[2] or 'transfer')})\n"
                               "Check the receipt, then approve it for the cashier.",
                               self.staff_app_button("🧾 Check the receipt"), skip=o.taken_by)
@@ -599,7 +599,7 @@ class StaffMixin:
         rows = [] if check_receipt and app else list(screens.kitchen_buttons(self.menu, o).inline_keyboard)
         if app:
             rows += app.inline_keyboard
-        # (a transfer gets here only while no operator is on duty: then it's the cashier's to check)
+        # (an order to check gets here only when the team has no operator: then the cashier checks it)
         await self.dm(ctx, managers, f"🔔 <b>New order</b> {self._brief(o)}\n{pay}", Kb(rows))
 
     async def notify_team(self, ctx, o: Order, action: str, actor: dict, previous_rider: int | None) -> None:
@@ -1034,15 +1034,10 @@ class StaffMixin:
                 "new": sum(1 for o in orders if o.status == db.NEW and not self.with_operator(o)),
                 "with_operator": sum(1 for o in orders if self.with_operator(o)),
             }
-            data["operators_on_duty"] = len(self.operators_on_duty())
-            data["has_operators"] = bool(self.ids_with_role(OPERATOR))
             data["riders"] = self._riders_json(orders)
             data["sold_out"] = sorted(self.sold_out)
             data["applications"] = len(self.store.applications("pending"))
             data["open_info"] = self.open_info()
-        if role == OPERATOR:
-            member = self.store.staff_member(user_id) or {}
-            data["on_duty"] = bool(member.get("on_duty", 1))
         if role in (OPERATOR, WAITER):
             mine = [o for o in today if o.taken_by == user_id and o.status not in (db.REJECTED, db.CANCELLED)]
             data["stats"] = {"taken": len(mine), "sales": sum(o.total for o in mine if o.accepted_at),

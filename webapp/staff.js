@@ -142,7 +142,7 @@
     const newCount = B.orders.filter((o) => o.status === "new" && !o.with_operator).length;
     if (MANAGER() && lastNew >= 0 && newCount > lastNew && !(tab === "orders" && G._view === "staff")) { haptic("ok"); toast("🔔 New order!"); }
     lastNew = newCount;
-    const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + B.operators_on_duty + Math.floor(B.now / 60);
+    const sig = JSON.stringify(B.orders) + B.shop_open + JSON.stringify(B.stats) + JSON.stringify(B.riders || "") + B.on_duty + JSON.stringify(B.cash || "") + B.applications + Math.floor(B.now / 60);
     if (force || sig !== lastSig) { lastSig = sig; paint(!force); }
     nagRider();
     return "ok";
@@ -258,7 +258,7 @@
       (OWNER() ? '<div class="take-wrap take-row"><button class="mini" data-take="phone">📞 Take a phone order</button><button class="mini" data-take="table">🍽 Take a table order</button></div>' : "") +
       (checking.length ? '<div class="sub-h">🧾 THE OPERATOR IS CHECKING · ' + checking.length + "</div>" +
         '<div class="opcheck">' + checking.map(checkingCard).join("") + "</div>" :
-        B.operators_on_duty === 0 && B.has_operators ? '<p class="hint" style="margin:8px 18px 0">⚪️ No operator on duty: you check the transfer receipts.</p>' : "") +
+        "") +
       '<div class="kds cashier">' +
         col("k-coming", "TO ACCEPT", fresh, "No new orders.<br><small>Approved and cash orders come here, with a sound.</small>") +
         col("k-cook", "COOKING", cooking, '<span class="em">🍳</span>Nothing cooking.') +
@@ -370,10 +370,7 @@
     const s = B.stats || {};
     const check = B.orders.filter((o) => o.status === "new" && (o.to_pass || ((o.payment || "").startsWith("transfer") && !o.paid))).sort((a, b) => a.created - b.created);
     const mine = B.orders.filter((o) => o.source === "operator" && !check.includes(o)).sort((a, b) => b.created - a.created);
-    return '<div class="card duty' + (B.on_duty ? " on" : "") + '"><div class="row-between"><div><b>' + (B.on_duty ? "🟢 On duty" : "⚪️ Off duty") + '</b><div class="hint">' +
-        (B.on_duty ? "Every transfer receipt and customer cash order comes to you first. Approve it, and the cashier gets the order." : "Orders go straight to the cashier. Switch on when you're at your desk.") + "</div></div>" +
-        '<button class="toggle' + (B.on_duty ? " on" : "") + '" data-duty="' + (B.on_duty ? 0 : 1) + '" aria-pressed="' + !!B.on_duty + '" aria-label="On duty"><i></i></button></div></div>' +
-      '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
+    return '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
       "</b></div><div><small>TO CHECK</small><b>" + (s.to_check || 0) + "</b></div></div>" +
       (B.shop_open ? "" : '<div class="closed">😴 The shop is CLOSED: no orders can go in.</div>') +
       '<div class="take-wrap"><button class="btn block take-btn" data-take="phone">📞 NEW PHONE ORDER <i>→</i></button></div>' +
@@ -767,7 +764,7 @@
       '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>Open orders per customer' + num("limits.max_open", R.limits.max_open, "max") + "</label></div></div>" +
       '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind the cashier after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
-        "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label><label>Not checked by the operator: to the cashier after" + num("alarms.operator_min", R.alarms.operator_min, "min") + "</label></div></div>" +
+        "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label><label>Remind the operator after" + num("alarms.operator_min", R.alarms.operator_min, "min") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Order for later</h3><div class="hint">Customers pick a time; the kitchen gets a reminder.</div></div>' + tog("schedule.enabled", R.schedule.enabled) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>At least ahead' + num("schedule.min_ahead", R.schedule.min_ahead, "min") + "</label><label>Up to" + num("schedule.max_days", R.schedule.max_days, "days") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Loyalty reward</h3><div class="hint">After every N delivered orders, the next one is cheaper.</div></div>' + tog("loyalty.enabled", R.loyalty.enabled) + "</div>" +
@@ -1225,7 +1222,7 @@
       t.disabled = true; actGen++;
       try {
         B = await api("/api/staff/duty", { on: d.duty === "1" }); actGen++; haptic("ok");
-        toast(B.on_duty ? "🟢 You're on duty" : role === "rider" && liveOn() ? "⚪️ Off duty. Stop your live location in the bot chat too." : "⚪️ Off duty");
+        toast(B.on_duty ? "🟢 You're on duty" : liveOn() ? "⚪️ Off duty. Stop your live location in the bot chat too." : "⚪️ Off duty");
       } catch (err) { toast(err.message); }
       lastSig = ""; paint(); return;
     }

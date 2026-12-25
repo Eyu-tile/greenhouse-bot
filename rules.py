@@ -26,7 +26,7 @@ DEFAULT_RULES = {
     "delivery": {"max_km": 0, "base_fee": None, "per_km": 0, "free_km": 0},
     "hours": {"enabled": False, "open": "08:00", "close": "22:00", "closed_days": []},  # 0 = Monday
     "limits": {"max_open": 2, "verify_cash": True},
-    # operator_min: a receipt the operator hasn't checked by then goes to the cashier too
+    # operator_min: an order the operator hasn't checked by then: a reminder to them (it stays theirs)
     "alarms": {"new_min": 3, "customer_min": 10, "norider_min": 3, "operator_min": 5},
     "loyalty": {"enabled": False, "every": 10, "reward": 10000},
     "schedule": {"enabled": True, "min_ahead": 30, "max_days": 2},

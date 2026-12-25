@@ -7,7 +7,7 @@ import dataclasses
 import time
 
 from tests.test_flow import CUSTOMER
-from tests.test_staff import ADMIN, COOK, OWNER, Api, place_delivery, team_harness
+from tests.test_staff import ADMIN, COOK, OWNER, Api, place_delivery, setup_team, team_harness
 from tests.test_takers import JPEG, OPER, WAIT, crew
 
 
@@ -121,65 +121,53 @@ async def test_team_orders_and_online_payments_skip_the_operator(tmp_path):
         assert not bot_of(h).to_check(dataclasses.replace(o, status="new", payment="chapa", source=""))
 
 
-async def test_a_cash_order_the_operator_leaves_goes_to_the_cashier(tmp_path):
-    async with team_harness(tmp_path) as h, Api(h) as api:
-        await crew(h, api)
-        bot = bot_of(h)
-        await place_delivery(api)
-        o = bot.store.latest_order(CUSTOMER["id"])
-        bot.store._q("UPDATE orders SET created_at = ? WHERE id = ?", (time.time() - 6 * 60, o.id))
-        await bot.watchdog(bot.ctx)
-        assert "hasn't checked <b>" + o.code in h.all_text(ADMIN["id"])
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-
-
-async def test_no_operator_on_duty_means_the_cashier_checks(tmp_path):
-    async with team_harness(tmp_path, transfer=True) as h, Api(h) as api:
-        await crew(h, api)
-        store = bot_of(h).store
-        off = await api.ok("/api/staff/duty", OPER, on=False)
-        assert off["on_duty"] is False
-        o = await transfer_order(api, store)
-        assert "New order" in h.all_text(ADMIN["id"]) and o.code not in h.all_text(OPER["id"])
-        assert not card(await api.ok("/api/staff/board", ADMIN), o.id)["with_operator"]
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="receipt_ok")
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-        # /duty in the chat switches the operator back on
-        await h.say("/duty", user=OPER)
-        assert "on duty" in h.last(OPER["id"]).text and bot_of(h).operators_on_duty() == [OPER["id"]]
-
-
-async def test_last_operator_going_off_duty_hands_the_receipts_to_the_cashier(tmp_path):
-    async with team_harness(tmp_path, transfer=True) as h, Api(h) as api:
-        await crew(h, api)
-        store = bot_of(h).store
-        o = await transfer_order(api, store)
-        assert card(await api.ok("/api/staff/board", ADMIN), o.id)["with_operator"]
-        await api.ok("/api/staff/duty", OPER, on=False)
-        await asyncio.sleep(0.05)
-        assert "off duty" in h.last(ADMIN["id"]).text and o.code in h.last(ADMIN["id"]).text
-        assert not card(await api.ok("/api/staff/board", ADMIN), o.id)["with_operator"]
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="receipt_ok")
-
-
-async def test_a_receipt_the_operator_leaves_too_long_goes_to_the_cashier(tmp_path):
+async def test_an_order_stays_with_the_operator_however_long_it_waits(tmp_path):
     async with team_harness(tmp_path, transfer=True) as h, Api(h) as api:
         await crew(h, api)
         bot = bot_of(h)
+        await place_delivery(api)   # cash
+        cash = bot.store.latest_order(CUSTOMER["id"])
         o = await transfer_order(api, bot.store)
+        for x in (cash, o):
+            bot.store._q("UPDATE orders SET created_at = ? WHERE id = ?", (time.time() - 30 * 60, x.id))
         await bot.watchdog(bot.ctx)
-        assert "hasn't checked" not in h.all_text(ADMIN["id"])
-        bot.store._q("UPDATE orders SET created_at = ? WHERE id = ?", (time.time() - 6 * 60, o.id))
-        await bot.watchdog(bot.ctx)
-        assert "hasn't checked" in h.all_text(ADMIN["id"]) and "Please check it now" in h.all_text(OPER["id"])
-        assert "Still waiting" not in h.all_text(ADMIN["id"])   # not a second alarm on top
+        # the operator is reminded, the owner hears; the cashier still can't take it
+        assert "Please check it now" in h.all_text(OPER["id"]) and "hasn't checked" in h.all_text(OWNER["id"])
+        assert "Still waiting" not in h.all_text(ADMIN["id"])
         await bot.watchdog(bot.ctx)   # once only
-        assert h.all_text(ADMIN["id"]).count("hasn't checked") == 1
-        # now the cashier may check it and accept it
+        assert h.all_text(OPER["id"]).count("Please check it now") == 2
+        b = await api.ok("/api/staff/board", ADMIN)
+        for x in (cash, o):
+            assert card(b, x.id)["with_operator"]
+            r = await api.act(ADMIN, x.id, "accept", eta=15)
+            assert r.status_code == 409 and "operator is checking" in r.json()["error"]
+        await api.ok("/api/staff/action", OPER, id=cash.id, action="pass")
+        await api.ok("/api/staff/action", OPER, id=o.id, action="receipt_ok")
+        for x in (cash, o):
+            await api.ok("/api/staff/action", ADMIN, id=x.id, action="accept", eta=15)
+
+
+async def test_operators_have_no_duty_switch(tmp_path):
+    async with team_harness(tmp_path, transfer=True) as h, Api(h) as api:
+        await crew(h, api)
+        assert (await api.post("/api/staff/duty", OPER, on=False)).status_code in (401, 403)
+        await h.say("/duty", user=OPER)
+        assert "for riders" in h.last(OPER["id"]).text
+        o = await transfer_order(api, bot_of(h).store)
+        assert "New order to check" in h.all_text(OPER["id"])
+        assert card(await api.ok("/api/staff/board", ADMIN), o.id)["with_operator"]
+
+
+async def test_a_team_without_an_operator_leaves_it_to_the_cashier(tmp_path):
+    async with team_harness(tmp_path, transfer=True) as h, Api(h) as api:
+        await setup_team(h, api)   # (no operator on this team)
+        store = bot_of(h).store
+        o = await transfer_order(api, store)
         assert not card(await api.ok("/api/staff/board", ADMIN), o.id)["with_operator"]
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-        o = bot.store.get_order(o.id)
-        assert o.paid and o.status == "accepted"
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="receipt_ok")
+        await place_delivery(api)
+        cash = store.latest_order(CUSTOMER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=cash.id, action="accept", eta=15)
 
 
 async def test_the_cashiers_reminder_counts_from_the_approval(tmp_path):

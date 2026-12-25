@@ -1030,7 +1030,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         note = await asyncio.to_thread(self._keep_receipt, o.id, AppReceipt(data, kind, check, fp))
         o = self.store.update_order(o.id, receipt_file=db.APP_RECEIPT, receipt_check=note or "")
         self._order_changed(None)
-        who = ([u for u in self.operators_on_duty() if u != actor["id"]] if self.with_operator(o)
+        who = ([u for u in self.operators() if u != actor["id"]] if self.with_operator(o)
                else self.ids_with_role("operator", "owner", "admin"))   # (the cashier only once it's theirs)
         await self.later(("group", o.id), ("receipt alert", self._quietly(self.dm(
             self.ctx, who,

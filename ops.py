@@ -1127,18 +1127,6 @@ class OpsMixin:
         self.store.update_staff(user_id, on_duty=1 if on else 0)
         self.forget_board()
 
-    async def operator_duty_changed(self, user_id: int, on: bool) -> None:
-        """The last operator went off duty: the receipts still waiting are the cashier's now."""
-        if on or self.operators_on_duty():
-            return
-        waiting = [o for o in self.store.active_orders() if self.cash_to_pass(o) or (self.unchecked(o) and o.receipt_file)]
-        if waiting:
-            name = escape(self.staff_name(user_id, "The operator"))
-            await self.dm(self.ctx, self.ids_with_role(*MANAGERS),
-                          f"🧾 {name} is off duty and no operator is on. {len(waiting)} order"
-                          f"{'s' if len(waiting) > 1 else ''} waiting to be checked: " + ", ".join(o.code for o in waiting)
-                          + ". They're yours now: check them and accept in the app.", self.staff_app_button("📋 Open the orders"))
-
     async def cmd_cancel(self, update: Update, ctx) -> None:
         if await self.on_application_message(update, ctx):
             return
@@ -1147,18 +1135,11 @@ class OpsMixin:
 
     async def cmd_duty(self, update: Update, ctx) -> None:
         user = update.effective_user
-        role = self.role_of(user.id)
-        if role not in (RIDER, OPERATOR):
+        if self.role_of(user.id) != RIDER:
             return await update.effective_message.reply_text("This is for riders. Want to ride with us? /rider")
         member = self.store.staff_member(user.id) or {}
         on = not member.get("on_duty", 1)
         self.set_duty(user.id, on)
-        if role == OPERATOR:
-            await update.effective_message.reply_text(
-                "🟢 You're <b>on duty</b>. Every transfer receipt comes to you first." if on else
-                "⚪️ You're <b>off duty</b>. Receipts go straight to the cashier until you switch back (/duty).",
-                reply_markup=self.staff_app_button())
-            return await self.operator_duty_changed(user.id, on)
         await update.effective_message.reply_text(
             "🟢 You're <b>on duty</b>. New deliveries will come to you." if on else
             "⚪️ You're <b>off duty</b>. No new jobs until you switch back (/duty).", reply_markup=self.staff_app_button())
@@ -1241,18 +1222,16 @@ class OpsMixin:
         # the cashier's wait for a transfer starts when its receipt is approved (until then it's the operator's)
         answer_wait = (now - max(start, o.receipt_ok_at or 0)) / 60
         if self.with_operator(o):
+            # a reminder only: it stays the operator's until they approve it (the owner hears, and may step in)
             if (o.receipt_file or self.cash_to_pass(o)) and waited >= a.get("operator_min", 5) and "opwait" not in flags:
-                o = self._mark(o, "opwait")   # from now on the cashier may check it too
-                self.forget_board()
+                o = self._mark(o, "opwait")
                 cash = self.cash_to_pass(o)
                 what = f"<b>{o.code}</b>" if cash else f"the receipt for <b>{o.code}</b>"
-                await self.dm(ctx, self.operators_on_duty(), f"⏰ {what[0].upper() + what[1:]} has waited "
+                await self.dm(ctx, self.operators(), f"⏰ {what[0].upper() + what[1:]} has waited "
                               f"{int(waited)} min. Please check it now.", self.staff_app_button("🧾 Check it"))
-                await self.dm(ctx, self.ids_with_role(*MANAGERS), f"⏰ The operator hasn't checked {what} for "
-                              f"{int(waited)} min. You can check it and accept it yourself now.\n{self._brief(o)}",
-                              self.staff_app_button("🧾 Check it"))
-        elif o.status == db.NEW and not (self.unchecked(o) and not o.receipt_file) \
-                and not ("opwait" in flags and self.to_check(o)):   # (the managers were just told about that receipt)
+                await self.dm(ctx, self.ids_with_role(OWNER), f"⏰ The operator hasn't checked {what} for "
+                              f"{int(waited)} min yet.\n{self._brief(o)}", self.staff_app_button("🧾 Open it"))
+        elif o.status == db.NEW and not (self.unchecked(o) and not o.receipt_file):
             if answer_wait >= a["new_min"] and "new" not in flags:
                 o = self._mark(o, "new")
                 rows = list(self.kitchen_buttons_for(o).inline_keyboard)
@@ -1263,7 +1242,8 @@ class OpsMixin:
                 o = self._mark(o, "late")
                 await self.send(ctx, o.chat_id, tr(self.lang_for(o.user_id), "waiting", code=o.code,
                                                    phone=escape(r.phone)))
-                await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                await self.dm(ctx, self.operators() + self.ids_with_role(OWNER) if self.with_operator(o)
+                              else self.ids_with_role(*MANAGERS),
                               f"‼️ <b>{o.code}</b> has waited {int(waited)} min. The customer was told to call "
                               f"if they're in a hurry. Please answer it.")
         if o.status == db.READY and o.is_delivery and not o.rider_id and o.ready_at \
@@ -1277,7 +1257,7 @@ class OpsMixin:
         if cook_at and o.status in (db.NEW, db.ACCEPTED) and "cook" not in flags and now >= cook_at:
             o = self._mark(o, "cook")
             if o.status == db.NEW:  # not accepted yet: the kitchen can't start, the managers must answer first
-                await self.dm(ctx, self.operators_on_duty() if self.with_operator(o) else self.ids_with_role(*MANAGERS),
+                await self.dm(ctx, self.operators() if self.with_operator(o) else self.ids_with_role(*MANAGERS),
                               f"🗓 <b>{o.code}</b> is for {self.when_text(o.scheduled_for)} and still needs an "
                               f"answer.\n{self._brief(o)}", self.kitchen_buttons_for(o))
             else:
