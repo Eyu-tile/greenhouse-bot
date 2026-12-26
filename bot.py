@@ -1899,6 +1899,8 @@ async def run_webhook(app: Application, cfg: Config) -> None:
     async with app:
         await app.start()
         me = app.bot.bot  # from getMe: which bot this is, and whether BotFather's "Main Mini App" is on
+        # Telegram user ids only (no names): lets the owner check that OWNER_IDS holds the numbers they meant
+        log.info("owners from OWNER_IDS: %s", ", ".join(map(str, cfg.owner_ids)) or "none")
         log.info("bot @%s; main Mini App (t.me/%s?startapp) is %s", me.username, me.username,
                  "ON" if me.has_main_web_app else "OFF: turn it on in BotFather, Bot Settings, Configure Mini App")
         try:
