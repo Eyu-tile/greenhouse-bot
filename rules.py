@@ -25,7 +25,7 @@ DEFAULT_RULES = {
     # base_fee None = the delivery_fee from restaurant.json
     "delivery": {"max_km": 0, "base_fee": None, "per_km": 0, "free_km": 0},
     "hours": {"enabled": False, "open": "08:00", "close": "22:00", "closed_days": []},  # 0 = Monday
-    "limits": {"max_open": 2, "verify_cash": True},
+    "limits": {"verify_cash": True},
     # operator_min: an order the operator hasn't checked by then: a reminder to them (it stays theirs)
     "alarms": {"new_min": 3, "customer_min": 10, "norider_min": 3, "operator_min": 5},
     "loyalty": {"enabled": False, "every": 10, "reward": 10000},
@@ -84,7 +84,6 @@ def clean_rules(new: dict, current: dict) -> dict:
     num("delivery", "base_fee", 0, 10_000_00)
     num("delivery", "per_km", 0, 10_000_00)
     num("delivery", "free_km", 0, 100, as_int=False)
-    num("limits", "max_open", 1, 20)
     num("alarms", "new_min", 1, 60)
     num("alarms", "customer_min", 2, 120)
     num("alarms", "norider_min", 1, 60)

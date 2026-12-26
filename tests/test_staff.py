@@ -393,3 +393,45 @@ async def test_the_cashier_works_the_orders_and_only_the_owner_runs_the_rest(tmp
         # the team list names the role "Cashier", and only the owner may add people
         assert (await api.ok("/api/staff/team", OWNER))["can_invite"] == ["admin", "operator", "waiter", "kitchen", "rider"]
         assert "joined the team as <b>Cashier</b>" in h.all_text(OWNER["id"])
+
+
+async def test_delivered_closes_the_order_for_everyone_and_shows_in_the_day_sheets(tmp_path):
+    """The rider's "delivered" tells the cashier and the owner (who, and the cash), closes the order on
+    every screen, and lands in the rider's History and the cashier's Sales with who delivered it."""
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        await place_delivery(api)
+        store = h.app.bot_data["restaurant_bot"].store
+        o = store.latest_order(CUSTOMER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=25)
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
+        await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="out")
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
+        for who in (ADMIN, OWNER):
+            assert f"{o.code}</b> delivered by Dawit T." in h.all_text(who["id"]) and "cash" in h.last(who["id"]).text
+        for who in (ADMIN, OWNER, RIDER, COOK):
+            b = await api.ok("/api/staff/board", who)
+            assert next(x for x in b["orders"] if x["id"] == o.id)["status"] == "delivered"
+        assert (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]["status"] == "delivered"
+
+        # the rider's History: today's delivery and the cash still to hand in
+        mine = await api.ok("/api/staff/day", RIDER, back=0)
+        assert mine["deliveries"] == 1 and mine["cash"] == o.total and mine["handed"] == 0
+        assert mine["orders"][0]["code"] == o.code and "Burger" in mine["orders"][0]["items"]
+        assert (await api.ok("/api/staff/day", RIDER2, back=0))["orders"] == []   # only their own
+        assert (await api.ok("/api/staff/day", RIDER, back=1))["orders"] == []    # yesterday: nothing
+
+        # the cashier's Sales: every order with who delivered it, and a line per rider
+        sales = await api.ok("/api/staff/day", ADMIN, back=0)
+        assert sales["orders_count"] == 1 and sales["sales"] == o.total and sales["cash"] == o.total
+        row = sales["orders"][0]
+        assert row["rider"] == "Dawit T." and row["status"] == "delivered" and row["handed"] is False
+        assert sales["riders"] == [{"id": RIDER["id"], "name": "Dawit T.", "deliveries": 1, "sales": o.total,
+                                    "cash": o.total, "handed": 0}]
+        await api.ok("/api/staff/cash", ADMIN, rider=RIDER["id"])
+        assert (await api.ok("/api/staff/day", ADMIN))["riders"][0]["handed"] == o.total
+        assert (await api.ok("/api/staff/day", RIDER))["handed"] == o.total
+        # the kitchen and strangers don't get the money
+        assert (await api.post("/api/staff/day", COOK)).status_code == 403
+        assert (await api.post("/api/staff/day", CUSTOMER)).status_code == 403

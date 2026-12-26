@@ -642,6 +642,8 @@ class StaffMixin:
                           "is ready to serve.", skip=me)
         elif action == "ready":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🍔 <b>{o.code}</b> is ready for pickup.", skip=me)
+        if action == "done":
+            await self._quietly(self._tell_done(ctx, o, actor, me), "delivered note")
         if action == "out" and o.rider_id:
             loc = self.store.rider_location(o.rider_id)
             if not self.live_until(o.rider_id) and (not loc or loc.get("source") != "telegram"
@@ -667,6 +669,21 @@ class StaffMixin:
                     if o.status in (db.ACCEPTED, db.READY) and not self.waiting_to_cook(o):
                         await self.offer_job(ctx, o, "🛵 <b>Delivery needs a rider</b>", skip=previous_rider)
 
+    async def _tell_done(self, ctx, o: Order, actor: dict, me: int | None) -> None:
+        """Finished (delivered, picked up, served): the cashier and the owner hear it, with who did it and the
+        money, so the order is closed for everyone at once (the customer has their own message)."""
+        who = escape(actor.get("name") or ROLE_LABEL.get(self.role_of(me) or "", "") or "the team")
+        money = self.menu.money(o.total)
+        if o.is_delivery:
+            rider = escape(o.rider_name or actor.get("name") or "the rider")
+            pay = f"💵 {money} cash: {rider} brings it in" if o.payment == "cash" and not o.paid else f"💳 {money}, paid"
+            text = f"✅ <b>{o.code}</b> delivered by {rider}.\n{pay}"
+        elif o.is_dinein:
+            text = f"🍽 <b>{o.code}</b> for table {escape(o.table_no)} was served by {who}. {money}"
+        else:
+            text = f"✅ <b>{o.code}</b> was picked up. {money}"
+        await self.dm(ctx, self.ids_with_role(*MANAGERS), text, skip=me)
+
     async def _tell_taker(self, ctx, o: Order, action: str, me: int | None) -> None:
         """The operator or waiter who took an order hears when it's ready or turned down."""
         if not o.taken_by or o.taken_by == me or self.role_of(o.taken_by) not in (*TAKERS, *MANAGERS):
@@ -680,6 +697,10 @@ class StaffMixin:
             why = reject_reason_text(o.reject_reason)
             text = (f"❌ <b>{o.code}</b> ({escape(o.customer_name)}) was rejected"
                     + (f": {escape(why)}" if why else ".") + " Please tell the customer.")
+        elif action == "done":
+            text = f"✅ <b>{o.code}</b> ({escape(o.customer_name)}) was " + (
+                f"delivered by {escape(o.rider_name or 'the rider')}." if o.is_delivery else
+                "served." if o.is_dinein else "picked up.")
         elif action == "receipt_ok" and o.source == "operator":
             return
         else:

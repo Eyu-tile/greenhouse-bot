@@ -199,10 +199,8 @@ async def test_fake_order_rules(tmp_path):
         assert bad.status_code == 400 and signed
         ok = await api.ok("/api/verify-phone", CUSTOMER, response=urlencode(fields))
         assert ok == {"phone": "+251917000111", "verified": True}
-        await api.ok("/api/order", CUSTOMER, **body)
-        await api.ok("/api/order", CUSTOMER, **body)
-        r = await api.post("/api/order", CUSTOMER, **body)
-        assert r.status_code == 400 and "2 orders in progress" in r.json()["error"]
+        for _ in range(4):   # no limit on orders in progress
+            await api.ok("/api/order", CUSTOMER, **body)
         # an admin blocks the customer
         team = await api.ok("/api/staff/block", ADMIN, id=CUSTOMER["id"], block=True, name="Abel")
         assert team["blocked"][0]["id"] == CUSTOMER["id"]

@@ -17,6 +17,7 @@
   let menuQuery = "";
   let edits = null;          // menu edits (prices, hidden, extra dishes)
   let reportDays = 1, report = null;
+  let sheet = null, sheetBack = 0;    // the day sheet (cashier's Sales, a rider's History): which day, and its data
   let shopRules = null, promoList = null;
   let annData = null, annDraft = null;
   let dmData = null, dmDraft = null;     // the daily message: what the server has, and the form   // the app pop-up: what the server has, and the form being written
@@ -70,6 +71,7 @@
     const pk = (o.pack || []).map((x) => (x.kind === "box" ? "📦 " + x.qty + " box" + (x.qty > 1 ? "es" : "") : "🧻 " + x.qty + " foil") + " " + money(x.total)).join(" · ");
     const off = (o.discount ? ' <span class="muted">(' + money(o.discount) + " off" + (o.promo ? " · " + esc(o.promo === "LOYALTY" ? "🎁 loyalty" : o.promo) : "") + ")</span>" : "") +
       (pk ? ' <span class="muted">(incl. ' + pk + ")</span>" : "");
+    if (o.payment === "cash" && o.status === "delivered") return '<span class="pay-tag cash">💵 Cash · ' + money(o.total) + (o.fulfillment === "delivery" ? " with the rider until handed in" : " taken") + "</span>" + off;
     if (o.payment === "cash") return '<span class="pay-tag cash">💵 Cash · collect ' + money(o.total) + (o.fulfillment === "dinein" ? " at the counter" : "") + "</span>" + off;
     if (o.payment === "chapa") return '<span class="pay-tag ok">✅ Paid online · ' + money(o.total) + "</span>" + off;
     if ((o.payment || "").startsWith("transfer")) {
@@ -192,12 +194,15 @@
   function paint(fromPoll) {
     if (G._view !== "staff") return;
     if (fromPoll && MANAGER() && FORM_TABS.includes(tab)) return;
+    if (fromPoll && (tab === "sales" || tab === "history")) return;   // a past day doesn't change; ↻ reloads
     const active = document.activeElement;
     if (fromPoll && active && (active.tagName === "SELECT" || active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && active.closest("#staff-body")))) return; // don't yank it while someone types or picks
-    if (!OWNER()) tab = "orders";
+    const mine = role === "rider" ? ["orders", "history"] : role === "admin" ? ["orders", "sales"] : ["orders"];
+    if (!OWNER() && !mine.includes(tab)) tab = "orders";
     document.documentElement.dataset.tab = tab;
     document.documentElement.dataset.role = role;
-    const tabs = OWNER() ? [["orders", "Orders"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] : [];
+    const tabs = OWNER() ? [["orders", "Orders"], ["sales", "Sales"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] :
+      role === "rider" ? [["orders", "My jobs"], ["history", "History"]] : role === "admin" ? [["orders", "Orders"], ["sales", "Sales"]] : [];
     $("#app").innerHTML =
       '<div class="top staff-top"><div class="brand"><img src="/assets/logo-192.webp" alt="">STAFF</div><div class="top-r">' +
       '<span class="role-pill">' + esc(ROLE_LABEL[role] || role) + "</span>" +
@@ -215,6 +220,8 @@
     if (role === "kitchen" || (role === "admin" && tab === "orders")) keepAwake();
   }
   function body() {
+    if (tab === "history" && role === "rider") return historyTab();
+    if (tab === "sales" && MANAGER()) return salesTab();
     if (role === "kitchen") return kitchen();
     if (role === "rider") return rider();
     if (role === "operator") return operatorView();
@@ -245,7 +252,9 @@
     const cooking = by("accepted").sort((a, b) => due(a) - due(b));
     const ready = by("ready").sort((a, b) => (a.ready || 0) - (b.ready || 0));
     const out = by("out_for_delivery").sort((a, b) => (a.out || 0) - (b.out || 0));
-    const done = B.orders.filter((o) => ["delivered", "rejected", "cancelled"].includes(o.status)).sort((a, b) => (b.done || b.created) - (a.done || a.created));
+    const newest = (a, b) => (b.done || b.created) - (a.done || a.created);
+    const finished = by("delivered").sort(newest);   // delivered, picked up, served: closed for everyone
+    const done = B.orders.filter((o) => ["rejected", "cancelled"].includes(o.status)).sort(newest);
     const col = (cls, title, list, empty) => '<section class="kcol ' + cls + '"><div class="kcol-h"><b>' + title + "</b><span>" + list.length + "</span></div>" +
       (list.length ? list.map(managerCard).join("") : '<div class="kempty">' + empty + "</div>") + "</section>";
     return '<div class="kbar"><div class="kstats">' +
@@ -266,11 +275,23 @@
         col("k-cook", "COOKING", cooking, '<span class="em">🍳</span>Nothing cooking.') +
         col("k-ready", "READY", ready, "Nothing waiting.") +
         col("k-out", "ON THE WAY", out, "No rider out.") +
+        '<section class="kcol k-done"><div class="kcol-h"><b>DELIVERED</b><span>' + finished.length + "</span></div>" +
+          (finished.length ? finished.map(doneCard).join("") : '<div class="kempty">Nothing finished yet today.</div>') + "</section>" +
       "</div>" +
-      (done.length ? '<button class="kdone-h" data-showdone aria-expanded="' + showDone + '">DONE TODAY · ' + done.length + (showDone ? " ▴" : " ▾") + "</button>" + (showDone ? done.map(managerCard).join("") : "") : "") +
+      (done.length ? '<button class="kdone-h" data-showdone aria-expanded="' + showDone + '">REJECTED · CANCELLED TODAY · ' + done.length + (showDone ? " ▴" : " ▾") + "</button>" + (showDone ? done.map(managerCard).join("") : "") : "") +
       '<div style="height:40px"></div>';
   }
   let showDone = false;
+  // a finished order in the DELIVERED lane: who did it, the money, when; tap for the whole card
+  const openDone = {};
+  function doneCard(o) {
+    if (openDone[o.id]) return '<div class="done-open">' + managerCard(o) + '<button class="mini" data-donecard="' + o.id + '">Close ▴</button></div>';
+    const who = o.fulfillment === "delivery" ? "🛵 " + esc(o.rider_name || "Rider") : o.fulfillment === "dinein" ? "🍽 Table " + esc(o.table || "") + " · served" : "🏃 Picked up";
+    const paid = o.payment === "cash" ? "💵 Cash" : o.payment === "chapa" || o.payment === "card" ? "✅ Online" : "📱 " + esc((o.payment || "").split(":")[1] || "Transfer");
+    return '<button class="oc done-card' + (kFresh["d" + o.id] && B.now - kFresh["d" + o.id] < 25 ? " fresh" : "") + '" data-donecard="' + o.id + '">' +
+      '<div class="oc-h"><b class="code">' + esc(o.code) + '</b><span class="st st-done">✓</span><span class="ago">' + ago(o.done || o.created) + "</span></div>" +
+      '<div class="dline">' + who + '</div><div class="dline"><b>' + money(o.total) + "</b> · " + paid + "</div></button>";
+  }
   // a transfer whose receipt the operator hasn't approved yet: the cashier sees it coming, nothing to press
   function checkingCard(o) {
     return '<div class="oc ticket faded-soft"><div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
@@ -280,9 +301,16 @@
       '<div class="oc-act"><button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button></div></div>';
   }
   // an order reaching TO ACCEPT (new, or just approved by the operator): sound, buzz, flash. Quiet on the first look.
-  let cSeen = null;
+  let cSeen = null, cDone = null;
   function cashierAlerts() {
     const now = B.now, ids = new Set(B.orders.filter(isNew).map((o) => o.id));
+    const fin = new Set(B.orders.filter((o) => o.status === "delivered").map((o) => o.id));
+    if (cDone) {
+      const just = B.orders.filter((o) => o.status === "delivered" && !cDone.has(o.id));
+      just.forEach((o) => { kFresh["d" + o.id] = now; });
+      if (just.length) { beep([660, 990], 0.12); toast("✅ " + just.map((o) => o.code + (o.fulfillment === "delivery" ? " delivered by " + (o.rider_name || "the rider") : o.fulfillment === "dinein" ? " served" : " picked up")).join(", ")); }
+    }
+    cDone = fin;
     if (cSeen) {
       const came = B.orders.filter((o) => isNew(o) && !cSeen.has(o.id));
       came.forEach((o) => { kFresh[o.id] = now; });
@@ -739,6 +767,69 @@
       '<div class="rj-btns" style="margin:14px 16px"><button class="btn block sm" data-csv>📄 SEND ME THE ORDERS (CSV) <i>→</i></button></div>' +
       '<p class="hint" style="margin:0 18px">The file comes to your Telegram chat. It opens in Excel or Google Sheets. Owners also get a summary in the chat every night after closing.</p><div style="height:40px"></div>';
   }
+  // ---------------- one day, order by order ----------------
+  async function loadSheet() {
+    const b = sheetBack;
+    try { const r = await api("/api/staff/day", { back: b }); if (b === sheetBack) { sheet = r; lastSig = ""; paint(); } } catch (e) { toast(e.message); }
+  }
+  function sheetReady() {
+    if (sheet && sheet.back === sheetBack) return sheet;
+    if (!sheet || !sheet.loading) { sheet = { loading: true, back: -1 }; loadSheet(); }
+    return null;
+  }
+  function dayPicker(s) {
+    const label = sheetBack === 0 ? "Today" : sheetBack === 1 ? "Yesterday" : s ? new Date(s.day + "T12:00:00Z").toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }) : "…";
+    return '<div class="daypick"><button class="mini" data-dayback="1" aria-label="Day before">‹</button><b>' + esc(label) + (s && sheetBack <= 1 ? ' <small class="muted">' + esc(s.day.slice(8)) + "/" + esc(s.day.slice(5, 7)) + "</small>" : "") + "</b>" +
+      '<button class="mini" data-dayback="-1" aria-label="Day after"' + (sheetBack === 0 ? " disabled" : "") + '>›</button><button class="mini" data-dayreload aria-label="Reload">↻</button></div>';
+  }
+  const PAY = (p) => p === "cash" ? "💵 Cash" : p === "chapa" || p === "card" ? "✅ Online" : "📱 " + ((p || "").split(":")[1] || "Transfer");
+  const STATUS = { new: "Waiting", accepted: "Cooking", ready: "Ready", out_for_delivery: "On the way", rejected: "Rejected", cancelled: "Cancelled" };
+  function doneWord(kind) { return kind === "pickup" ? "Picked up" : kind === "dinein" ? "Served" : "Delivered"; }
+  // the cashier and the owner: the day's money, a line per rider, and every order with who did what
+  function salesTab() {
+    const s = sheetReady();
+    if (!s) return dayPicker(null) + '<div class="empty">Loading…</div>';
+    const riders = s.riders.length ? s.riders.map((r) => {
+      const left = r.cash - r.handed;
+      return '<div class="li wrap"><span><b>🛵 ' + esc(r.name) + '</b><br><small class="muted">' + r.deliveries + " deliver" + (r.deliveries === 1 ? "y" : "ies") + " · " + money(r.sales) + "</small></span>" +
+        '<span class="right"><small class="muted">cash</small> <b>' + money(r.cash) + '</b><br><small class="' + (left ? "cash-due" : "muted") + '">' + (r.cash ? (left ? money(left) + " still with the rider" : "✓ all handed in") : "no cash") + "</small></span></div>";
+    }).join("") : '<div class="li"><span class="muted">No deliveries finished this day.</span></div>';
+    const rows = s.orders.length ? s.orders.map((o) => {
+      const fin = o.status === "delivered";
+      const who = o.kind === "delivery" ? (o.rider ? "🛵 " + esc(o.rider) : "🛵 no rider yet") : o.kind === "dinein" ? "🍽 Table " + esc(o.table || "") : "🏃 Pickup";
+      const by = [o.source === "operator" ? "📞 phone order" + (o.taken_by ? " by " + esc(o.taken_by) : "") : o.source === "waiter" ? "🍽 taken by " + esc(o.taken_by || "the waiter") : "📱 online",
+        o.checked_by ? "🧾 checked by " + esc(o.checked_by) : "", o.handed === false ? '<span class="cash-due">cash not handed in yet</span>' : o.handed ? "💵 handed in" : ""].filter(Boolean).join(" · ");
+      return '<div class="sale' + (o.counted ? "" : " off") + '"><div class="sale-h"><b class="code">' + esc(o.code) + '</b><span class="muted">' + esc(clock(o.at)) + "</span>" +
+        '<span class="st ' + (fin ? "st-done" : o.counted ? "st-cook" : "st-rej") + '">' + esc(fin ? doneWord(o.kind) + (o.done ? " " + clock(o.done) : "") : STATUS[o.status] || o.status) + "</span></div>" +
+        '<div class="sale-items">' + esc(o.items) + "</div>" +
+        '<div class="sale-m"><span>' + who + " · " + esc(o.customer || "") + "</span><span><b>" + money(o.total) + "</b> " + PAY(o.payment) + "</span></div>" +
+        '<div class="sale-by">' + by + "</div></div>";
+    }).join("") : '<div class="empty">No orders this day.</div>';
+    return dayPicker(s) +
+      '<div class="stats"><div><small>ORDERS</small><b>' + s.orders_count + "</b></div><div><small>SALES</small><b>" + money(s.sales) + "</b></div><div><small>FINISHED</small><b>" + s.delivered + (s.open ? '<small class="muted"> · ' + s.open + " open</small>" : "") + "</b></div></div>" +
+      '<div class="stats"><div><small>CASH</small><b>' + money(s.cash) + "</b></div><div><small>ONLINE</small><b>" + money(s.online) + "</b></div><div><small>DELIVERIES</small><b>" + s.deliveries + "</b></div></div>" +
+      (s.pickups || s.dinein ? '<p class="hint" style="margin:6px 18px 0">Also ' + s.pickups + " pickup" + (s.pickups === 1 ? "" : "s") + " and " + s.dinein + " table order" + (s.dinein === 1 ? "" : "s") + ". Online = paid by transfer or online.</p>" : "") +
+      '<div class="sub-h">WHO DELIVERED</div><div class="card list">' + riders + "</div>" +
+      '<div class="sub-h">EVERY ORDER · ' + s.orders.length + (s.rejected || s.cancelled ? ' <small class="muted">(' + s.rejected + " rejected, " + s.cancelled + " cancelled: not in the sales)</small>" : "") + "</div>" + rows +
+      '<div style="height:40px"></div>';
+  }
+  // a rider: their deliveries that day and the cash they collected
+  function historyTab() {
+    const s = sheetReady();
+    if (!s) return dayPicker(null) + '<div class="empty">Loading…</div>';
+    const left = s.cash - s.handed;
+    const rows = s.orders.length ? s.orders.map((o) =>
+      '<div class="sale"><div class="sale-h"><b class="code">' + esc(o.code) + '</b><span class="muted">' + esc(clock(o.done)) + (o.out ? " · " + Math.max(1, Math.round((o.done - o.out) / 60)) + " min on the road" : "") + "</span>" +
+        (o.rating ? '<span class="muted">' + "⭐".repeat(o.rating) + "</span>" : "") + "</div>" +
+      '<div class="sale-items">' + esc(o.items) + "</div>" +
+      '<div class="sale-m"><span>👤 ' + esc(o.customer || "") + " · 📍 " + esc(cleanAddress(o.address)) + "</span><span><b>" + money(o.total) + "</b></span></div>" +
+      '<div class="sale-by">' + (o.cash ? (o.handed ? "💵 cash collected · ✓ handed in" : '<span class="cash-due">💵 cash collected · hand it in</span>') : "✅ paid already: no cash") + "</div></div>").join("") :
+      '<div class="empty">No deliveries this day.</div>';
+    return dayPicker(s) +
+      '<div class="stats"><div><small>DELIVERED</small><b>' + s.deliveries + "</b></div><div><small>CASH</small><b>" + money(s.cash) + "</b></div><div><small>" + (left ? "TO HAND IN" : "HANDED IN") + "</small><b" + (left ? ' class="cash-due"' : "") + ">" + money(left || s.handed) + "</b></div></div>" +
+      (s.avg_min ? '<p class="hint" style="margin:6px 18px 0">About ' + s.avg_min + " min on the road per delivery.</p>" : "") +
+      '<div class="sub-h">MY DELIVERIES · ' + s.deliveries + "</div>" + rows + '<div style="height:40px"></div>';
+  }
   function riderName(id) { const r = (B.riders || []).find((x) => x.id === id); return r ? r.name : "Rider"; }
   async function loadReport() {
     const d = reportDays;
@@ -763,8 +854,7 @@
         "<label>First km free" + num("delivery.free_km", d.free_km, "km") + "</label><label>Furthest we go" + num("delivery.max_km", d.max_km || "", "km") + "</label></div>" +
         '<p class="hint" style="margin:8px 0 0">Example: 3 km away = ' + money(exampleFee(d, 3)) + ". Leave “furthest” empty for no limit.</p></div>" +
       packCard(R.packaging, num, dis) +
-      '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div>" +
-        '<div class="grid2" style="margin-top:10px"><label>Open orders per customer' + num("limits.max_open", R.limits.max_open, "max") + "</label></div></div>" +
+      '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div></div>" +
       '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind the cashier after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
         "<label>Ready but no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label><label>Remind the operator after" + num("alarms.operator_min", R.alarms.operator_min, "min") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Order for later</h3><div class="hint">Customers pick a time; the kitchen gets a reminder.</div></div>' + tog("schedule.enabled", R.schedule.enabled) + "</div>" +
@@ -1030,7 +1120,6 @@
     R.hours.open = val("hours.open") || R.hours.open; R.hours.close = val("hours.close") || R.hours.close;
     R.delivery.base_fee = val("delivery.base_fee") === "" ? null : cents(val("delivery.base_fee"));
     R.delivery.per_km = cents(val("delivery.per_km") || 0); R.delivery.free_km = n("delivery.free_km") || 0; R.delivery.max_km = n("delivery.max_km") || 0;
-    R.limits.max_open = n("limits.max_open") || 2;
     for (const k of ["new_min", "customer_min", "norider_min", "operator_min"]) R.alarms[k] = n("alarms." + k) || R.alarms[k];
     R.schedule.min_ahead = n("schedule.min_ahead") || 30; R.schedule.max_days = n("schedule.max_days") || 2;
     R.loyalty.every = n("loyalty.every") || 10; R.loyalty.reward = cents(val("loyalty.reward") || 0);
@@ -1103,7 +1192,10 @@
     }
     if (t.hasAttribute("data-kfull")) { try { tg.requestFullscreen(); } catch (err) { /* not offered here */ } setTimeout(() => { lastSig = ""; paint(); }, 600); return; }
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
-    if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; dmData = null; dmDraft = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
+    if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "sales" || tab === "history") { sheet = null; sheetBack = 0; } if (tab === "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; dmData = null; dmDraft = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
+    if (d.dayback) { sheetBack = Math.max(0, Math.min(60, sheetBack + Number(d.dayback))); sheet = null; lastSig = ""; paint(); haptic("light"); return; }
+    if (t.hasAttribute("data-dayreload")) { sheet = null; lastSig = ""; paint(); haptic("light"); return; }
+    if (d.donecard) { openDone[d.donecard] = !openDone[d.donecard]; lastSig = ""; paint(); haptic("light"); return; }
     if (t.hasAttribute("data-showdone")) { showDone = !showDone; lastSig = ""; paint(); haptic("light"); return; }
     if (t.hasAttribute("data-dmon")) { dmCollect(); dmDraft.on = !dmDraft.on; lastSig = ""; paint(); haptic("light"); return; }
     if (d.dmday != null) { dmCollect(); const i = Number(d.dmday); dmDraft.days = dmDraft.days.includes(i) ? dmDraft.days.filter((x) => x !== i) : dmDraft.days.concat(i).sort(); lastSig = ""; paint(); haptic("light"); return; }

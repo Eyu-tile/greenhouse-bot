@@ -1222,6 +1222,19 @@ def routes(app) -> list:
         rep["handovers"] = bot.store.handovers_since(rep["from"])
         return JSONResponse(rep)
 
+    async def day_sheet(request: Request):
+        """A day order by order: every order and who did what for the cashier and the owner, a rider's own
+        deliveries for a rider. back = how many days ago (0 today)."""
+        user, role, body, err = await _staff(request, OWNER, ADMIN, RIDER)
+        if err:
+            return err
+        try:
+            back = max(0, min(60, as_int(body.get("back") or 0)))
+        except HttpError:
+            back = 0
+        sheet = await asyncio.to_thread(bot.day_sheet, back, user["id"] if role == RIDER else None)
+        return JSONResponse(sheet)
+
     async def csv_(request: Request):
         user, _, body, err = await _staff(request, OWNER)
         if err:
@@ -1371,6 +1384,7 @@ def routes(app) -> list:
         r("/api/staff/block", block, post),
         r("/api/staff/cash", cash, post),
         r("/api/staff/report", report, post),
+        r("/api/staff/day", day_sheet, post),
         r("/api/staff/csv", csv_, post),
         r("/api/staff/menu-edit", menu_edit, post),
     ]

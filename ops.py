@@ -51,7 +51,6 @@ log = logging.getLogger("greenhouse-bot")
 
 VEHICLES = {"moto": "🏍 Motorbike", "bike": "🚲 Bicycle", "foot": "🚶 On foot", "car": "🚗 Car"}
 NEAR_MINUTES = 2.5
-LATER_SECONDS = 3600          # an order for more than an hour ahead is a "later" order
 OVERDUE_GRACE = 15 * 60       # how late past the promised time before we apologise
 CHAPA_RECHECK = 5 * 60        # how often the watchdog asks Chapa about unfinished payments
 _CSV_RISKY = ("=", "+", "-", "@", "\t", "\r")
@@ -873,14 +872,9 @@ class OpsMixin:
         lang = lang or s.lang or "en"
         if str(s.user_id) in self.blocked:
             raise ValueError(t(lang, "blocked", phone=self.menu.restaurant.phone))
+        # no cap on how many orders a customer has going at once (the owner's choice); a burst of taps is
+        # still slowed by the per-person rate limit, and a blocked account can't order at all
         limits = self.rules["limits"]
-        now = time.time()
-        # orders for much later don't count: someone may order tonight's dinner at lunch
-        open_now = sum(1 for o in self.store.orders_for_user(s.user_id, limit=50)
-                       if o.status in db.ACTIVE_STATUSES
-                       and not (o.scheduled_for and o.scheduled_for - now > LATER_SECONDS))
-        if open_now >= limits["max_open"]:
-            raise ValueError(t(lang, "too_many_open", n=open_now))
         if payment == "cash" and limits["verify_cash"] and not s.phone_verified \
                 and not self.store.count_orders(s.user_id, (db.DELIVERED,)):
             raise NeedPhone(t(lang, "need_phone"))
@@ -1417,6 +1411,75 @@ class OpsMixin:
                               for rid, d in riders.items()), key=lambda x: -x["deliveries"]),
             "per_day": [{"day": k, **v} for k, v in sorted(per_day.items())],
             "payments": [{"method": k, "total": v} for k, v in pay.most_common()],
+        }
+
+    def day_sheet(self, back: int = 0, rider_id: int | None = None) -> dict:
+        """One business day, order by order. For the cashier and the owner: every order, its money and who
+        did what (the rider, who took it, who checked the receipt), and a line per rider. With rider_id:
+        only that rider's deliveries finished that day, and the cash they collected and handed in."""
+        back = max(0, min(int(back), 60))
+        start = self.day_start() - back * 86400
+        end = start + 86400
+        day = time.strftime("%Y-%m-%d", R.local(start + 3600, self.cfg.tz_offset_hours))
+        m = self.menu
+
+        def items(o: Order) -> str:
+            return ", ".join(f"{qty}× {name}" for _, name, qty, _ in order_lines(m, o, self.source.menu))
+
+        def cash_with_rider(o: Order) -> bool:
+            return o.payment == "cash" and o.is_delivery and o.status == db.DELIVERED
+
+        if rider_id is not None:
+            mine = sorted((o for o in self.store.orders_between(start - 3 * 86400, end)
+                           if o.rider_id == rider_id and o.status == db.DELIVERED and o.done_at
+                           and start <= o.done_at < end), key=lambda o: -o.done_at)
+            cash = [o for o in mine if o.payment == "cash"]
+            mins = [(o.done_at - o.out_at) / 60 for o in mine if o.out_at]
+            return {"day": day, "back": back, "rider": True,
+                    "deliveries": len(mine), "cash": sum(o.total for o in cash),
+                    "handed": sum(o.total for o in cash if o.cash_handover is not None),
+                    "avg_min": round(sum(mins) / len(mins)) if mins else None,
+                    "orders": [{"id": o.id, "code": o.code, "done": o.done_at, "out": o.out_at,
+                                "customer": (o.customer_name or "").split(" ")[0], "address": o.address,
+                                "items": items(o), "total": o.total, "cash": o.payment == "cash",
+                                "handed": o.cash_handover is not None, "rating": o.rider_rating} for o in mine]}
+
+        ahead = (self.rules["schedule"]["max_days"] + 1) * 86400   # orders placed earlier for this day
+        orders = sorted((o for o in self.store.orders_between(start - ahead, end)
+                         if start <= (o.scheduled_for or o.created_at) < end),
+                        key=lambda o: -(o.scheduled_for or o.created_at))
+        good = [o for o in orders if o.accepted_at and o.status not in (db.REJECTED, db.CANCELLED)]
+        counted = {o.id for o in good}
+        riders: dict = {}
+        for o in good:
+            if o.is_delivery and o.rider_id and o.status == db.DELIVERED:
+                r = riders.setdefault(o.rider_id, {"id": o.rider_id, "name": o.rider_name or "Rider",
+                                                   "deliveries": 0, "sales": 0, "cash": 0, "handed": 0})
+                r["deliveries"] += 1
+                r["sales"] += o.total
+                if cash_with_rider(o):
+                    r["cash"] += o.total
+                    if o.cash_handover is not None:
+                        r["handed"] += o.total
+        cash_total = sum(o.total for o in good if o.payment == "cash")
+        return {
+            "day": day, "back": back,
+            "orders_count": len(good), "sales": sum(o.total for o in good),
+            "cash": cash_total, "online": sum(o.total for o in good) - cash_total,
+            "delivered": sum(1 for o in good if o.status == db.DELIVERED),
+            "open": sum(1 for o in good if o.status in db.ACTIVE_STATUSES),
+            "deliveries": sum(1 for o in good if o.is_delivery), "pickups": sum(1 for o in good if not o.is_delivery and not o.is_dinein),
+            "dinein": sum(1 for o in good if o.is_dinein),
+            "rejected": sum(1 for o in orders if o.status == db.REJECTED),
+            "cancelled": sum(1 for o in orders if o.status == db.CANCELLED),
+            "riders": sorted(riders.values(), key=lambda r: -r["deliveries"]),
+            "orders": [{"id": o.id, "code": o.code, "at": o.scheduled_for or o.created_at, "done": o.done_at,
+                        "kind": o.fulfillment, "table": o.table_no, "customer": o.customer_name,
+                        "items": items(o), "total": o.total, "payment": o.payment, "paid": bool(o.paid),
+                        "status": o.status, "counted": o.id in counted,
+                        "rider": o.rider_name if o.rider_id else "", "source": o.source,
+                        "taken_by": o.taken_by_name, "checked_by": o.receipt_ok_by,
+                        "handed": o.cash_handover is not None if cash_with_rider(o) else None} for o in orders],
         }
 
     def summary_text(self, rep: dict) -> str:

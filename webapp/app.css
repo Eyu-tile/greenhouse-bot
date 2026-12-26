@@ -527,6 +527,11 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 @keyframes kflash { 0%, 100% { box-shadow: 0 12px 24px -20px rgba(16,41,30,.7); } 50% { box-shadow: 0 0 0 5px #F3C24B, 0 12px 30px -10px rgba(243,194,75,.9); } }
 /* the cashier's lanes */
 .kds.cashier .k-coming { order: 1; } .kds.cashier .k-ready { order: 2; } .kds.cashier .k-cook { order: 3; } .kds.cashier .k-out { order: 4; }
+.kds.cashier .k-done { order: 5; }
+.k-done .kcol-h span { background: #10291E; color: #fff; }
+.done-card { display: block; width: calc(100% - 32px); margin: 10px 16px 0; text-align: left; border: 0; border-left: 8px solid #10291E; font: inherit; color: inherit; cursor: pointer; }
+.done-card .dline { font-size: 13px; margin-top: 4px; }
+.done-open { position: relative; } .done-open > .mini { margin: -4px 0 10px 16px; }
 .k-out .kcol-h span { background: #3D7BD9; color: #fff; }
 .k-out .oc { border-left: 8px solid #3D7BD9; }
 .kds.cashier .k-coming .oc { border-left: 8px solid #E0533F; }
@@ -536,7 +541,7 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .opcheck .oc { margin-top: 10px; }
 .kdone-h { display: block; width: calc(100% - 32px); margin: 18px 16px 0; padding: 12px; border: 2px dashed rgba(16,41,30,.15); border-radius: 18px; background: none; font: 800 12px Orbitron; letter-spacing: 1.5px; color: var(--muted); }
 @media (min-width: 820px) {
-  .kds.cashier { grid-template-columns: repeat(4, minmax(0, 1fr)); height: auto; min-height: 60vh; }
+  .kds.cashier { grid-template-columns: repeat(5, minmax(0, 1fr)); height: auto; min-height: 60vh; }
   .kds.cashier .kcol { max-height: calc(100vh - 140px - var(--safe-t)); }
   .opcheck { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 0 10px; padding: 0 8px; }
   .opcheck .oc { margin: 10px 8px 0; }
@@ -751,3 +756,19 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
   html[data-view="staff"]:not([data-tab="orders"]):not([data-tab="map"]) #staff-body { max-width: 860px; margin: 0 auto; }
   html[data-view="staff"][data-role="rider"] #staff-body { max-width: 720px; margin: 0 auto; }
 }
+
+/* one day, order by order: the cashier's Sales and a rider's History */
+.daypick { display: flex; align-items: center; gap: 8px; margin: 14px 16px 0; }
+.daypick b { flex: 1; text-align: center; font: 800 14px Orbitron; letter-spacing: .5px; }
+.daypick .mini { min-width: 44px; min-height: 40px; font-size: 18px; }
+.daypick .mini[disabled] { opacity: .35; }
+.sale { margin: 10px 16px 0; background: var(--card); border-radius: 18px; padding: 12px 14px; box-shadow: 0 12px 24px -20px rgba(16,41,30,.7); }
+.sale.off { opacity: .55; }
+.sale-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sale-h .st { margin-left: auto; }
+.sale-items { margin-top: 6px; font-size: 13px; color: var(--ink-2); }
+.sale-m { display: flex; justify-content: space-between; gap: 10px; margin-top: 6px; font-size: 13px; flex-wrap: wrap; }
+.sale-by { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.li .right { text-align: right; }
+/* small phones: money in the stat boxes keeps its last digits */
+@media (max-width: 400px) { .stats { gap: 6px; } .stats div { padding: 10px 8px; } .stats b { font-size: 13px; letter-spacing: -.5px; } }
