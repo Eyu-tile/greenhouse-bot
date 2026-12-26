@@ -51,6 +51,7 @@
   let quote = null, quoteKey = "", quoteSeq = 0;
   let payTimer = null;
   let liveTimer = null, liveSeq = 0, liveGen = 0, liveAt = 0, liveSig = "", trackSig = "";
+  let cfgV = null;   // the shop's settings version: when it moves, fetch the menu (and the person's role) again
   let liveV = null, liveCtl = null, liveLoop = 0;   // the server's version of our orders; the waiting request
   let histErr = false;
   let orderErr = null;                    // { msg, sig }: shown until the order details change
@@ -388,6 +389,14 @@
     })().finally(() => { menuLoading = null; });
     return menuLoading;
   }
+  // the menu, prices, sold-out dishes, opening or the team changed: show it now, not at the next open
+  function shopChanged() {
+    setTimeout(() => { reloadMenu(true); api("/api/me", {}).then((r) => {
+      const was = me.role;
+      me.role = r.role; me.open = r.open !== false;
+      if (was !== me.role && view === "menu" && !sheetItem) renderMenu();
+    }).catch(() => {}); }, Math.random() * 4000);   // spread out: not every phone in the same second
+  }
   function cacheMenu(m) { try { store.set("gh_menu_cache", JSON.stringify(m)); } catch (e) {} }
 
   // ---------------- render: menu ----------------
@@ -517,6 +526,8 @@
     if (!r) return "err";
     if (gen !== liveGen) return "old";
     if (r.v != null) liveV = r.v;
+    if (r.cfg != null) { const was = cfgV; cfgV = r.cfg; if (was != null && was !== r.cfg) shopChanged(); }
+    if (r.same) return "same";   // nothing new: keep what's on screen
     setLive(r.orders || []);
     return "ok";
   }
@@ -555,8 +566,11 @@
       if (my !== liveLoop) return;
       if (document.hidden || (view !== "track" && view !== "menu")) return schedLive(5000);
       // the rider's dot on the map moves on its own: then a fresh look every 5 s at the latest
+      const t0 = Date.now(), had = liveV;
       const res = await loadLive(view === "track" && live.some((o) => o.status === "out_for_delivery") ? 5 : 25);
-      if (my === liveLoop) schedLive(res === "err" ? 5000 : 250);
+      // answered at once with nothing new: the server is too busy to hold the request, so don't hammer it
+      const brushed = res !== "err" && Date.now() - t0 < 1000 && had != null && liveV === had;
+      if (my === liveLoop) schedLive(res === "err" ? 5000 : brushed ? 3000 + Math.random() * 2000 : 250);
     }, delay == null ? 250 : delay);
   }
   function kickLive() { liveLoop++; clearTimeout(liveTimer); loadLive().finally(() => schedLive()); }

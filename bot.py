@@ -164,6 +164,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
         self.store = store
         self.watch = Watch()   # apps waiting for an order to change get their answer the moment it does
         store.on_order_change = self._order_changed
+        # the team, the menu or a shop setting changed: every open screen hears it at once
+        self.config_v = int(time.time() * 1000)
+        store.on_config_change = self._config_changed
         self.waiter = waiter
         self._file_ids: dict[str, str] = {}  # local photo path -> Telegram file_id (upload once)
         self.cards = CardMaker(cfg.banner_path.parent, cfg.db_path.parent / "cards")
@@ -1962,6 +1965,14 @@ def main() -> None:
     logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config()
+    try:   # every open app holds one waiting request (an open socket): allow plenty
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, ValueError, OSError):
+        pass
     app = build_app(cfg)
     store = app.bot_data["restaurant_bot"].store
     log.info("Storage: %s", store.kind if store.kind != "SQLite file" else f"local file {cfg.db_path}"

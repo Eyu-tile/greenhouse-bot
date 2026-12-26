@@ -435,3 +435,42 @@ async def test_delivered_closes_the_order_for_everyone_and_shows_in_the_day_shee
         # the kitchen and strangers don't get the money
         assert (await api.post("/api/staff/day", COOK)).status_code == 403
         assert (await api.post("/api/staff/day", CUSTOMER)).status_code == 403
+
+
+async def test_one_owners_change_reaches_every_open_screen_at_once(tmp_path):
+    """Two owners on their phones: one adds a cashier, marks a dish sold out, removes the cashier. The other
+    owner's screen (and a customer's app) is waiting on a long poll and hears each change at once, with no
+    refresh; a customer's app learns it on its next look; the removed cashier's screen is refused at once."""
+    owner2 = {"id": 5010, "is_bot": False, "first_name": "Mati"}
+    async with Harness(tmp_path, owner_ids=(OWNER["id"], owner2["id"])) as h, Api(h) as api:
+        b = await api.ok("/api/staff/board", OWNER)
+        mine = await api.ok("/api/my-orders", CUSTOMER)
+        assert b["cfg"] and mine["cfg"] == b["cfg"]
+
+        async def waiting(user, path, since):
+            task = asyncio.create_task(api.post(path, user, since=since, wait=20))
+            await asyncio.sleep(0.2)
+            assert not task.done()   # really waiting
+            return task
+
+        owner_screen = await waiting(OWNER, "/api/staff/board", b["v"])
+        customer_app = await waiting(CUSTOMER, "/api/my-orders", mine["v"])
+        t0 = time.monotonic()
+        await join(h, api, owner2, ADMIN, "admin")          # the other owner adds a cashier
+        b2 = (await asyncio.wait_for(owner_screen, 5)).json()
+        assert time.monotonic() - t0 < 3 and b2["cfg"] != b["cfg"]
+        assert ADMIN["id"] in [m["id"] for m in (await api.ok("/api/staff/team", OWNER))["members"]]
+        # customers aren't all woken at once (a stampede); their next look carries the news, menu reloads
+        assert not customer_app.done()
+        customer_app.cancel()
+        assert (await api.ok("/api/my-orders", CUSTOMER))["cfg"] == b2["cfg"]
+
+        owner_screen = await waiting(OWNER, "/api/staff/board", b2["v"])
+        await api.ok("/api/staff/menu", owner2, item="burger-3", sold_out=True)
+        b3 = (await asyncio.wait_for(owner_screen, 5)).json()
+        assert "burger-3" in b3["sold_out"] and b3["cfg"] != b2["cfg"]
+
+        cashier_screen = await waiting(ADMIN, "/api/staff/board", b3["v"])
+        await api.ok("/api/staff/remove", owner2, id=ADMIN["id"])
+        await asyncio.wait_for(cashier_screen, 5)           # woken: it asks again...
+        assert (await api.post("/api/staff/board", ADMIN)).status_code == 403   # ...and is told it's off the team

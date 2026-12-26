@@ -55,7 +55,7 @@ PRE_AUTH_JSON = 64 << 10   # read before knowing who sent it (no sign-in header)
 MAX_FILE = 5 << 20    # a receipt or rider photo uploaded in the app
 # RECEIPT_CHECK=off in the server's settings lets any picture through again (if an app update changes
 # its payment screen before we update the check); the cashier still sees what the check made of it
-HOLD_EACH, HOLD_ALL = 2, 300   # long polls held per person, and in all
+HOLD_EACH, HOLD_ALL = 2, 2000  # long polls held per person, and in all (a held one is an idle socket: cheap)
 RECEIPT_CHECK = os.environ.get("RECEIPT_CHECK", "on").strip().lower() not in ("off", "0", "no", "false")
 MAX_RECEIPT = 3 << 20  # a receipt is kept in the database: a phone photo is ~0.3 MB once the app shrinks it
 MAX_UPLOAD_JSON = MAX_FILE * 4 // 3 + (64 << 10)   # that file as base64, plus the rest of the request
@@ -648,7 +648,12 @@ def routes(app) -> list:
         if not await _waiting(request, uid, body, uid):
             return Response(status_code=204)
         v = bot.watch.version(uid)   # read before the orders: a change in between only means one more poll
-        return JSONResponse({"orders": await asyncio.to_thread(bot.customer_orders, uid), "v": v})
+        cfg = bot.__dict__.get("config_v", 0)
+        if v == body.get("since") and _wait_of(body) >= 20 and getattr(request.state, "waited", 0) >= 15:
+            # the usual answer of an app left open: nothing happened. Say so in a few bytes, no database.
+            # (A short wait is a tracker following the rider's dot, which moves without a new version.)
+            return JSONResponse({"same": True, "v": v, "cfg": cfg})
+        return JSONResponse({"orders": await asyncio.to_thread(bot.customer_orders, uid), "v": v, "cfg": cfg})
 
     async def _staff(request: Request, *roles: str, limit: int | None = None):
         """(user, role, body) for a team member, or a JSON error response."""

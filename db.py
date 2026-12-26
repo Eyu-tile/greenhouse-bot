@@ -223,6 +223,9 @@ def _order_values(fields: dict) -> dict:
     return fields
 
 
+# settings that change all the time and matter to no screen: saving them wakes nobody
+QUIET_SETTINGS = ("pending:", "summary_sent")
+
 class _Rows:
     """Rows read while the lock is held, so another thread can't interleave on the connection."""
 
@@ -372,6 +375,7 @@ class Store:
         self.turso = self.url.startswith(("libsql://", "https://", "http://"))
         self._lock = threading.RLock()
         self.on_order_change = None   # called with the customer's id (or None) after an order is saved
+        self.on_config_change = None  # called with "staff" or "settings" after the team or a shop setting is saved
         self._depth = 0  # > 0 inside _atomic(): no per-statement commits, no reconnects
         self.changes = 0  # goes up with every statement that may change something (screens cached on it)
         self._connect()
@@ -871,14 +875,17 @@ class Store:
                 "ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, name = excluded.name, "
                 "username = excluded.username", (user_id, role, name, username, time.time()))
         self._commit()
+        self._config_changed("staff")
 
     def set_staff_phone(self, user_id: int, phone: str) -> None:
         self._q("UPDATE staff SET phone = ? WHERE user_id = ?", (phone, user_id))
         self._commit()
+        self._config_changed("staff")
 
     def remove_staff(self, user_id: int) -> None:
         self._q("DELETE FROM staff WHERE user_id = ?", (user_id,))
         self._commit()
+        self._config_changed("staff")
 
     def create_invite(self, role: str, created_by: int) -> str:
         code = secrets.token_urlsafe(9).replace("-", "x").replace("_", "y")
@@ -922,6 +929,14 @@ class Store:
             cache[key] = row["value"] if row else None
         return cache[key] if cache[key] is not None else default
 
+    def _config_changed(self, what: str, key: str = "") -> None:
+        # a customer's half-finished step or a "sent today" stamp is nobody else's business
+        if key.startswith(QUIET_SETTINGS):
+            return
+        hook = self.on_config_change
+        if hook is not None:
+            hook(what)
+
     def set_setting(self, key: str, value: str) -> None:
         try:
             self._q("INSERT INTO settings (key, value) VALUES (?, ?) "
@@ -931,6 +946,7 @@ class Store:
             raise
         self._commit()
         self.__dict__.setdefault("_settings", {})[key] = value
+        self._config_changed("settings", key)
 
     def delete_setting(self, key: str) -> None:
         try:
@@ -940,6 +956,7 @@ class Store:
             raise
         self._commit()
         self.__dict__.setdefault("_settings", {})[key] = None
+        self._config_changed("settings", key)
 
     # ---- reports and history ------------------------------------------------
     def orders_between(self, start: float, end: float | None = None) -> list[Order]:
@@ -1002,6 +1019,8 @@ class Store:
             sets = ", ".join(f"{k} = ?" for k in fields)
             steps.append((f"UPDATE applications SET {sets} WHERE user_id = ?", (*fields.values(), user_id)))
         self._write_all(steps)
+        if "status" in fields:   # sent in, approved or turned down (not each step of filling it in)
+            self._config_changed("staff")
         return self.application(user_id)
 
     def update_staff(self, user_id: int, **fields) -> None:
@@ -1011,6 +1030,7 @@ class Store:
         sets = ", ".join(f"{k} = ?" for k in fields)
         self._q(f"UPDATE staff SET {sets} WHERE user_id = ?", (*fields.values(), user_id))
         self._commit()
+        self._config_changed("staff")
 
     # ---- cash the riders hand over --------------------------------------------
     def unsettled_cash(self, rider_id: int) -> list[Order]:

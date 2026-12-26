@@ -205,6 +205,20 @@ class StaffMixin:
         if watch is not None:
             watch.changed(ANY_ORDER, *((user_id,) if user_id else ()))
 
+    def _config_changed(self, what: str) -> None:
+        """The team or a shop setting was saved (by anyone: another owner's phone, a Telegram button):
+        open staff screens hear it at once and reload what they show. Customers' apps aren't woken (hundreds
+        reloading in the same second would be a stampede): their next look, within half a minute, carries
+        the news and they fetch the menu again, each at its own moment. An order is checked against the
+        menu as it is anyway."""
+        self.config_v = max(self.__dict__.get("config_v", 0) + 1, int(time.time() * 1000))
+        if what == "staff":
+            self.forget_roles()
+        self.forget_board()
+        watch = self.__dict__.get("watch")
+        if watch is not None:
+            watch.changed(ANY_ORDER)
+
     def forget_board(self) -> None:
         """Call after an order changes, so the next board shows it."""
         self.__dict__.pop("_board_cache", None)
@@ -1074,7 +1088,7 @@ class StaffMixin:
         shop = self.shop_location
         ctx = self.board_context()
         data = {"role": role, "orders": [self.order_json(o, role, user_id, ctx=ctx) for o in orders],
-                "shop_open": self.shop_open, "now": now,
+                "shop_open": self.shop_open, "now": now, "cfg": self.__dict__.get("config_v", 0),
                 "shop": {"lat": shop[0], "lon": shop[1]} if shop else None}
         good = [o for o in today if o.status not in (db.REJECTED, db.CANCELLED)]
         if role in MANAGERS:

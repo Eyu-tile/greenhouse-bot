@@ -17,7 +17,8 @@
   let menuQuery = "";
   let edits = null;          // menu edits (prices, hidden, extra dishes)
   let reportDays = 1, report = null;
-  let sheet = null, sheetBack = 0;    // the day sheet (cashier's Sales, a rider's History): which day, and its data
+  let sheet = null, sheetBack = 0;
+  let cfgSeen = null, formDirty = false;   // the team/menu/settings version last shown; typed into a form since the last paint    // the day sheet (cashier's Sales, a rider's History): which day, and its data
   let shopRules = null, promoList = null;
   let annData = null, annDraft = null;
   let dmData = null, dmDraft = null;     // the daily message: what the server has, and the form   // the app pop-up: what the server has, and the form being written
@@ -129,6 +130,7 @@
       if (seq === reqSeq) inFlight = false;
       if (seq !== reqSeq || gen !== actGen) return "old";
       if (e.status === 429) return "skip";   // asked too often in a rush: not offline, just look again in a second
+      if (e.status === 403 && B) { left(); return "err"; }   // taken off the team meanwhile
       // keep the last board on screen, say we're offline, and repaint fully once it works again
       lastSig = "";
       if (!B) { const sb = $("#staff-body"); if (sb) sb.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; }
@@ -139,7 +141,11 @@
     if (seq === reqSeq) inFlight = false;
     if (seq !== reqSeq || gen !== actGen) return "old";   // an action changed things after this left
     if (nb.v != null) boardV = nb.v;
+    // an owner changed this person's job (or took it away) while the app was open: follow at once
+    const moved = nb.role && role && nb.role !== role;
+    if (moved) { role = nb.role; tab = "orders"; lastSig = ""; toast("Your job here is now: " + (ROLE_LABEL[role] || role)); }
     B = nb;
+    if (nb.cfg != null) { const was = cfgSeen; cfgSeen = nb.cfg; if (was != null && was !== nb.cfg && !moved) configChanged(); }
     if (offline) { offline = false; showOffline(); }
     const newCount = B.orders.filter((o) => o.status === "new" && !o.with_operator).length;
     if (MANAGER() && lastNew >= 0 && newCount > lastNew && !(tab === "orders" && G._view === "staff")) { haptic("ok"); toast("🔔 New order!"); }
@@ -148,6 +154,38 @@
     if (force || sig !== lastSig) { lastSig = sig; paint(!force); }
     nagRider();
     return "ok";
+  }
+  // Another owner (or a Telegram button) changed the team, the menu or a shop setting: show it now, on every
+  // tab. A form someone is typing into is left alone; a strip offers the fresh copy instead.
+  function configChanged() {
+    const a = document.activeElement;
+    const typing = formDirty || !!(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.closest("#staff-body"));
+    const busy = typing && MANAGER() && ["menu", "team", "shop"].includes(tab) ? tab : null;
+    // the tab on screen keeps showing its copy until the fresh one is here (no "Loading…" flash)
+    dropLoaded(busy || (tab === "team" || tab === "menu" ? tab : null));
+    G.refreshMenu().catch(() => {}).finally(async () => {
+      if (G._view !== "staff") return;
+      if (busy && busy === tab) { cfgStrip(true); return; }
+      if (tab === "team") return loadTeam();   // it repaints
+      if (tab === "menu") { try { edits = await api("/api/staff/menu-edit", {}); } catch (e) { edits = null; } }
+      lastSig = ""; paint();
+    });
+  }
+  function dropLoaded(keep) {
+    if (keep !== "team") team = null;
+    if (keep !== "menu") edits = null;
+    if (keep !== "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; dmData = null; dmDraft = null; bData = null; payData = null; }
+  }
+  function cfgStrip(on) {
+    const el = $("#staff-cfg");
+    if (!on) { if (el) el.remove(); return; }
+    if (!el) { const top = $(".staff-top"); if (top) top.insertAdjacentHTML("afterend", '<div class="offline-strip cfg-strip" id="staff-cfg" role="status">Someone else just changed this. <button class="mini" data-cfgreload>Show it</button></div>'); }
+  }
+  // taken off the team while the app was open: back to the customer menu
+  function left() {
+    window.GHStaff.stop();
+    G.toast("You're no longer on the GREEN HOUSE team.");
+    G.go("menu");
   }
   function showOffline() {
     const el = $("#staff-offline");
@@ -162,8 +200,11 @@
     timer = setTimeout(async () => {
       if (G._view !== "staff" || my !== loop) return;
       if (document.hidden) return schedule(5000);
+      const t0 = Date.now(), had = boardV;
       const res = await refresh(false, role === "kitchen" ? 5 : 8);
-      if (G._view === "staff" && my === loop) schedule(res === "err" ? 5000 : res === "skip" ? 1000 : 250);
+      // answered at once with nothing new: the server is too busy to hold the request, so ease off
+      const brushed = res === "ok" && Date.now() - t0 < 1000 && had != null && boardV === had;
+      if (G._view === "staff" && my === loop) schedule(res === "err" ? 5000 : res === "skip" ? 1000 : brushed ? 2000 : 250);
     }, delay == null ? 250 : delay);
   }
   // lock every button of one order card while its request runs (no double taps)
@@ -211,6 +252,7 @@
       (tabs.length ? '<div class="seg staff-tabs">' + tabs.map(([id, t]) => '<button data-tab="' + id + '" class="' + (tab === id ? "on" : "") + '">' + t + "</button>").join("") + "</div>" : "") +
       '<div id="staff-body">' + (B ? body() : '<div class="empty">Loading…</div>') + "</div>";
     showOffline();
+    formDirty = false;   // whatever was typed is in the new screen now (or was saved)
     if (B) afterPaint();
   }
   function afterPaint() {
@@ -1193,6 +1235,7 @@
     if (t.hasAttribute("data-kfull")) { try { tg.requestFullscreen(); } catch (err) { /* not offered here */ } setTimeout(() => { lastSig = ""; paint(); }, 600); return; }
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
     if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "sales" || tab === "history") { sheet = null; sheetBack = 0; } if (tab === "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; dmData = null; dmDraft = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
+    if (t.hasAttribute("data-cfgreload")) { cfgStrip(false); dropLoaded(null); lastSig = ""; paint(); haptic("light"); return; }
     if (d.dayback) { sheetBack = Math.max(0, Math.min(60, sheetBack + Number(d.dayback))); sheet = null; lastSig = ""; paint(); haptic("light"); return; }
     if (t.hasAttribute("data-dayreload")) { sheet = null; lastSig = ""; paint(); haptic("light"); return; }
     if (d.donecard) { openDone[d.donecard] = !openDone[d.donecard]; lastSig = ""; paint(); haptic("light"); return; }
@@ -1516,6 +1559,7 @@
     }
   }
 
+  document.addEventListener("input", (e) => { if (G._view === "staff" && e.target.closest && e.target.closest("#staff-body")) formDirty = true; }, true);
   // back from the background: one fresh look right away
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || G._view !== "staff") return;
