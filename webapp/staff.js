@@ -39,6 +39,35 @@
   const OWNER = () => role === "owner";                          // only the owner sees the other tabs (team, shop, menu, map, stats)
   const ROLE_LABEL = { owner: "Owner", admin: "Cashier", operator: "Operator", waiter: "Waiter", kitchen: "Kitchen", rider: "Rider" };   // "admin" is the cashier's stored role
 
+  // ---------------- words: English here, Amharic and Afaan Oromo in staff_i18n.js ----------------
+  // S("Waiting for {who}", {who}) looks the English up in the chosen language (English if missing) and fills
+  // in the {names}. The owner's settings tabs stay in English; the order screens speak all three.
+  const LNG = () => (G.lang ? G.lang() : "en");
+  function S(en, v) {
+    const d = LNG() !== "en" && window.GH_STAFF_I18N && window.GH_STAFF_I18N[LNG()];
+    let out = (d && d[en]) || en;
+    if (v) out = out.replace(/\{(\w+)\}/g, (m, k) => (v[k] != null ? v[k] : m));
+    return out;
+  }
+  // the server's answers (in English) that the riders and the cashier see most, in their language
+  function SE(msg) {
+    const d = LNG() !== "en" && window.GH_STAFF_I18N && window.GH_STAFF_I18N[LNG()];
+    if (!d || !msg) return msg;
+    if (d[msg]) return d[msg];
+    for (const [re, key] of SERVER_SAYS) {
+      const m = re.exec(msg);
+      if (m && d[key]) return d[key].replace(/\{(\d)\}/g, (x, i) => { const p = m[+i] || ""; const w = p.replace(/^\W+\s*/u, "").toUpperCase(); return d[STATE_WORD[w]] ? p.replace(/[A-Za-z].*$/, "") + d[STATE_WORD[w]] : p; });
+    }
+    return msg;
+  }
+  // the status words inside "Order #GH-12 is already 👨‍🍳 cooking."
+  const STATE_WORD = { NEW: "NEW", COOKING: "COOKING", READY: "READY", "OUT FOR DELIVERY": "ON THE WAY", DONE: "DELIVERED", REJECTED: "REJECTED", "CANCELLED BY CUSTOMER": "CANCELLED" };
+  const SERVER_SAYS = [
+    [/^Too late, (.+) took (#?[\w-]+)\.$/, "Too late, {1} took {2}."],
+    [/^Order (#?[\w-]+) is already (.+)\.$/, "Order {1} is already {2}."],
+    [/^Only the rider marks (#?[\w-]+) delivered/, "Only the rider marks {1} delivered, with the customer's code."],
+  ];
+
   // ---------------- helpers ----------------
   const birr = (c) => (c == null ? "" : String(Math.round(c) / 100));
   const cents = (v) => Math.round(parseFloat(String(v).replace(/,/g, "")) * 100);
@@ -46,13 +75,13 @@
   function whenText(t) {
     const tz = ((G.menu() && G.menu().tz) != null ? G.menu().tz : 3) * 3600;
     const days = Math.floor((t + tz) / 86400) - Math.floor((Date.now() / 1000 + tz) / 86400);
-    const wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date((t + tz) * 1000).getUTCDay()];
-    return (days === 0 ? "today " : days === 1 ? "tomorrow " : wd + " ") + clock(t);
+    const wd = S(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date((t + tz) * 1000).getUTCDay()]);
+    return (days === 0 ? S("today") + " " : days === 1 ? S("tomorrow") + " " : wd + " ") + clock(t);
   }
-  function schedTag(o) { return o.scheduled_for ? '<span class="sched">🗓 For ' + esc(whenText(o.scheduled_for)) + "</span>" : ""; }
+  function schedTag(o) { return o.scheduled_for ? '<span class="sched">🗓 ' + S("For {when}", { when: esc(whenText(o.scheduled_for)) }) + "</span>" : ""; }
   function ago(t) {
     const m = Math.max(0, Math.round((B.now - t) / 60));
-    return m < 1 ? "now" : m < 60 ? m + " min" : Math.floor(m / 60) + " h " + (m % 60) + " min";
+    return m < 1 ? S("now") : m < 60 ? S("{n} min", { n: m }) : S("{h} h {m} min", { h: Math.floor(m / 60), m: m % 60 });
   }
   function mapLink(address) {
     const m = /https:\/\/maps\.google\.com\/\?q=[-\d.,]+/.exec(address || "");
@@ -64,27 +93,27 @@
   }
   function cleanAddress(a) {
     const t = (a || "").replace(/\s*(·\s*)?📍\s*https:\/\/maps\.google\.com\/\?q=[-\d.,]+/, "").trim();
-    return t && t !== "Pinned on the map" ? t : "Pinned on the map";
+    return t && t !== "Pinned on the map" ? t : S("Pinned on the map");
   }
   function phoneLink(p, label) { return p ? '<a class="call" href="tel:' + esc(p.replace(/\s/g, "")) + '">' + (label || "📞 " + esc(p)) + "</a>" : ""; }
   function payLine(o, brief) {
     // the total includes the pizza boxes and foil: say so, so a receipt for that amount adds up
-    const pk = (o.pack || []).map((x) => (x.kind === "box" ? "📦 " + x.qty + " box" + (x.qty > 1 ? "es" : "") : "🧻 " + x.qty + " foil") + " " + money(x.total)).join(" · ");
-    const off = (o.discount ? ' <span class="muted">(' + money(o.discount) + " off" + (o.promo ? " · " + esc(o.promo === "LOYALTY" ? "🎁 loyalty" : o.promo) : "") + ")</span>" : "") +
-      (pk ? ' <span class="muted">(incl. ' + pk + ")</span>" : "");
-    if (o.payment === "cash" && o.status === "delivered") return '<span class="pay-tag cash">💵 Cash · ' + money(o.total) + (o.fulfillment === "delivery" ? " with the rider until handed in" : " taken") + "</span>" + off;
-    if (o.payment === "cash") return '<span class="pay-tag cash">💵 Cash · collect ' + money(o.total) + (o.fulfillment === "dinein" ? " at the counter" : "") + "</span>" + off;
-    if (o.payment === "chapa") return '<span class="pay-tag ok">✅ Paid online · ' + money(o.total) + "</span>" + off;
+    const pk = (o.pack || []).map((x) => (x.kind === "box" ? "📦 " + S(x.qty > 1 ? "{n} boxes" : "{n} box", { n: x.qty }) : "🧻 " + S("{n} foil", { n: x.qty })) + " " + money(x.total)).join(" · ");
+    const off = (o.discount ? ' <span class="muted">(' + S("{x} off", { x: money(o.discount) }) + (o.promo ? " · " + esc(o.promo === "LOYALTY" ? "🎁 " + S("loyalty") : o.promo) : "") + ")</span>" : "") +
+      (pk ? ' <span class="muted">(' + S("incl. {x}", { x: pk }) + ")</span>" : "");
+    if (o.payment === "cash" && o.status === "delivered") return '<span class="pay-tag cash">💵 ' + S(o.fulfillment === "delivery" ? "Cash · {x} with the rider until handed in" : "Cash · {x} taken", { x: money(o.total) }) + "</span>" + off;
+    if (o.payment === "cash") return '<span class="pay-tag cash">💵 ' + S(o.fulfillment === "dinein" ? "Cash · collect {x} at the counter" : "Cash · collect {x}", { x: money(o.total) }) + "</span>" + off;
+    if (o.payment === "chapa") return '<span class="pay-tag ok">✅ ' + S("Paid online · {x}", { x: money(o.total) }) + "</span>" + off;
     if ((o.payment || "").startsWith("transfer")) {
-      const name = o.payment.split(":")[1] || "Transfer";
+      const name = o.payment.split(":")[1] || S("Transfer");
       // checked already (by the operator): the cashier needs no receipt, note or button, just "paid"
-      if (brief && o.paid) return '<span class="pay-tag ok">📱 ' + esc(name) + " · " + money(o.total) + " ✓ paid</span>" + off;
-      return '<span class="pay-tag ' + (o.paid ? "ok" : "warn") + '">📱 ' + esc(name) + " · " + money(o.total) + (o.paid ? " ✓" : o.has_receipt ? " · check receipt" : " · no receipt yet") + "</span>" + off +
-        (o.paid && o.receipt_ok_by ? '<span class="rc-note">✓ Receipt checked by ' + esc(o.receipt_ok_by) + "</span>" : "") +
-        (o.has_receipt ? '<button class="mini" data-receipt="' + o.id + '">🧾 View receipt</button>' : "") +
+      if (brief && o.paid) return '<span class="pay-tag ok">📱 ' + esc(name) + " · " + money(o.total) + " ✓ " + S("paid") + "</span>" + off;
+      return '<span class="pay-tag ' + (o.paid ? "ok" : "warn") + '">📱 ' + esc(name) + " · " + money(o.total) + (o.paid ? " ✓" : o.has_receipt ? " · " + S("check receipt") : " · " + S("no receipt yet")) + "</span>" + off +
+        (o.paid && o.receipt_ok_by ? '<span class="rc-note">✓ ' + S("Receipt checked by {who}", { who: esc(o.receipt_ok_by) }) + "</span>" : "") +
+        (o.has_receipt ? '<button class="mini" data-receipt="' + o.id + '">🧾 ' + S("View receipt") + "</button>" : "") +
         (o.receipt_note ? '<span class="rc-note' + (o.receipt_note.includes("⚠️") ? " warn" : "") + '">' + esc(o.receipt_note) + "</span>" : "");
     }
-    return '<span class="pay-tag ok">💳 Paid · ' + money(o.total) + "</span>";
+    return '<span class="pay-tag ok">💳 ' + S("Paid · {x}", { x: money(o.total) }) + "</span>";
   }
   function itemsHtml(o, big) {
     return '<div class="oc-items' + (big ? " big" : "") + '">' + o.lines.map((l) => "<div><b>" + l.qty + "×</b> " + esc(l.name) + "</div>").join("") + "</div>" +
@@ -93,21 +122,21 @@
   function statusPill(o) {
     const map = { new: ["NEW", "new"], accepted: ["COOKING", "cook"], ready: ["READY", "ready"], out_for_delivery: ["ON THE WAY", "out"], delivered: [o.fulfillment === "pickup" ? "PICKED UP" : o.fulfillment === "dinein" ? "SERVED" : "DELIVERED", "done"], rejected: ["REJECTED", "rej"], cancelled: ["CANCELLED", "rej"] };
     const [t, c] = map[o.status] || [o.status, ""];
-    return '<span class="st st-' + c + '">' + t + "</span>";
+    return '<span class="st st-' + c + '">' + S(t) + "</span>";
   }
   function kind(o) {
-    return o.fulfillment === "delivery" ? '<span class="kind">🛵 Delivery</span>' : o.fulfillment === "dinein" ? '<span class="kind">🍽 Table ' + esc(o.table || "") + "</span>" : '<span class="kind">🏃 Pickup</span>';
+    return o.fulfillment === "delivery" ? '<span class="kind">🛵 ' + S("Delivery") + "</span>" : o.fulfillment === "dinein" ? '<span class="kind">🍽 ' + S("Table {n}", { n: esc(o.table || "") }) + "</span>" : '<span class="kind">🏃 ' + S("Pickup") + "</span>";
   }
   // where the order came from: the customer online, the operator on the phone, a waiter at a table
   function sourceTag(o) {
-    if (o.source === "operator") return '<div class="src src-op">📞 From the operator' + (o.taken_by_name ? " · " + esc(o.taken_by_name) : "") + "</div>";
-    if (o.source === "waiter") return '<div class="src src-wt">🍽 From the waiter' + (o.taken_by_name ? " · " + esc(o.taken_by_name) : "") + " · table " + esc(o.table || "") + "</div>";
-    return '<div class="src src-on">📱 Online order</div>';
+    if (o.source === "operator") return '<div class="src src-op">📞 ' + S("From the operator") + (o.taken_by_name ? " · " + esc(o.taken_by_name) : "") + "</div>";
+    if (o.source === "waiter") return '<div class="src src-wt">🍽 ' + S("From the waiter") + (o.taken_by_name ? " · " + esc(o.taken_by_name) : "") + " · " + S("table {n}", { n: esc(o.table || "") }) + "</div>";
+    return '<div class="src src-on">📱 ' + S("Online order") + "</div>";
   }
   function timerHtml(o) {
     if (!o.accepted || !o.eta) return "";
     const left = Math.round((o.accepted + o.eta * 60 - B.now) / 60);
-    return '<span class="timer' + (left < 0 ? " late" : left <= 5 ? " soon" : "") + '">⏱ ' + (left < 0 ? -left + " min late" : left + " min left") + "</span>";
+    return '<span class="timer' + (left < 0 ? " late" : left <= 5 ? " soon" : "") + '">⏱ ' + (left < 0 ? S("{n} min late", { n: -left }) : S("{n} min left", { n: left })) + "</span>";
   }
   function confirmThen(msg, fn) {
     if (tg && tg.showConfirm && tg.isVersionAtLeast && tg.isVersionAtLeast("6.2")) tg.showConfirm(msg, (ok) => ok && fn());
@@ -180,18 +209,18 @@
   function cfgStrip(on) {
     const el = $("#staff-cfg");
     if (!on) { if (el) el.remove(); return; }
-    if (!el) { const top = $(".staff-top"); if (top) top.insertAdjacentHTML("afterend", '<div class="offline-strip cfg-strip" id="staff-cfg" role="status">Someone else just changed this. <button class="mini" data-cfgreload>Show it</button></div>'); }
+    if (!el) { const top = $(".staff-top"); if (top) top.insertAdjacentHTML("afterend", '<div class="offline-strip cfg-strip" id="staff-cfg" role="status">' + S("Someone else just changed this.") + ' <button class="mini" data-cfgreload>' + S("Show it") + '</button></div>'); }
   }
   // taken off the team while the app was open: back to the customer menu
   function left() {
     window.GHStaff.stop();
-    G.toast("You're no longer on the GREEN HOUSE team.");
+    G.toast(S("You're no longer on the GREEN HOUSE team."));
     G.go("menu");
   }
   function showOffline() {
     const el = $("#staff-offline");
     if (!offline) { if (el) el.remove(); return; }
-    if (!el) { const top = $(".staff-top"); if (top) top.insertAdjacentHTML("afterend", '<div class="offline-strip" id="staff-offline" role="status">Offline · retrying</div>'); }
+    if (!el) { const top = $(".staff-top"); if (top) top.insertAdjacentHTML("afterend", '<div class="offline-strip" id="staff-offline" role="status">' + S("Offline · retrying") + '</div>'); }
   }
   // the poll: one waiting request after another, nothing while the app is hidden
   let loop = 0;
@@ -224,7 +253,7 @@
       if (r.v != null) boardV = r.v;           // this board already has the change: wait for the next one
       if (boardCtl) boardCtl.abort();          // the poll in flight would only bring this same board again
     } catch (e) {
-      haptic("heavy"); toast(e.message); unlock();
+      haptic("heavy"); toast(SE(e.message)); unlock();
       busy = false;
       await refresh(true);
     } finally { busy = false; }
@@ -244,14 +273,15 @@
     document.documentElement.dataset.tab = tab;
     document.documentElement.dataset.role = role;
     const tabs = OWNER() ? [["orders", "Orders"], ["sales", "Sales"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] :
-      role === "rider" ? [["orders", "My jobs"], ["history", "History"]] : role === "admin" ? [["orders", "Orders"], ["sales", "Sales"]] : [];
+      role === "rider" ? [["orders", S("My jobs")], ["history", S("History")]] : role === "admin" ? [["orders", S("Orders")], ["sales", S("Sales")]] : [];
     $("#app").innerHTML =
-      '<div class="top staff-top"><div class="brand"><img src="/assets/logo-192.webp" alt="">STAFF</div><div class="top-r">' +
-      '<span class="role-pill">' + esc(ROLE_LABEL[role] || role) + "</span>" +
-      (B && MANAGER() ? '<button class="shop-switch' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '" aria-pressed="' + !!B.shop_open + '"><i></i>' + (B.shop_open ? "OPEN" : "CLOSED") + "</button>" : "") +
-      '<button class="cart-pill" data-go="menu" title="Customer menu" aria-label="Customer menu">🍔</button></div></div>' +
+      '<div class="top staff-top"><div class="brand"><img src="/assets/logo-192.webp" alt="">' + S("STAFF") + '</div><div class="top-r">' +
+      '<button class="lang-pill" data-langs="1" aria-label="' + esc(G.langLabel ? G.langLabel() : "Language") + '">' + esc(G.langShort ? G.langShort() : "EN") + "</button>" +
+      '<span class="role-pill">' + esc(S(ROLE_LABEL[role] || role)) + "</span>" +
+      (B && MANAGER() ? '<button class="shop-switch' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '" aria-pressed="' + !!B.shop_open + '"><i></i>' + S(B.shop_open ? "OPEN" : "CLOSED") + "</button>" : "") +
+      '<button class="cart-pill" data-go="menu" title="' + S("Customer menu") + '" aria-label="' + S("Customer menu") + '">🍔</button></div></div>' +
       (tabs.length ? '<div class="seg staff-tabs">' + tabs.map(([id, t]) => '<button data-tab="' + id + '" class="' + (tab === id ? "on" : "") + '">' + t + "</button>").join("") + "</div>" : "") +
-      '<div id="staff-body">' + (B ? body() : '<div class="empty">Loading…</div>') + "</div>";
+      '<div id="staff-body">' + (B ? body() : '<div class="empty">' + S("Loading…") + "</div>") + "</div>";
     showOffline();
     formDirty = false;   // whatever was typed is in the new screen now (or was saved)
     if (B) afterPaint();
@@ -303,27 +333,27 @@
     const col = (cls, title, list, empty) => '<section class="kcol ' + cls + '"><div class="kcol-h"><b>' + title + "</b><span>" + list.length + "</span></div>" +
       (list.length ? list.map(managerCard).join("") : '<div class="kempty">' + empty + "</div>") + "</section>";
     return '<div class="kbar"><div class="kstats">' +
-        "<span><small>ORDERS</small><b>" + (s.orders || 0) + "</b></span><span><small>SALES</small><b>" + money(s.sales || 0) + "</b></span>" +
-        (s.cash_open ? "<span><small>TO COLLECT</small><b>" + money(s.cash_open) + "</b></span>" : "") + "</div>" +
-        '<div class="kbtns"><button class="mini' + (kSoundOn() ? " on" : "") + '" data-ksound>' + (kSoundOn() ? (kAudioReady() ? "🔔 Sound on" : "🔔 Tap to allow sound") : "🔕 Sound off") + "</button>" +
-        (canFull() ? '<button class="mini" data-kfull>⛶ Full screen</button>' : "") + "</div></div>" +
-      (B.shop_open ? (B.open_info && !B.open_info.open ? '<div class="closed">🕒 Closed by the opening hours' + (B.open_info.opens_at ? ": opens " + esc(B.open_info.opens_at) : "") + ". Customers can still order for later.</div>" : "") :
-        '<div class="closed">😴 The shop is CLOSED: customers can\'t order. Tap CLOSED above to open.</div>') +
+        "<span><small>" + S("ORDERS") + "</small><b>" + (s.orders || 0) + "</b></span><span><small>" + S("SALES") + "</small><b>" + money(s.sales || 0) + "</b></span>" +
+        (s.cash_open ? "<span><small>" + S("TO COLLECT") + "</small><b>" + money(s.cash_open) + "</b></span>" : "") + "</div>" +
+        '<div class="kbtns"><button class="mini' + (kSoundOn() ? " on" : "") + '" data-ksound>' + (kSoundOn() ? (kAudioReady() ? "🔔 " + S("Sound on") : "🔔 " + S("Tap to allow sound")) : "🔕 " + S("Sound off")) + "</button>" +
+        (canFull() ? '<button class="mini" data-kfull>⛶ ' + S("Full screen") + "</button>" : "") + "</div></div>" +
+      (B.shop_open ? (B.open_info && !B.open_info.open ? '<div class="closed">🕒 ' + (B.open_info.opens_at ? S("Closed by the opening hours: opens {at}. Customers can still order for later.", { at: esc(B.open_info.opens_at) }) : S("Closed by the opening hours. Customers can still order for later.")) + "</div>" : "") :
+        '<div class="closed">😴 ' + S("The shop is CLOSED: customers can't order. Tap CLOSED above to open.") + "</div>") +
       (B.applications && OWNER() ? '<button class="banner-btn" data-tab="team">🛵 ' + B.applications + " rider application" + (B.applications > 1 ? "s" : "") + " waiting <b>Review →</b></button>" : "") +
       cashCard() +
-      (OWNER() ? '<div class="take-wrap take-row"><button class="mini" data-take="phone">📞 Take a phone order</button><button class="mini" data-take="table">🍽 Take a table order</button></div>' : "") +
-      (checking.length ? '<div class="sub-h">🧾 THE OPERATOR IS CHECKING · ' + checking.length + "</div>" +
+      (OWNER() ? '<div class="take-wrap take-row"><button class="mini" data-take="phone">📞 ' + S("Take a phone order") + '</button><button class="mini" data-take="table">🍽 ' + S("Take a table order") + "</button></div>" : "") +
+      (checking.length ? '<div class="sub-h">🧾 ' + S("THE OPERATOR IS CHECKING") + " · " + checking.length + "</div>" +
         '<div class="opcheck">' + checking.map(checkingCard).join("") + "</div>" :
         "") +
       '<div class="kds cashier">' +
-        col("k-coming", "TO ACCEPT", fresh, "No new orders.<br><small>Approved and cash orders come here, with a sound.</small>") +
-        col("k-cook", "COOKING", cooking, '<span class="em">🍳</span>Nothing cooking.') +
-        col("k-ready", "READY", ready, "Nothing waiting.") +
-        col("k-out", "ON THE WAY", out, "No rider out.") +
-        '<section class="kcol k-done"><div class="kcol-h"><b>DELIVERED</b><span>' + finished.length + "</span></div>" +
-          (finished.length ? finished.map(doneCard).join("") : '<div class="kempty">Nothing finished yet today.</div>') + "</section>" +
+        col("k-coming", S("TO ACCEPT"), fresh, S("No new orders.") + "<br><small>" + S("Approved and cash orders come here, with a sound.") + "</small>") +
+        col("k-cook", S("COOKING"), cooking, '<span class="em">🍳</span>' + S("Nothing cooking.")) +
+        col("k-ready", S("READY"), ready, S("Nothing waiting.")) +
+        col("k-out", S("ON THE WAY"), out, S("No rider out.")) +
+        '<section class="kcol k-done"><div class="kcol-h"><b>' + S("DELIVERED") + "</b><span>" + finished.length + "</span></div>" +
+          (finished.length ? finished.map(doneCard).join("") : '<div class="kempty">' + S("Nothing finished yet today.") + "</div>") + "</section>" +
       "</div>" +
-      (done.length ? '<button class="kdone-h" data-showdone aria-expanded="' + showDone + '">REJECTED · CANCELLED TODAY · ' + done.length + (showDone ? " ▴" : " ▾") + "</button>" + (showDone ? done.map(managerCard).join("") : "") : "") +
+      (done.length ? '<button class="kdone-h" data-showdone aria-expanded="' + showDone + '">' + S("REJECTED · CANCELLED TODAY") + " · " + done.length + (showDone ? " ▴" : " ▾") + "</button>" + (showDone ? done.map(managerCard).join("") : "") : "") +
       '<div style="height:40px"></div>';
   }
   let showDone = false;
@@ -331,21 +361,21 @@
   const openDone = {};
   function doneCard(o) {
     if (o.fulfillment === "delivery" && !o.confirmed_by) return managerCard(o);   // the rider delivered: confirm it
-    if (openDone[o.id]) return '<div class="done-open">' + managerCard(o) + '<button class="mini" data-donecard="' + o.id + '">Close ▴</button></div>';
-    const who = o.fulfillment === "delivery" ? "🛵 " + esc(o.rider_name || "Rider") : o.fulfillment === "dinein" ? "🍽 Table " + esc(o.table || "") + " · served" : "🏃 Picked up";
-    const paid = o.payment === "cash" ? "💵 Cash" : o.payment === "chapa" || o.payment === "card" ? "✅ Online" : "📱 " + esc((o.payment || "").split(":")[1] || "Transfer");
+    if (openDone[o.id]) return '<div class="done-open">' + managerCard(o) + '<button class="mini" data-donecard="' + o.id + '">' + S("Close") + " ▴</button></div>";
+    const who = o.fulfillment === "delivery" ? "🛵 " + esc(o.rider_name || S("Rider")) : o.fulfillment === "dinein" ? "🍽 " + S("Table {n}", { n: esc(o.table || "") }) + " · " + S("served") : "🏃 " + S("Picked up");
+    const paid = o.payment === "cash" ? "💵 " + S("Cash") : o.payment === "chapa" || o.payment === "card" ? "✅ " + S("Online") : "📱 " + esc((o.payment || "").split(":")[1] || S("Transfer"));
     return '<button class="oc done-card' + (kFresh["d" + o.id] && B.now - kFresh["d" + o.id] < 25 ? " fresh" : "") + '" data-donecard="' + o.id + '">' +
       '<div class="oc-h"><b class="code">' + esc(o.code) + '</b><span class="st st-done">✓</span><span class="ago">' + ago(o.done || o.created) + "</span></div>" +
       '<div class="dline">' + who + '</div><div class="dline"><b>' + money(o.total) + "</b> · " + paid + "</div>" +
-      (o.confirmed_by && o.fulfillment === "delivery" ? '<div class="dline muted">✓ confirmed by ' + esc(o.confirmed_by) + "</div>" : "") + "</button>";
+      (o.confirmed_by && o.fulfillment === "delivery" ? '<div class="dline muted">✓ ' + S("confirmed by {who}", { who: esc(o.confirmed_by) }) + "</div>" : "") + "</button>";
   }
   // a transfer whose receipt the operator hasn't approved yet: the cashier sees it coming, nothing to press
   function checkingCard(o) {
     return '<div class="oc ticket faded-soft"><div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
       sourceTag(o) + schedTag(o) + itemsHtml(o) +
       '<div class="oc-meta"><div>' + payLine(o) + "</div></div>" +
-      '<div class="kwait">' + (o.to_pass ? "📞 The operator is checking this cash order" : o.has_receipt ? "🧾 Waiting for the operator to approve the payment" : "⏳ Waiting for the customer's receipt") + "</div>" +
-      '<div class="oc-act"><button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button></div></div>';
+      '<div class="kwait">' + (o.to_pass ? "📞 " + S("The operator is checking this cash order") : o.has_receipt ? "🧾 " + S("Waiting for the operator to approve the payment") : "⏳ " + S("Waiting for the customer's receipt")) + "</div>" +
+      '<div class="oc-act"><button class="ghost danger" data-act="reject" data-id="' + o.id + '">' + S("Reject") + "</button></div></div>";
   }
   // an order reaching TO ACCEPT (new, or just approved by the operator): sound, buzz, flash. Quiet on the first look.
   let cSeen = null, cDone = null;
@@ -355,13 +385,13 @@
     if (cDone) {
       const just = B.orders.filter((o) => o.status === "delivered" && !cDone.has(o.id));
       just.forEach((o) => { kFresh["d" + o.id] = now; });
-      if (just.length) { beep([660, 990], 0.12); toast("✅ " + just.map((o) => o.code + (o.fulfillment === "delivery" ? " delivered by " + (o.rider_name || "the rider") + ": confirm it" : o.fulfillment === "dinein" ? " served" : " picked up")).join(", ")); }
+      if (just.length) { beep([660, 990], 0.12); toast("✅ " + just.map((o) => o.fulfillment === "delivery" ? S("{code} delivered by {who}: confirm it", { code: o.code, who: o.rider_name || S("the rider") }) : S(o.fulfillment === "dinein" ? "{code} served" : "{code} picked up", { code: o.code })).join(", ")); }
     }
     cDone = fin;
     if (cSeen) {
       const came = B.orders.filter((o) => isNew(o) && !cSeen.has(o.id));
       came.forEach((o) => { kFresh[o.id] = now; });
-      if (came.length) { beep([880, 660, 880], 0.18); haptic("ok"); if (navigator.vibrate) navigator.vibrate([200, 100, 200]); toast("🔔 New order to accept: " + came.map((o) => o.code).join(", ")); }
+      if (came.length) { beep([880, 660, 880], 0.18); haptic("ok"); if (navigator.vibrate) navigator.vibrate([200, 100, 200]); toast("🔔 " + S("New order to accept: {codes}", { codes: came.map((o) => o.code).join(", ") })); }
     }
     cSeen = ids;
   }
@@ -369,18 +399,18 @@
   function cashCard() {
     const due = (B.riders || []).filter((r) => r.cash && r.cash.amount);
     if (!due.length) return "";
-    return '<div class="sub-h">💵 CASH FROM RIDERS</div><div class="card list">' + due.map((r) => '<div class="li wrap"><span><b>' + esc(r.name) + '</b><br><small class="muted">holds <b class="cash-due">' +
-      money(r.cash.amount) + "</b>" + (r.cash.orders ? " · " + r.cash.orders + " order" + (r.cash.orders > 1 ? "s" : "") : "") + '</small></span><span class="li-btns">' + phoneLink(r.phone, "📞") +
-      '<button class="mini" data-cash="' + r.id + '" data-amount="' + money(r.cash.amount) + '" data-name="' + esc(r.name) + '">Received ✓</button></span></div>').join("") + "</div>";
+    return '<div class="sub-h">💵 ' + S("CASH FROM RIDERS") + '</div><div class="card list">' + due.map((r) => '<div class="li wrap"><span><b>' + esc(r.name) + '</b><br><small class="muted">' + S("holds {x}", { x: '<b class="cash-due">' + money(r.cash.amount) + "</b>" }) +
+      (r.cash.orders ? " · " + S(r.cash.orders > 1 ? "{n} orders" : "{n} order", { n: r.cash.orders }) : "") + '</small></span><span class="li-btns">' + phoneLink(r.phone, "📞") +
+      '<button class="mini" data-cash="' + r.id + '" data-amount="' + money(r.cash.amount) + '" data-name="' + esc(r.name) + '">' + S("Received") + " ✓</button></span></div>").join("") + "</div>";
   }
   function riderPicker(o) {
     // riders pick a delivery once it's sent out; only then can the cashier give it to one by name
     if (o.fulfillment !== "delivery" || o.status !== "out_for_delivery") {
       return o.rider_name ? '<div class="oc-rider">🛵 ' + esc(o.rider_name) + "</div>" : "";
     }
-    if (!B.riders || !B.riders.length) return '<div class="oc-rider muted">🛵 No riders yet: ' + (OWNER() ? "invite one in Team" : "ask the owner to add one") + "</div>";
-    return '<label class="oc-rider pick">🛵 <select data-assign="' + o.id + '"><option value="">' + (o.rider_id ? "— any rider on duty —" : "Any rider on duty picks it") + "</option>" +
-      B.riders.map((r) => '<option value="' + r.id + '"' + (r.id === o.rider_id ? " selected" : "") + ">" + (r.on_duty ? "🟢 " : "⚪️ ") + esc(r.name) + (r.busy ? " · " + r.busy + " active" : r.on_duty ? " · free" : " · off duty") + "</option>").join("") +
+    if (!B.riders || !B.riders.length) return '<div class="oc-rider muted">🛵 ' + S(OWNER() ? "No riders yet: invite one in Team" : "No riders yet: ask the owner to add one") + "</div>";
+    return '<label class="oc-rider pick">🛵 <select data-assign="' + o.id + '"><option value="">' + S(o.rider_id ? "— any rider on duty —" : "Any rider on duty picks it") + "</option>" +
+      B.riders.map((r) => '<option value="' + r.id + '"' + (r.id === o.rider_id ? " selected" : "") + ">" + (r.on_duty ? "🟢 " : "⚪️ ") + esc(r.name) + (r.busy ? " · " + S("{n} active", { n: r.busy }) : r.on_duty ? " · " + S("free") : " · " + S("off duty")) + "</option>").join("") +
       "</select></label>";
   }
   function managerCard(o) {
@@ -389,41 +419,41 @@
       const times = G.menu().restaurant.prep_times || [15, 25, 40];
       const unchecked = (o.payment || "").startsWith("transfer") && !o.paid && o.has_receipt;
       const noReceipt = (o.payment || "").startsWith("transfer") && !o.paid && !o.has_receipt;
-      actions = noReceipt ? (o.source === "operator" ? '<button class="btn block sm" data-attach="' + o.id + '">📎 ADD THE CALLER\'S RECEIPT</button>' :
-          '<div class="kwait">Waiting for the receipt</div>') + '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button>' :
-        '<div class="oc-eta"><small>ACCEPT · READY IN</small><div class="eta-row">' + times.map((m) => '<button class="eta" data-act="accept" data-id="' + o.id + '" data-eta="' + m + '">' + m + "<small>min</small></button>").join("") +
-        '</div></div>' + (unchecked ? '<button class="ghost" data-act="receipt_ok" data-id="' + o.id + '">🧾 Receipt OK</button>' : "") +
-        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Reject</button>';
+      actions = noReceipt ? (o.source === "operator" ? '<button class="btn block sm" data-attach="' + o.id + '">📎 ' + S("ADD THE CALLER'S RECEIPT") + "</button>" :
+          '<div class="kwait">' + S("Waiting for the receipt") + "</div>") + '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">' + S("Reject") + "</button>" :
+        '<div class="oc-eta"><small>' + S("ACCEPT · READY IN") + '</small><div class="eta-row">' + times.map((m) => '<button class="eta" data-act="accept" data-id="' + o.id + '" data-eta="' + m + '">' + m + "<small>" + S("min") + "</small></button>").join("") +
+        '</div></div>' + (unchecked ? '<button class="ghost" data-act="receipt_ok" data-id="' + o.id + '">🧾 ' + S("Receipt OK") + "</button>" : "") +
+        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">' + S("Reject") + "</button>";
     } else if (o.status === "accepted") {
-      actions = '<button class="btn block sm" data-act="ready" data-id="' + o.id + '">MARK READY <i>✓</i></button>';
+      actions = '<button class="btn block sm" data-act="ready" data-id="' + o.id + '">' + S("MARK READY") + " <i>✓</i></button>";
     } else if (o.status === "ready") {
-      // a delivery goes out from here: riders see it then, and one picks it up (or the one chosen above)
-      actions = o.fulfillment === "delivery" ? '<button class="btn block sm" data-act="out" data-id="' + o.id + '">OUT FOR DELIVERY <i>→</i></button>' :
-        '<button class="btn block sm" data-act="done" data-id="' + o.id + '">' + (o.fulfillment === "dinein" ? "SERVED" : "PICKED UP") + " <i>✓</i></button>";
+      // a delivery goes out from here: riders see it then, and one picks it up
+      actions = o.fulfillment === "delivery" ? '<button class="btn block sm" data-act="out" data-id="' + o.id + '">' + S("OUT FOR DELIVERY") + " <i>→</i></button>" :
+        '<button class="btn block sm" data-act="done" data-id="' + o.id + '">' + S(o.fulfillment === "dinein" ? "SERVED" : "PICKED UP") + " <i>✓</i></button>";
     } else if (o.status === "out_for_delivery") {
       // only the rider marks it delivered (the customer's code); the cashier confirms it after
-      actions = '<div class="kwait">' + (o.rider_id ? "🛵 " + esc(o.rider_name || "The rider") + " is delivering it. They mark it delivered with the customer's code." :
-        "🛵 Waiting for a rider to pick it up…") + "</div>" +
-        (o.may_finish ? '<button class="ghost" data-act="done" data-id="' + o.id + '" data-confirm="Mark ' + esc(o.code) + ' delivered yourself? Only if the rider can\'t.">Mark delivered myself</button>' : "");
+      actions = '<div class="kwait">🛵 ' + (o.rider_id ? S("{who} is delivering it. They mark it delivered with the customer's code.", { who: esc(o.rider_name || S("The rider")) }) :
+        S("Waiting for a rider to pick it up…")) + "</div>" +
+        (o.may_finish ? '<button class="ghost" data-act="done" data-id="' + o.id + '" data-confirm="' + esc(S("Mark {code} delivered yourself? Only if the rider can't.", { code: o.code })) + '">' + S("Mark delivered myself") + "</button>" : "");
     } else if (o.status === "delivered" && o.fulfillment === "delivery" && !o.confirmed_by) {
-      actions = '<div class="rider-done">✅ ' + esc(o.rider_name || "The rider") + " delivered it" + (o.done ? " · " + clock(o.done) : "") + "</div>" +
-        '<button class="btn block sm" data-act="confirm" data-id="' + o.id + '">CONFIRM DELIVERED <i>✓</i></button>';
+      actions = '<div class="rider-done">✅ ' + S("{who} delivered it", { who: esc(o.rider_name || S("The rider")) }) + (o.done ? " · " + clock(o.done) : "") + "</div>" +
+        '<button class="btn block sm" data-act="confirm" data-id="' + o.id + '">' + S("CONFIRM DELIVERED") + " <i>✓</i></button>";
     }
     const live = !["delivered", "rejected", "cancelled"].includes(o.status);
     return '<div class="oc' + (kFresh[o.id] && B.now - kFresh[o.id] < 25 ? " fresh" : "") + '">' +
       '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
       sourceTag(o) + schedTag(o) + itemsHtml(o) +
-      '<div class="oc-meta"><div>👤 ' + esc(o.customer || "Customer") + " " + phoneLink(o.phone) + "</div>" +
+      '<div class="oc-meta"><div>👤 ' + esc(o.customer || S("Customer")) + " " + phoneLink(o.phone) + "</div>" +
       (o.fulfillment === "delivery" ? '<div>📍 ' + esc(cleanAddress(o.address)) + (o.km_from_shop != null ? ' <span class="muted">· ' + o.km_from_shop + " km</span>" : "") +
-        ' <a class="mini" href="' + esc(navLink(o)) + '" data-open>' + (o.lat != null ? "Pin" : "Map") + "</a></div>" : "") +
+        ' <a class="mini" href="' + esc(navLink(o)) + '" data-open>' + S(o.lat != null ? "Pin" : "Map") + "</a></div>" : "") +
       "<div>" + payLine(o, true) + "</div>" + (o.status === "accepted" ? "<div>" + timerHtml(o) + "</div>" : "") + "</div>" +
       riderPicker(o) +
       (actions ? '<div class="oc-act">' + actions + "</div>" : "") +
-      (o.rating || o.rider_rating ? '<div class="oc-meta">' + (o.rating ? "Food " + "⭐".repeat(o.rating) : "") + (o.rider_rating ? " · Rider " + "⭐".repeat(o.rider_rating) : "") + "</div>" : "") +
+      (o.rating || o.rider_rating ? '<div class="oc-meta">' + (o.rating ? S("Food") + " " + "⭐".repeat(o.rating) : "") + (o.rider_rating ? " · " + S("Rider") + " " + "⭐".repeat(o.rider_rating) : "") + "</div>" : "") +
       (o.feedback ? '<div class="oc-feedback">💬 “' + esc(o.feedback) + "”</div>" : "") +
       (o.status === "rejected" && o.reject_reason ? '<div class="oc-feedback">❌ ' + esc(o.reject_reason) + "</div>" : "") +
-      '<div class="oc-foot">' + (o.drop_code && live && o.fulfillment === "delivery" ? '<span class="muted">🔐 Code ' + esc(o.drop_code) + "</span>" : "<span></span>") +
-      (!o.user_id ? "" : o.blocked ? '<span class="pay-tag warn">🚫 Blocked</span>' : '<button class="mini danger" data-block="' + o.user_id + '" data-name="' + esc(o.customer || "") + '">🚫 Block</button>') + "</div>" +
+      '<div class="oc-foot">' + (o.drop_code && live && o.fulfillment === "delivery" ? '<span class="muted">🔐 ' + S("Code {c}", { c: esc(o.drop_code) }) + "</span>" : "<span></span>") +
+      (!o.user_id ? "" : o.blocked ? '<span class="pay-tag warn">🚫 ' + S("Blocked") + "</span>" : '<button class="mini danger" data-block="' + o.user_id + '" data-name="' + esc(o.customer || "") + '">🚫 ' + S("Block") + "</button>") + "</div>" +
       "</div>";
   }
 
@@ -431,19 +461,19 @@
   function takerCard(o, checking) {
     let actions = "";
     if (checking && o.to_pass) {   // a customer's cash order: is it real? (call them if it looks wrong)
-      actions = '<button class="btn block sm" data-act="pass" data-id="' + o.id + '">PASS ON <i>→</i></button>' +
-        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Problem</button>';
+      actions = '<button class="btn block sm" data-act="pass" data-id="' + o.id + '">' + S("PASS ON") + " <i>→</i></button>" +
+        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">' + S("Problem") + "</button>";
     } else if (checking && o.has_receipt) {
-      actions = '<button class="btn block sm" data-act="receipt_ok" data-id="' + o.id + '">' + (role === "operator" ? "APPROVE" : "RECEIPT OK") + " <i>✓</i></button>" +
-        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">Problem</button>';
+      actions = '<button class="btn block sm" data-act="receipt_ok" data-id="' + o.id + '">' + S(role === "operator" ? "APPROVE" : "RECEIPT OK") + " <i>✓</i></button>" +
+        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">' + S("Problem") + "</button>";
     } else if (checking && o.source === "operator" && role === "operator") {
-      actions = '<button class="btn block sm" data-attach="' + o.id + '">📎 ADD THE RECEIPT</button>';
+      actions = '<button class="btn block sm" data-attach="' + o.id + '">📎 ' + S("ADD THE RECEIPT") + "</button>";
     } else if (checking) {
-      actions = '<div class="kwait">Waiting for the customer to send the receipt</div>';
+      actions = '<div class="kwait">' + S("Waiting for the customer to send the receipt") + "</div>";
     }
-    if (role === "waiter" && o.status === "ready" && o.fulfillment === "dinein") actions = '<button class="btn block sm" data-act="done" data-id="' + o.id + '">SERVED <i>✓</i></button>';
+    if (role === "waiter" && o.status === "ready" && o.fulfillment === "dinein") actions = '<button class="btn block sm" data-act="done" data-id="' + o.id + '">' + S("SERVED") + " <i>✓</i></button>";
     const rider = o.rider_name ? "<div>🛵 " + esc(o.rider_name) + "</div>" : "";
-    const who = o.fulfillment !== "dinein" || (o.customer && !/^Table /.test(o.customer)) ? "<div>👤 " + esc(o.customer || "Customer") + " " + phoneLink(o.phone) + "</div>" : "";
+    const who = o.fulfillment !== "dinein" || (o.customer && !/^Table /.test(o.customer)) ? "<div>👤 " + esc(o.customer || S("Customer")) + " " + phoneLink(o.phone) + "</div>" : "";
     const tracked = !checking && role === "operator";   // the operator's own phone orders: where each one is
     return '<div class="oc' + (o.status === "ready" && role === "waiter" ? " ready-glow" : "") + (tracked ? " by-status s-" + o.status : "") + '"><div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + kind(o) + '<span class="ago">' + ago(o.created) + "</span></div>" +
       (tracked ? '<div class="status-say">' + esc(statusWords(o)) + "</div>" : sourceTag(o)) + itemsHtml(o) +
@@ -455,13 +485,13 @@
   function statusWords(o) {
     const at = (t) => (t ? " · " + clock(t) : "");
     switch (o.status) {
-      case "new": return o.with_operator || o.to_pass || ((o.payment || "").startsWith("transfer") && !o.paid) ? "🧾 Payment being checked" : "⏳ Waiting for the cashier to accept";
-      case "accepted": return "🍳 Being cooked" + (o.accepted && o.eta ? " · ready about " + clock(o.accepted + o.eta * 60) : "");
-      case "ready": return o.fulfillment === "delivery" ? "✅ Ready · going out for delivery soon" : o.fulfillment === "dinein" ? "✅ Ready to serve" : "✅ Ready: the caller can come pick it up" + at(o.ready);
-      case "out_for_delivery": return o.rider_name ? "🛵 On the way with " + o.rider_name + at(o.out) : "🛵 Sent out · a rider is picking it up";
-      case "delivered": return (o.fulfillment === "delivery" ? "🎉 Delivered" + (o.rider_name ? " by " + o.rider_name : "") : o.fulfillment === "dinein" ? "🎉 Served" : "🎉 Picked up") + at(o.done);
-      case "rejected": return "❌ Rejected" + (o.reject_reason ? ": " + o.reject_reason : "");
-      case "cancelled": return "🚫 Cancelled";
+      case "new": return o.with_operator || o.to_pass || ((o.payment || "").startsWith("transfer") && !o.paid) ? "🧾 " + S("Payment being checked") : "⏳ " + S("Waiting for the cashier to accept");
+      case "accepted": return "🍳 " + S("Being cooked") + (o.accepted && o.eta ? " · " + S("ready about {t}", { t: clock(o.accepted + o.eta * 60) }) : "");
+      case "ready": return o.fulfillment === "delivery" ? "✅ " + S("Ready · going out for delivery soon") : o.fulfillment === "dinein" ? "✅ " + S("Ready to serve") : "✅ " + S("Ready: the caller can come pick it up") + at(o.ready);
+      case "out_for_delivery": return o.rider_name ? "🛵 " + S("On the way with {who}", { who: o.rider_name }) + at(o.out) : "🛵 " + S("Sent out · a rider is picking it up");
+      case "delivered": return "🎉 " + (o.fulfillment === "delivery" ? (o.rider_name ? S("Delivered by {who}", { who: o.rider_name }) : S("Delivered")) : S(o.fulfillment === "dinein" ? "Served" : "Picked up")) + at(o.done);
+      case "rejected": return "❌ " + S("Rejected") + (o.reject_reason ? ": " + o.reject_reason : "");
+      case "cancelled": return "🚫 " + S("Cancelled");
     }
     return o.status;
   }
@@ -474,7 +504,7 @@
   }
   function phoneOrderCards(list) {
     const shown = list.filter(opMatches);
-    return shown.length ? shown.map((o) => takerCard(o, false)).join("") : '<div class="empty">' + (opFind ? "No phone order matches “" + esc(opFind) + "”." : "The orders you take on the phone show here, with where they are.") + "</div>";
+    return shown.length ? shown.map((o) => takerCard(o, false)).join("") : '<div class="empty">' + (opFind ? S("No phone order matches “{q}”.", { q: esc(opFind) }) : S("The orders you take on the phone show here, with where they are.")) + "</div>";
   }
   function opCheck() { return B.orders.filter((o) => o.status === "new" && (o.to_pass || ((o.payment || "").startsWith("transfer") && !o.paid))).sort((a, b) => a.created - b.created); }
   function opPhoneOrders(check) { return B.orders.filter((o) => o.source === "operator" && !check.includes(o)).sort((a, b) => b.created - a.created); }
@@ -482,14 +512,14 @@
     const s = B.stats || {};
     const check = opCheck();
     const mine = opPhoneOrders(check);
-    return '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
-      "</b></div><div><small>TO CHECK</small><b>" + (s.to_check || 0) + "</b></div></div>" +
-      (B.shop_open ? "" : '<div class="closed">😴 The shop is CLOSED: no orders can go in.</div>') +
-      '<div class="take-wrap"><button class="btn block take-btn" data-take="phone">📞 NEW PHONE ORDER <i>→</i></button></div>' +
-      '<div class="sub-h">🧾 ORDERS TO CHECK · ' + check.length + "</div>" +
-      (check.length ? check.map((o) => takerCard(o, true)).join("") : '<div class="empty">Nothing waiting. New receipts and cash orders come here and to your Telegram chat.</div>') +
-      '<div class="sub-h">📞 PHONE ORDERS TODAY · ' + mine.length + "</div>" +
-      (mine.length > 2 || opFind ? '<input class="field op-find" id="op-find" type="search" placeholder="🔎 Caller\'s name, phone or order code" value="' + esc(opFind) + '">' : "") +
+    return '<div class="stats"><div><small>' + S("TAKEN TODAY") + "</small><b>" + (s.taken || 0) + "</b></div><div><small>" + S("SALES") + "</small><b>" + money(s.sales || 0) +
+      "</b></div><div><small>" + S("TO CHECK") + "</small><b>" + (s.to_check || 0) + "</b></div></div>" +
+      (B.shop_open ? "" : '<div class="closed">😴 ' + S("The shop is CLOSED: no orders can go in.") + "</div>") +
+      '<div class="take-wrap"><button class="btn block take-btn" data-take="phone">📞 ' + S("NEW PHONE ORDER") + " <i>→</i></button></div>" +
+      '<div class="sub-h">🧾 ' + S("ORDERS TO CHECK") + " · " + check.length + "</div>" +
+      (check.length ? check.map((o) => takerCard(o, true)).join("") : '<div class="empty">' + S("Nothing waiting. New receipts and cash orders come here and to your Telegram chat.") + "</div>") +
+      '<div class="sub-h">📞 ' + S("PHONE ORDERS TODAY") + " · " + mine.length + "</div>" +
+      (mine.length > 2 || opFind ? '<input class="field op-find" id="op-find" type="search" placeholder="🔎 ' + esc(S("Caller's name, phone or order code")) + '" value="' + esc(opFind) + '">' : "") +
       '<div id="op-list">' + phoneOrderCards(mine) + "</div>" +
       '<div style="height:40px"></div>';
   }
@@ -499,14 +529,14 @@
     const open = B.orders.filter((o) => !["delivered", "rejected", "cancelled"].includes(o.status));
     const ready = open.filter((o) => o.status === "ready"), rest = open.filter((o) => o.status !== "ready").sort((a, b) => a.created - b.created);
     const done = B.orders.filter((o) => !open.includes(o)).sort((a, b) => b.created - a.created).slice(0, 15);
-    return '<div class="stats"><div><small>TAKEN TODAY</small><b>' + (s.taken || 0) + "</b></div><div><small>SALES</small><b>" + money(s.sales || 0) +
-      "</b></div><div><small>TO SERVE</small><b>" + ready.length + "</b></div></div>" +
-      (B.shop_open ? "" : '<div class="closed">😴 The shop is CLOSED: no orders can go in.</div>') +
-      '<div class="take-wrap"><button class="btn block take-btn" data-take="table">🍽 NEW TABLE ORDER <i>→</i></button></div>' +
-      (ready.length ? '<div class="sub-h">✅ READY TO SERVE · ' + ready.length + "</div>" + ready.map((o) => takerCard(o, false)).join("") : "") +
-      '<div class="sub-h">🍳 IN THE KITCHEN · ' + rest.length + "</div>" +
-      (rest.length ? rest.map((o) => takerCard(o, false)).join("") : '<div class="empty">Orders you send show here until they\'re served.</div>') +
-      (done.length ? '<div class="sub-h">EARLIER TODAY</div>' + done.map((o) => takerCard(o, false)).join("") : "") +
+    return '<div class="stats"><div><small>' + S("TAKEN TODAY") + "</small><b>" + (s.taken || 0) + "</b></div><div><small>" + S("SALES") + "</small><b>" + money(s.sales || 0) +
+      "</b></div><div><small>" + S("TO SERVE") + "</small><b>" + ready.length + "</b></div></div>" +
+      (B.shop_open ? "" : '<div class="closed">😴 ' + S("The shop is CLOSED: no orders can go in.") + "</div>") +
+      '<div class="take-wrap"><button class="btn block take-btn" data-take="table">🍽 ' + S("NEW TABLE ORDER") + " <i>→</i></button></div>" +
+      (ready.length ? '<div class="sub-h">✅ ' + S("READY TO SERVE") + " · " + ready.length + "</div>" + ready.map((o) => takerCard(o, false)).join("") : "") +
+      '<div class="sub-h">🍳 ' + S("IN THE KITCHEN") + " · " + rest.length + "</div>" +
+      (rest.length ? rest.map((o) => takerCard(o, false)).join("") : '<div class="empty">' + S("Orders you send show here until they're served.") + "</div>") +
+      (done.length ? '<div class="sub-h">' + S("EARLIER TODAY") + "</div>" + done.map((o) => takerCard(o, false)).join("") : "") +
       '<div style="height:40px"></div>';
   }
 
@@ -594,29 +624,29 @@
     if (!mine.length && sharing() && !store.get("gh_gps_keep")) stopGps();  // nothing left to deliver
     const pinned = mine.filter((o) => o.lat != null);
     const cash = B.cash || { amount: 0, orders: 0 };
-    return '<div class="card duty' + (B.on_duty ? " on" : "") + '"><div class="row-between"><div><b>' + (B.on_duty ? "🟢 On duty" : "⚪️ Off duty") + '</b><div class="hint">' +
-        (B.on_duty ? "Orders the cashier sends out come to you: pick one up." : "You won't get new jobs. Switch on when you're ready.") + "</div></div>" +
-        '<button class="toggle' + (B.on_duty ? " on" : "") + '" data-duty="' + (B.on_duty ? 0 : 1) + '" aria-pressed="' + !!B.on_duty + '" aria-label="On duty"><i></i></button></div></div>' +
+    return '<div class="card duty' + (B.on_duty ? " on" : "") + '"><div class="row-between"><div><b>' + (B.on_duty ? "🟢 " + S("On duty") : "⚪️ " + S("Off duty")) + '</b><div class="hint">' +
+        S(B.on_duty ? "Orders the cashier sends out come to you: pick one up." : "You won't get new jobs. Switch on when you're ready.") + "</div></div>" +
+        '<button class="toggle' + (B.on_duty ? " on" : "") + '" data-duty="' + (B.on_duty ? 0 : 1) + '" aria-pressed="' + !!B.on_duty + '" aria-label="' + S("On duty") + '"><i></i></button></div></div>' +
       gpsCard(mine.length > 0) +
       (pinned.length ? '<div class="card map-card"><div id="rider-slot" class="map-slot"></div></div>' : "") +
-      '<div class="stats"><div><small>DELIVERED TODAY</small><b>' + (doneToday.delivered || 0) + "</b></div><div><small>CASH IN HAND</small><b>" + money(cash.amount) + "</b></div></div>" +
-      (cash.amount ? '<p class="hint" style="margin:-4px 18px 10px">' + cash.orders + " cash order" + (cash.orders > 1 ? "s" : "") + " not handed over yet. Give it to the cashier; they confirm it in their app.</p>" : "") +
-      (B.phone ? "" : '<div class="card"><h3>Your phone number</h3><p class="hint" style="margin:0 0 8px">Customers see it once you take their order, so they can call you.</p><input class="field" id="my-phone" inputmode="tel" placeholder="09…"><button class="btn block sm" style="margin-top:10px" data-savephone>SAVE <i>✓</i></button></div>') +
-      '<div class="sub-h">MY DELIVERIES</div>' +
-      (mine.length ? mine.map((o) => riderCard(o, true)).join("") : '<div class="empty">Nothing to deliver right now. Pick one up below.</div>') +
-      '<div class="sub-h">OUT FOR DELIVERY · PICK ONE UP</div>' +
-      (open.length ? open.map((o) => riderCard(o, false)).join("") : '<div class="empty">' + (B.on_duty ? "Nothing waiting. When the cashier sends an order out, it shows here and in your Telegram." : "Switch On duty to see orders going out.") + "</div>") + '<div style="height:40px"></div>';
+      '<div class="stats"><div><small>' + S("DELIVERED TODAY") + "</small><b>" + (doneToday.delivered || 0) + "</b></div><div><small>" + S("CASH IN HAND") + "</small><b>" + money(cash.amount) + "</b></div></div>" +
+      (cash.amount ? '<p class="hint" style="margin:-4px 18px 10px">' + S(cash.orders > 1 ? "{n} cash orders not handed over yet. Give it to the cashier; they confirm it in their app." : "{n} cash order not handed over yet. Give it to the cashier; they confirm it in their app.", { n: cash.orders }) + "</p>" : "") +
+      (B.phone ? "" : '<div class="card"><h3>' + S("Your phone number") + '</h3><p class="hint" style="margin:0 0 8px">' + S("Customers see it once you take their order, so they can call you.") + '</p><input class="field" id="my-phone" inputmode="tel" placeholder="09…"><button class="btn block sm" style="margin-top:10px" data-savephone>' + S("SAVE") + " <i>✓</i></button></div>") +
+      '<div class="sub-h">' + S("MY DELIVERIES") + "</div>" +
+      (mine.length ? mine.map((o) => riderCard(o, true)).join("") : '<div class="empty">' + S("Nothing to deliver right now. Pick one up below.") + "</div>") +
+      '<div class="sub-h">' + S("OUT FOR DELIVERY · PICK ONE UP") + "</div>" +
+      (open.length ? open.map((o) => riderCard(o, false)).join("") : '<div class="empty">' + S(B.on_duty ? "Nothing waiting. When the cashier sends an order out, it shows here and in your Telegram." : "Switch On duty to see orders going out.") + "</div>") + '<div style="height:40px"></div>';
   }
   function riderCard(o, mine) {
     let action = "";
-    if (!mine) action = '<button class="btn block sm" data-act="take" data-id="' + o.id + '">I\'LL TAKE IT · PICK UP <i>→</i></button>';
-    else if (o.status === "out_for_delivery") action = '<button class="btn block sm" data-deliver="' + o.id + '">DELIVERED · ENTER CODE <i>✓</i></button>';
+    if (!mine) action = '<button class="btn block sm" data-act="take" data-id="' + o.id + '">' + S("I'LL TAKE IT · PICK UP") + " <i>→</i></button>";
+    else if (o.status === "out_for_delivery") action = '<button class="btn block sm" data-deliver="' + o.id + '">' + S("DELIVERED · ENTER CODE") + " <i>✓</i></button>";
     return '<div class="oc rider-job' + (mine ? " mine" : "") + '">' +
       '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + '<span class="ago">' + ago(o.created) + "</span></div>" + schedTag(o) +
       '<div class="addr-big">📍 ' + esc(cleanAddress(o.address)) + "</div>" +
-      (o.km_from_me != null ? '<div class="hint">' + G.kmText(o.km_from_me) + " from you</div>" : "") +
-      '<div class="rj-btns"><a class="mini nav" href="' + esc(navLink(o)) + '" data-open>🧭 ' + (o.lat != null ? "Navigate" : "Find on map") + "</a>" + phoneLink(o.phone, "📞 Call " + esc((o.customer || "customer").split(" ")[0])) + "</div>" +
-      '<div class="oc-meta"><div>' + (o.payment === "cash" ? '<span class="pay-tag cash">💵 Collect ' + money(o.total) + "</span>" : '<span class="pay-tag ok">Paid ✓ nothing to collect</span>') + "</div></div>" +
+      (o.km_from_me != null ? '<div class="hint">' + S("{km} from you", { km: G.kmText(o.km_from_me) }) + "</div>" : "") +
+      '<div class="rj-btns"><a class="mini nav" href="' + esc(navLink(o)) + '" data-open>🧭 ' + S(o.lat != null ? "Navigate" : "Find on map") + "</a>" + phoneLink(o.phone, "📞 " + S("Call {name}", { name: esc((o.customer || S("customer")).split(" ")[0]) })) + "</div>" +
+      '<div class="oc-meta"><div>' + (o.payment === "cash" ? '<span class="pay-tag cash">💵 ' + S("Collect {x}", { x: money(o.total) }) + "</span>" : '<span class="pay-tag ok">' + S("Paid ✓ nothing to collect") + "</span>") + "</div></div>" +
       '<div class="oc-items small">' + o.lines.map((l) => l.qty + "× " + esc(l.name)).join(", ") + "</div>" +
       (o.notes ? '<div class="oc-notes">⚠ ' + esc(o.notes.toUpperCase()) + "</div>" : "") +
       '<div class="oc-act">' + action + "</div></div>";
@@ -671,8 +701,8 @@
     lastSent = now;
     // say "sent" only once the server has it
     api("/api/staff/location", { lat: p.lat, lon: p.lon, accuracy: p.accuracy, heading: p.heading })
-      .then(() => gpsState("Live · sent just now"))
-      .catch((e) => { lastSent = 0; gpsState("Not sent: " + e.message); });
+      .then(() => gpsState(S("Live · sent just now")))
+      .catch((e) => { lastSent = 0; gpsState(S("Not sent: {why}", { why: e.message })); });
   }
   function startGps() {
     if (watchId != null || pollId != null) return;
@@ -681,8 +711,8 @@
       watchId = navigator.geolocation.watchPosition(
         (p) => sendFix({ lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy, heading: p.coords.heading }),
         (e) => {
-          if (e.code === 1) { stopGps(); gpsError = "Location is blocked. Allow it for Telegram in your phone settings."; lastSig = ""; paint(); }
-          else { gpsError = e.code === 3 ? "No GPS fix yet. Still trying… (go outside or near a window)" : "Can't get your location right now. Still trying…"; gpsState(gpsError); }
+          if (e.code === 1) { stopGps(); gpsError = S("Location is blocked. Allow it for Telegram in your phone settings."); lastSig = ""; paint(); }
+          else { gpsError = S(e.code === 3 ? "No GPS fix yet. Still trying… (go outside or near a window)" : "Can't get your location right now. Still trying…"); gpsState(gpsError); }
         }, { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
     } else {
       const tick = () => G.locate().then(sendFix).catch((e) => { gpsError = e.message; });
@@ -703,24 +733,24 @@
   function gpsCard(active) {
     const fresh = B.me && B.now - B.me.at < 120;
     const live = liveOn(), on = live || sharing() || fresh;
-    const head = live ? "✅ Customers can follow you" : sharing() ? "📡 Customers see you while this app is open" : on ? "📡 Location received" : active ? "⚠️ Customers can't see you" : "📍 Location is off";
-    const appLine = sharing() ? (lastFix ? "On · ±" + Math.round(lastFix.accuracy || 0) + " m" : "Finding you…") : gpsError ? "Blocked" : "Off";
+    const head = live ? "✅ " + S("Customers can follow you") : sharing() ? "📡 " + S("Customers see you while this app is open") : on ? "📡 " + S("Location received") : active ? "⚠️ " + S("Customers can't see you") : "📍 " + S("Location is off");
+    const appLine = sharing() ? (lastFix ? S("On") + " · ±" + Math.round(lastFix.accuracy || 0) + " m" : S("Finding you…")) : gpsError ? S("Blocked") : S("Off");
     const rows = '<div class="gps-rows">' +
-      '<div><span>✈️ Telegram live location</span><b class="' + (live ? "ok" : "") + '">' + (live ? "On · until " + clock(B.live_until) : "Off") + "</b></div>" +
-      '<div><span>📱 This app\'s GPS</span><b class="' + (sharing() ? "ok" : "") + '">' + esc(appLine) + "</b>" +
-        (sharing() ? '<button class="mini" data-gps="off">Stop</button>' : '<button class="mini" data-gps="on">Turn on</button>') + "</div></div>" +
+      "<div><span>✈️ " + S("Telegram live location") + '</span><b class="' + (live ? "ok" : "") + '">' + (live ? S("On · until {t}", { t: clock(B.live_until) }) : S("Off")) + "</b></div>" +
+      "<div><span>📱 " + S("This app's GPS") + '</span><b class="' + (sharing() ? "ok" : "") + '">' + esc(appLine) + "</b>" +
+        (sharing() ? '<button class="mini" data-gps="off">' + S("Stop") + "</button>" : '<button class="mini" data-gps="on">' + S("Turn on") + "</button>") + "</div></div>" +
       // what the GPS is doing right now (sent, still searching, blocked…); not needed while Telegram shares
       '<p class="hint gps-note" id="gps-state">' + (live ? "" : esc(gpsError)) + "</p>";
     const steps = '<ol class="gps-steps">' +
-      "<li>Tap <b>Open bot chat</b> below.</li>" +
-      "<li>Tap <b>📎</b> (the paper clip) → <b>Location</b>.</li>" +
-      "<li>Tap <b>Share My Live Location</b> → choose <b>8 hours</b> (your whole shift).</li>" +
-      "<li>Come back here: it shows <b>On</b>. Your phone can go in your pocket.</li></ol>" +
-      '<button class="btn block sm" data-openbot>💬 OPEN BOT CHAT <i>→</i></button>' +
-      '<p class="hint" style="margin:8px 0 0">Only the customers you\'re delivering to and the managers see where you are.</p>';
-    const guide = live ? '<p class="hint" style="margin:8px 0 0">All set for this shift. When you finish, open the bot chat and tap <b>Stop sharing</b> on your location.</p>'
+      "<li>" + S("Tap <b>Open bot chat</b> below.") + "</li>" +
+      "<li>" + S("Tap <b>📎</b> (the paper clip) → <b>Location</b>.") + "</li>" +
+      "<li>" + S("Tap <b>Share My Live Location</b> → choose <b>8 hours</b> (your whole shift).") + "</li>" +
+      "<li>" + S("Come back here: it shows <b>On</b>. Your phone can go in your pocket.") + "</li></ol>" +
+      '<button class="btn block sm" data-openbot>💬 ' + S("OPEN BOT CHAT") + " <i>→</i></button>" +
+      '<p class="hint" style="margin:8px 0 0">' + S("Only the customers you're delivering to and the managers see where you are.") + "</p>";
+    const guide = live ? '<p class="hint" style="margin:8px 0 0">' + S("All set for this shift. When you finish, open the bot chat and tap <b>Stop sharing</b> on your location.") + "</p>"
       : (active || guideOpen) ? '<div class="gps-guide">' + steps + "</div>"
-      : '<button class="linkish" data-guide>How do customers follow me? →</button>';
+      : '<button class="linkish" data-guide>' + S("How do customers follow me?") + " →</button>";
     return '<div class="card gps' + (on ? " on" : "") + (!live && (active || guideOpen) ? " nudge" : "") + '" id="gps-card"><b>' + head + "</b>" + rows + guide + "</div>";
   }
   async function drawRider() {
@@ -836,57 +866,61 @@
     return null;
   }
   function dayPicker(s) {
-    const label = sheetBack === 0 ? "Today" : sheetBack === 1 ? "Yesterday" : s ? new Date(s.day + "T12:00:00Z").toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }) : "…";
-    return '<div class="daypick"><button class="mini" data-dayback="1" aria-label="Day before">‹</button><b>' + esc(label) + (s && sheetBack <= 1 ? ' <small class="muted">' + esc(s.day.slice(8)) + "/" + esc(s.day.slice(5, 7)) + "</small>" : "") + "</b>" +
-      '<button class="mini" data-dayback="-1" aria-label="Day after"' + (sheetBack === 0 ? " disabled" : "") + '>›</button><button class="mini" data-dayreload aria-label="Reload">↻</button></div>';
+    const loc = { en: "en-GB", am: "am-ET", om: "om-ET" }[LNG()] || "en-GB";
+    let label = "…";
+    if (sheetBack === 0) label = S("Today");
+    else if (sheetBack === 1) label = S("Yesterday");
+    else if (s) { try { label = new Date(s.day + "T12:00:00Z").toLocaleDateString(loc, { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }); } catch (e) { label = s.day; } }
+    return '<div class="daypick"><button class="mini" data-dayback="1" aria-label="' + S("Day before") + '">‹</button><b>' + esc(label) + (s && sheetBack <= 1 ? ' <small class="muted">' + esc(s.day.slice(8)) + "/" + esc(s.day.slice(5, 7)) + "</small>" : "") + "</b>" +
+      '<button class="mini" data-dayback="-1" aria-label="' + S("Day after") + '"' + (sheetBack === 0 ? " disabled" : "") + '>›</button><button class="mini" data-dayreload aria-label="' + S("Reload") + '">↻</button></div>';
   }
-  const PAY = (p) => p === "cash" ? "💵 Cash" : p === "chapa" || p === "card" ? "✅ Online" : "📱 " + ((p || "").split(":")[1] || "Transfer");
+  const PAY = (p) => p === "cash" ? "💵 " + S("Cash") : p === "chapa" || p === "card" ? "✅ " + S("Online") : "📱 " + ((p || "").split(":")[1] || S("Transfer"));
   const STATUS = { new: "Waiting", accepted: "Cooking", ready: "Ready", out_for_delivery: "On the way", rejected: "Rejected", cancelled: "Cancelled" };
-  function doneWord(kind) { return kind === "pickup" ? "Picked up" : kind === "dinein" ? "Served" : "Delivered"; }
+  function doneWord(kind) { return S(kind === "pickup" ? "Picked up" : kind === "dinein" ? "Served" : "Delivered"); }
   // the cashier and the owner: the day's money, a line per rider, and every order with who did what
   function salesTab() {
     const s = sheetReady();
-    if (!s) return dayPicker(null) + '<div class="empty">Loading…</div>';
+    if (!s) return dayPicker(null) + '<div class="empty">' + S("Loading…") + "</div>";
     const riders = s.riders.length ? s.riders.map((r) => {
       const left = r.cash - r.handed;
-      return '<div class="li wrap"><span><b>🛵 ' + esc(r.name) + '</b><br><small class="muted">' + r.deliveries + " deliver" + (r.deliveries === 1 ? "y" : "ies") + " · " + money(r.sales) + "</small></span>" +
-        '<span class="right"><small class="muted">cash</small> <b>' + money(r.cash) + '</b><br><small class="' + (left ? "cash-due" : "muted") + '">' + (r.cash ? (left ? money(left) + " still with the rider" : "✓ all handed in") : "no cash") + "</small></span></div>";
-    }).join("") : '<div class="li"><span class="muted">No deliveries finished this day.</span></div>';
+      return '<div class="li wrap"><span><b>🛵 ' + esc(r.name) + '</b><br><small class="muted">' + S(r.deliveries === 1 ? "{n} delivery" : "{n} deliveries", { n: r.deliveries }) + " · " + money(r.sales) + "</small></span>" +
+        '<span class="right"><small class="muted">' + S("cash") + "</small> <b>" + money(r.cash) + '</b><br><small class="' + (left ? "cash-due" : "muted") + '">' + (r.cash ? (left ? S("{x} still with the rider", { x: money(left) }) : "✓ " + S("all handed in")) : S("no cash")) + "</small></span></div>";
+    }).join("") : '<div class="li"><span class="muted">' + S("No deliveries finished this day.") + "</span></div>";
     const rows = s.orders.length ? s.orders.map((o) => {
       const fin = o.status === "delivered";
-      const who = o.kind === "delivery" ? (o.rider ? "🛵 " + esc(o.rider) : "🛵 no rider yet") : o.kind === "dinein" ? "🍽 Table " + esc(o.table || "") : "🏃 Pickup";
-      const by = [o.source === "operator" ? "📞 phone order" + (o.taken_by ? " by " + esc(o.taken_by) : "") : o.source === "waiter" ? "🍽 taken by " + esc(o.taken_by || "the waiter") : "📱 online",
-        o.checked_by ? "🧾 checked by " + esc(o.checked_by) : "", o.handed === false ? '<span class="cash-due">cash not handed in yet</span>' : o.handed ? "💵 handed in" : ""].filter(Boolean).join(" · ");
+      const who = o.kind === "delivery" ? (o.rider ? "🛵 " + esc(o.rider) : "🛵 " + S("no rider yet")) : o.kind === "dinein" ? "🍽 " + S("Table {n}", { n: esc(o.table || "") }) : "🏃 " + S("Pickup");
+      const by = [o.source === "operator" ? "📞 " + (o.taken_by ? S("phone order by {who}", { who: esc(o.taken_by) }) : S("phone order")) : o.source === "waiter" ? "🍽 " + S("taken by {who}", { who: esc(o.taken_by || S("the waiter")) }) : "📱 " + S("online"),
+        o.checked_by ? "🧾 " + S("checked by {who}", { who: esc(o.checked_by) }) : "", o.handed === false ? '<span class="cash-due">' + S("cash not handed in yet") + "</span>" : o.handed ? "💵 " + S("handed in") : ""].filter(Boolean).join(" · ");
       return '<div class="sale' + (o.counted ? "" : " off") + '"><div class="sale-h"><b class="code">' + esc(o.code) + '</b><span class="muted">' + esc(clock(o.at)) + "</span>" +
-        '<span class="st ' + (fin ? "st-done" : o.counted ? "st-cook" : "st-rej") + '">' + esc(fin ? doneWord(o.kind) + (o.done ? " " + clock(o.done) : "") : STATUS[o.status] || o.status) + "</span></div>" +
+        '<span class="st ' + (fin ? "st-done" : o.counted ? "st-cook" : "st-rej") + '">' + esc(fin ? doneWord(o.kind) + (o.done ? " " + clock(o.done) : "") : STATUS[o.status] ? S(STATUS[o.status]) : o.status) + "</span></div>" +
         '<div class="sale-items">' + esc(o.items) + "</div>" +
         '<div class="sale-m"><span>' + who + " · " + esc(o.customer || "") + "</span><span><b>" + money(o.total) + "</b> " + PAY(o.payment) + "</span></div>" +
         '<div class="sale-by">' + by + "</div></div>";
-    }).join("") : '<div class="empty">No orders this day.</div>';
+    }).join("") : '<div class="empty">' + S("No orders this day.") + "</div>";
     return dayPicker(s) +
-      '<div class="stats"><div><small>ORDERS</small><b>' + s.orders_count + "</b></div><div><small>SALES</small><b>" + money(s.sales) + "</b></div><div><small>FINISHED</small><b>" + s.delivered + (s.open ? '<small class="muted"> · ' + s.open + " open</small>" : "") + "</b></div></div>" +
-      '<div class="stats"><div><small>CASH</small><b>' + money(s.cash) + "</b></div><div><small>ONLINE</small><b>" + money(s.online) + "</b></div><div><small>DELIVERIES</small><b>" + s.deliveries + "</b></div></div>" +
-      (s.pickups || s.dinein ? '<p class="hint" style="margin:6px 18px 0">Also ' + s.pickups + " pickup" + (s.pickups === 1 ? "" : "s") + " and " + s.dinein + " table order" + (s.dinein === 1 ? "" : "s") + ". Online = paid by transfer or online.</p>" : "") +
-      '<div class="sub-h">WHO DELIVERED</div><div class="card list">' + riders + "</div>" +
-      '<div class="sub-h">EVERY ORDER · ' + s.orders.length + (s.rejected || s.cancelled ? ' <small class="muted">(' + s.rejected + " rejected, " + s.cancelled + " cancelled: not in the sales)</small>" : "") + "</div>" + rows +
+      '<div class="stats"><div><small>' + S("ORDERS") + "</small><b>" + s.orders_count + "</b></div><div><small>" + S("SALES") + "</small><b>" + money(s.sales) + "</b></div><div><small>" + S("FINISHED") + "</small><b>" + s.delivered + (s.open ? '<small class="muted"> · ' + S("{n} open", { n: s.open }) + "</small>" : "") + "</b></div></div>" +
+      '<div class="stats"><div><small>' + S("CASH") + "</small><b>" + money(s.cash) + "</b></div><div><small>" + S("ONLINE") + "</small><b>" + money(s.online) + "</b></div><div><small>" + S("DELIVERIES") + "</small><b>" + s.deliveries + "</b></div></div>" +
+      (s.pickups || s.dinein ? '<p class="hint" style="margin:6px 18px 0">' + S("Also {p} pickup(s) and {t} table order(s). Online = paid by transfer or online.", { p: s.pickups, t: s.dinein }) + "</p>" : "") +
+      '<div class="sub-h">' + S("WHO DELIVERED") + '</div><div class="card list">' + riders + "</div>" +
+      '<div class="sub-h">' + S("EVERY ORDER") + " · " + s.orders.length + (s.rejected || s.cancelled ? ' <small class="muted">(' + S("{r} rejected, {c} cancelled: not in the sales", { r: s.rejected, c: s.cancelled }) + ")</small>" : "") + "</div>" + rows +
       '<div style="height:40px"></div>';
   }
   // a rider: their deliveries that day and the cash they collected
   function historyTab() {
     const s = sheetReady();
-    if (!s) return dayPicker(null) + '<div class="empty">Loading…</div>';
+    if (!s) return dayPicker(null) + '<div class="empty">' + S("Loading…") + "</div>";
     const left = s.cash - s.handed;
     const rows = s.orders.length ? s.orders.map((o) =>
-      '<div class="sale"><div class="sale-h"><b class="code">' + esc(o.code) + '</b><span class="muted">' + esc(clock(o.done)) + (o.out ? " · " + Math.max(1, Math.round((o.done - o.out) / 60)) + " min on the road" : "") + "</span>" +
+      '<div class="sale"><div class="sale-h"><b class="code">' + esc(o.code) + '</b><span class="muted">' + esc(clock(o.done)) + (o.out ? " · " + S("{n} min on the road", { n: Math.max(1, Math.round((o.done - o.out) / 60)) }) : "") + "</span>" +
         (o.rating ? '<span class="muted">' + "⭐".repeat(o.rating) + "</span>" : "") + "</div>" +
       '<div class="sale-items">' + esc(o.items) + "</div>" +
       '<div class="sale-m"><span>👤 ' + esc(o.customer || "") + " · 📍 " + esc(cleanAddress(o.address)) + "</span><span><b>" + money(o.total) + "</b></span></div>" +
-      '<div class="sale-by">' + (o.cash ? (o.handed ? "💵 cash collected · ✓ handed in" : '<span class="cash-due">💵 cash collected · hand it in</span>') : "✅ paid already: no cash") + "</div></div>").join("") :
-      '<div class="empty">No deliveries this day.</div>';
+      '<div class="sale-by">' + (o.cash ? (o.handed ? "💵 " + S("cash collected · ✓ handed in") : '<span class="cash-due">💵 ' + S("cash collected · hand it in") + "</span>") : "✅ " + S("paid already: no cash")) + "</div></div>").join("") :
+      '<div class="empty">' + S("No deliveries this day.") + "</div>";
     return dayPicker(s) +
-      '<div class="stats"><div><small>DELIVERED</small><b>' + s.deliveries + "</b></div><div><small>CASH</small><b>" + money(s.cash) + "</b></div><div><small>" + (left ? "TO HAND IN" : "HANDED IN") + "</small><b" + (left ? ' class="cash-due"' : "") + ">" + money(left || s.handed) + "</b></div></div>" +
-      (s.avg_min ? '<p class="hint" style="margin:6px 18px 0">About ' + s.avg_min + " min on the road per delivery.</p>" : "") +
-      '<div class="sub-h">MY DELIVERIES · ' + s.deliveries + "</div>" + rows + '<div style="height:40px"></div>';
+      '<div class="stats"><div><small>' + S("DELIVERED") + "</small><b>" + s.deliveries + "</b></div><div><small>" + S("CASH") + "</small><b>" + money(s.cash) + "</b></div><div><small>" + S(left ? "TO HAND IN" : "HANDED IN") + "</small><b" + (left ? ' class="cash-due"' : "") + ">" + money(left || s.handed) + "</b></div></div>" +
+      (s.avg_min ? '<p class="hint" style="margin:6px 18px 0">' + S("About {n} min on the road per delivery.", { n: s.avg_min }) + "</p>" : "") +
+      '<div class="sub-h">' + S("MY DELIVERIES") + " · " + s.deliveries + "</div>" + rows + '<div style="height:40px"></div>';
   }
   function riderName(id) { const r = (B.riders || []).find((x) => x.id === id); return r ? r.name : "Rider"; }
   async function loadReport() {
@@ -1180,7 +1214,7 @@
       const save = { on: bData.on, base_birr: bData.base_birr != null ? bData.base_birr : bData.base / 100, groups: bData.groups,
         pieces: bData.pieces.map((p) => ({ id: p.id, group: p.group, name: p.name, look: p.look, on: p.on, birr: p.birr != null ? p.birr : p.price / 100 })) };
       try { bData = await api("/api/staff/builder", { save }); haptic("ok"); toast(bData.on ? "Saved ✅ customers can build burgers" : "Saved ✅ (switched off: customers don't see it)"); G.refreshMenu().catch(() => {}); }
-      catch (err) { haptic("heavy"); toast(err.message); }
+      catch (err) { haptic("heavy"); toast(SE(err.message)); }
       bRepaint(); return true;
     }
     return false;
@@ -1246,18 +1280,18 @@
     const transfer = (o.payment || "").startsWith("transfer") && !o.paid;
     const list = role === "operator" ? REJECT_REASONS.filter(([k]) => k.startsWith("pay_") || k === "receipt_bad") :
       transfer ? REJECT_REASONS : REJECT_REASONS.filter(([k]) => !k.startsWith("pay_") && k !== "receipt_bad");
-    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">Reject ' + esc(o.code) + "?</h3>" +
-      '<p class="hint" style="margin:0 0 12px">Tell the customer why. They see it in the app and in their message.</p>' +
-      '<div class="rr-list">' + list.map(([k, label]) => '<button class="rr" data-rreason="' + k + '" aria-pressed="false">' + esc(label) + "</button>").join("") + "</div>" +
-      '<textarea class="field" id="rr-text" rows="2" maxlength="200" placeholder="…or write your own reason"></textarea>' +
-      '<button class="btn block danger-btn" style="margin-top:14px" data-confirmreject="' + o.id + '">REJECT ORDER <i>✕</i></button>');
+    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">' + S("Reject {code}?", { code: esc(o.code) }) + "</h3>" +
+      '<p class="hint" style="margin:0 0 12px">' + S("Tell the customer why. They see it in the app and in their message.") + "</p>" +
+      '<div class="rr-list">' + list.map(([k, label]) => '<button class="rr" data-rreason="' + k + '" aria-pressed="false">' + esc(S(label)) + "</button>").join("") + "</div>" +
+      '<textarea class="field" id="rr-text" rows="2" maxlength="200" placeholder="' + esc(S("…or write your own reason")) + '"></textarea>' +
+      '<button class="btn block danger-btn" style="margin-top:14px" data-confirmreject="' + o.id + '">' + S("REJECT ORDER") + " <i>✕</i></button>");
   }
   function deliverSheet(o) {
-    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">Delivered ' + esc(o.code) + "?</h3>" +
-      '<p class="hint" style="margin:0 0 12px">Ask the customer for the <b>4-digit code</b> in their app or chat.' + (o.payment === "cash" ? " Collect <b>" + money(o.total) + "</b> cash." : " It's paid: nothing to collect.") + "</p>" +
+    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">' + S("Delivered {code}?", { code: esc(o.code) }) + "</h3>" +
+      '<p class="hint" style="margin:0 0 12px">' + S("Ask the customer for the <b>4-digit code</b> in their app or chat.") + " " + (o.payment === "cash" ? S("Collect <b>{x}</b> cash.", { x: money(o.total) }) : S("It's paid: nothing to collect.")) + "</p>" +
       '<input class="field code-in" id="drop-code" inputmode="numeric" maxlength="4" placeholder="• • • •" autocomplete="one-time-code">' +
-      '<button class="btn block" style="margin-top:14px" data-confirmdrop="' + o.id + '">CONFIRM DELIVERED <i>✓</i></button>' +
-      '<p class="hint">No code? Call the cashier.</p>');
+      '<button class="btn block" style="margin-top:14px" data-confirmdrop="' + o.id + '">' + S("CONFIRM DELIVERED") + " <i>✓</i></button>" +
+      '<p class="hint">' + S("No code? Call the cashier.") + "</p>");
     setTimeout(() => { const i = $("#drop-code"); if (i) i.focus(); }, 250);
   }
   function dishSheet(id) {
@@ -1279,7 +1313,7 @@
       '<button class="btn block" style="margin-top:12px" data-savenew>ADD TO THE MENU <i>＋</i></button><p class="hint">It shows in the app and the bot right away, on top of the website menu.</p>');
   }
   async function editDish(body, msg) {
-    try { edits = await api("/api/staff/menu-edit", body); toast(msg); G.closeSheet(); await G.refreshMenu(); } catch (err) { toast(err.message); }
+    try { edits = await api("/api/staff/menu-edit", body); toast(msg); G.closeSheet(); await G.refreshMenu(); } catch (err) { toast(SE(err.message)); }
     lastSig = ""; paint();
   }
   async function loadTeam() {
@@ -1310,12 +1344,12 @@
     if (d.dmday != null) { dmCollect(); const i = Number(d.dmday); dmDraft.days = dmDraft.days.includes(i) ? dmDraft.days.filter((x) => x !== i) : dmDraft.days.concat(i).sort(); lastSig = ""; paint(); haptic("light"); return; }
     if (t.hasAttribute("data-dmsave")) {
       const D = dmCollect();
-      try { dmData = await api("/api/staff/daily", { save: D }); dmDraft = null; toast(D.on ? "⏰ Saved. It goes out at " + D.time + "." : "Saved. The daily message is off."); haptic("ok"); } catch (err) { toast(err.message); }
+      try { dmData = await api("/api/staff/daily", { save: D }); dmDraft = null; toast(D.on ? "⏰ Saved. It goes out at " + D.time + "." : "Saved. The daily message is off."); haptic("ok"); } catch (err) { toast(SE(err.message)); }
       lastSig = ""; paint(); return;
     }
     if (t.hasAttribute("data-dmtest")) {
       dmCollect();
-      try { dmData = await api("/api/staff/daily", { test: true, draft: { text: dmDraft.text, dish: dmDraft.dish } }); toast("📲 Sent to you in the bot chat. This is what customers get."); haptic("ok"); } catch (err) { toast(err.message); }
+      try { dmData = await api("/api/staff/daily", { test: true, draft: { text: dmDraft.text, dish: dmDraft.dish } }); toast("📲 Sent to you in the bot chat. This is what customers get."); haptic("ok"); } catch (err) { toast(SE(err.message)); }
       lastSig = ""; paint(); return;
     }
     if (d.anntheme) { annCollect(); annDraft.theme = d.anntheme; annDraft.emoji = ""; lastSig = ""; paint(); haptic("light"); return; }
@@ -1334,18 +1368,18 @@
       if (!D.title.trim()) return toast("Write a title first.");
       t.disabled = true;
       try { annData = await api("/api/staff/announcement", { save: annPayload(D) }); annDraft = null; toast("📣 Posted! Customers see it when they open the app."); haptic("ok"); }
-      catch (err) { toast(err.message); }
+      catch (err) { toast(SE(err.message)); }
       t.disabled = false; lastSig = ""; paint(); return;
     }
     if (t.hasAttribute("data-annsend")) {
       return confirmThen("Send this offer to " + annData.reach + " customers as a Telegram message? You can send one a day.", async () => {
-        try { annData = await api("/api/staff/announcement", { broadcast: true }); toast("📨 Sending… you'll get a message when it's done."); haptic("ok"); } catch (err) { toast(err.message); }
+        try { annData = await api("/api/staff/announcement", { broadcast: true }); toast("📨 Sending… you'll get a message when it's done."); haptic("ok"); } catch (err) { toast(SE(err.message)); }
         lastSig = ""; paint();
       });
     }
     if (t.hasAttribute("data-annoff")) {
       return confirmThen("Stop showing this pop-up?", async () => {
-        try { annData = await api("/api/staff/announcement", { save: { on: false } }); toast("Turned off"); } catch (err) { toast(err.message); }
+        try { annData = await api("/api/staff/announcement", { save: { on: false } }); toast("Turned off"); } catch (err) { toast(SE(err.message)); }
         lastSig = ""; paint();
       });
     }
@@ -1353,12 +1387,12 @@
     if (d.attach) {
       return G.pickFile("image/*,application/pdf", false, async (file) => {
         let f;
-        try { f = await G.prepFile(file, 1600, true); } catch (err) { toast(err.message); return; }
-        toast("Sending…");
+        try { f = await G.prepFile(file, 1600, true); } catch (err) { toast(SE(err.message)); return; }
+        toast(S("Sending…"));
         try {
           const r = await api("/api/staff/attach", { id: Number(d.attach), file: f.data }, 60000);
-          actGen++; B = r.board; if (r.v != null) boardV = r.v; haptic("ok"); toast("🧾 Receipt added");
-        } catch (err) { haptic("heavy"); toast(err.message); }
+          actGen++; B = r.board; if (r.v != null) boardV = r.v; haptic("ok"); toast("🧾 " + S("Receipt added"));
+        } catch (err) { haptic("heavy"); toast(SE(err.message)); }
         lastSig = ""; paint();
       });
     }
@@ -1369,7 +1403,7 @@
         if (!o || o.status !== "out_for_delivery" || liveOn()) return;   // (not if the tap failed)
         // on the road without a live location: show how, right where they look
         guideOpen = true; lastSig = ""; paint(); haptic("heavy");
-        toast("📍 Share your live location so the customer can follow you");
+        toast("📍 " + S("Share your live location so the customer can follow you"));
         const c = document.getElementById("gps-card"); if (c) c.scrollIntoView({ behavior: "smooth", block: "start" });
       });
       if (d.act === "reject") { const o = B.orders.find((x) => String(x.id) === String(d.id)); if (o) rejectSheet(o); return; }
@@ -1378,17 +1412,17 @@
     }
     if (d.shop !== undefined) {
       const open = d.shop === "1";
-      const fn = async () => { try { await api("/api/staff/menu", { open }); toast(open ? "Open for orders ✅" : "Closed for orders"); } catch (err) { toast(err.message); } refresh(true); };
-      return open ? fn() : confirmThen("Close the shop? Customers won't be able to order.", fn);
+      const fn = async () => { try { await api("/api/staff/menu", { open }); toast(open ? S("Open for orders") + " ✅" : S("Closed for orders")); } catch (err) { toast(SE(err.message)); } refresh(true); };
+      return open ? fn() : confirmThen(S("Close the shop? Customers won't be able to order."), fn);
     }
     if (d.soldout) {
       t.disabled = true;
-      try { const r = await api("/api/staff/menu", { item: d.soldout, sold_out: d.val === "0" ? false : true }); B.sold_out = r.sold_out; haptic("light"); } catch (err) { toast(err.message); }
+      try { const r = await api("/api/staff/menu", { item: d.soldout, sold_out: d.val === "0" ? false : true }); B.sold_out = r.sold_out; haptic("light"); } catch (err) { toast(SE(err.message)); }
       G.refreshMenu().catch(() => {});
       lastSig = ""; paint(); return;
     }
     if (d.invite) {
-      try { invite = await api("/api/staff/invite", { role: d.invite }); haptic("ok"); } catch (err) { toast(err.message); }
+      try { invite = await api("/api/staff/invite", { role: d.invite }); haptic("ok"); } catch (err) { toast(SE(err.message)); }
       lastSig = ""; paint(); return;
     }
     if (d.share) {
@@ -1398,7 +1432,7 @@
     }
     if (d.remove) {
       return confirmThen("Remove " + (d.name || "this person") + " from the team?", async () => {
-        try { team = await api("/api/staff/remove", { id: Number(d.remove) }); toast("Removed"); } catch (err) { toast(err.message); }
+        try { team = await api("/api/staff/remove", { id: Number(d.remove) }); toast("Removed"); } catch (err) { toast(SE(err.message)); }
         lastSig = ""; paint();
       });
     }
@@ -1413,8 +1447,8 @@
       t.disabled = true; actGen++;
       try {
         B = await api("/api/staff/duty", { on: d.duty === "1" }); actGen++; haptic("ok");
-        toast(B.on_duty ? "🟢 You're on duty" : liveOn() ? "⚪️ Off duty. Stop your live location in the bot chat too." : "⚪️ Off duty");
-      } catch (err) { toast(err.message); }
+        toast(B.on_duty ? "🟢 " + S("You're on duty") : liveOn() ? "⚪️ " + S("Off duty. Stop your live location in the bot chat too.") : "⚪️ " + S("Off duty"));
+      } catch (err) { toast(SE(err.message)); }
       lastSig = ""; paint(); return;
     }
     if (d.deliver) { const o = B.orders.find((x) => String(x.id) === d.deliver); if (o) deliverSheet(o); return; }
@@ -1427,53 +1461,53 @@
     if (d.confirmreject) {
       const own = (($("#rr-text") || {}).value || "").trim();
       const reason = own || (rejectPick ? "rr:" + rejectPick : "");
-      if (!reason) { haptic("heavy"); toast("Pick a reason or write one"); return; }
+      if (!reason) { haptic("heavy"); toast(S("Pick a reason or write one")); return; }
       t.disabled = true;
       busy = true; actGen++;
-      try { const r = await api("/api/staff/action", { id: Number(d.confirmreject), action: "reject", reason }); actGen++; B = r.board; haptic("ok"); G.closeSheet(); toast("Rejected. The customer was told why."); }
-      catch (err) { haptic("heavy"); toast(err.message); t.disabled = false; }
+      try { const r = await api("/api/staff/action", { id: Number(d.confirmreject), action: "reject", reason }); actGen++; B = r.board; haptic("ok"); G.closeSheet(); toast(S("Rejected. The customer was told why.")); }
+      catch (err) { haptic("heavy"); toast(SE(err.message)); t.disabled = false; }
       finally { busy = false; }
       lastSig = ""; paint(); return;
     }
     if (d.confirmdrop) {
       const code = (($("#drop-code") || {}).value || "").trim();
-      if (!/^\d{4}$/.test(code)) { haptic("heavy"); toast("Type the 4 digits"); return; }
+      if (!/^\d{4}$/.test(code)) { haptic("heavy"); toast(S("Type the 4 digits")); return; }
       t.disabled = true;
       busy = true; actGen++;
-      try { const r = await api("/api/staff/action", { id: Number(d.confirmdrop), action: "done", code }); actGen++; B = r.board; haptic("ok"); G.closeSheet(); toast("Delivered ✅"); }
-      catch (err) { haptic("heavy"); toast(err.message); t.disabled = false; }
+      try { const r = await api("/api/staff/action", { id: Number(d.confirmdrop), action: "done", code }); actGen++; B = r.board; haptic("ok"); G.closeSheet(); toast(S("Delivered") + " ✅"); }
+      catch (err) { haptic("heavy"); toast(SE(err.message)); t.disabled = false; }
       finally { busy = false; }
       lastSig = ""; paint(); return;
     }
     if (d.cash) {
-      return confirmThen("Got " + d.amount + " cash from " + d.name + "?", async () => {
+      return confirmThen(S("Got {x} cash from {who}?", { x: d.amount, who: d.name }), async () => {
         t.disabled = true; actGen++;
-        try { const r = await api("/api/staff/cash", { rider: Number(d.cash) }); actGen++; B = r.board; toast("Cash received ✅"); } catch (err) { t.disabled = false; toast(err.message); }
+        try { const r = await api("/api/staff/cash", { rider: Number(d.cash) }); actGen++; B = r.board; toast(S("Cash received") + " ✅"); } catch (err) { t.disabled = false; toast(SE(err.message)); }
         lastSig = ""; paint();
       });
     }
     if (d.block) {
-      return confirmThen("Block " + (d.name || "this customer") + "? They won't be able to order. (Undo in Team.)", async () => {
+      return confirmThen(S("Block {who}? They won't be able to order. (Undo in Team.)", { who: d.name || S("this customer") }), async () => {
         const unlock = lockCard(t);
-        try { team = Object.assign(team || {}, await api("/api/staff/block", { id: Number(d.block), block: true, name: d.name })); toast("Blocked"); } catch (err) { unlock(); toast(err.message); }
+        try { team = Object.assign(team || {}, await api("/api/staff/block", { id: Number(d.block), block: true, name: d.name })); toast(S("Blocked")); } catch (err) { unlock(); toast(SE(err.message)); }
         refresh(true);
       });
     }
     if (d.unblock) {
-      try { team = Object.assign(team || {}, await api("/api/staff/block", { id: Number(d.unblock), block: false })); toast("Unblocked"); } catch (err) { toast(err.message); }
+      try { team = Object.assign(team || {}, await api("/api/staff/block", { id: Number(d.unblock), block: false })); toast("Unblocked"); } catch (err) { toast(SE(err.message)); }
       lastSig = ""; paint(); return;
     }
     if (d.app) {
       const ok = d.ok === "1";
       const go = async () => {
         lockCard(t);
-        try { const r = await api("/api/staff/application", { id: Number(d.app), approve: ok }); team.applications = r.applications; toast(ok ? "Approved: they got a message 🛵" : "Rejected"); team = null; } catch (err) { toast(err.message); }
+        try { const r = await api("/api/staff/application", { id: Number(d.app), approve: ok }); team.applications = r.applications; toast(ok ? "Approved: they got a message 🛵" : "Rejected"); team = null; } catch (err) { toast(SE(err.message)); }
         refresh(true); lastSig = ""; paint();
       };
       return ok ? go() : confirmThen("Reject this rider?", go);
     }
     if (d.days) { reportDays = Number(d.days); lastSig = ""; paint(); return; }
-    if (t.hasAttribute("data-csv")) { try { await api("/api/staff/csv", { days: reportDays }); toast("Sent to your Telegram chat 📄"); } catch (err) { toast(err.message); } return; }
+    if (t.hasAttribute("data-csv")) { try { await api("/api/staff/csv", { days: reportDays }); toast("Sent to your Telegram chat 📄"); } catch (err) { toast(SE(err.message)); } return; }
     if (d.rtoggle) {
       const [g, k] = d.rtoggle.split(".");
       const R = readRules(); R[g][k] = !R[g][k]; shopRules.rules = R;
@@ -1490,7 +1524,7 @@
       shopRules.rules = R; lastSig = ""; paint(); return;
     }
     if (t.hasAttribute("data-saverules")) {
-      try { shopRules = await api("/api/staff/rules", { rules: readRules() }); haptic("ok"); toast("Saved ✅"); G.refreshMenu().catch(() => {}); } catch (err) { haptic("heavy"); toast(err.message); }
+      try { shopRules = await api("/api/staff/rules", { rules: readRules() }); haptic("ok"); toast("Saved ✅"); G.refreshMenu().catch(() => {}); } catch (err) { haptic("heavy"); toast(SE(err.message)); }
       lastSig = ""; paint(); return;
     }
     if (await bClick(t, d)) return;
@@ -1513,7 +1547,7 @@
         toast(r.live ? "Saved ✅ customers see it now" : "🔐 Almost: tap Confirm in your Telegram chat with the bot");
         if (r.live) G.refreshMenu().catch(() => {});
       }
-      catch (err) { haptic("heavy"); toast(err.message); }
+      catch (err) { haptic("heavy"); toast(SE(err.message)); }
       lastSig = ""; paint(); return;
     }
     if (d.salescope) { saleCollect(); saleDraft.scope = d.salescope; lastSig = ""; paint(); return; }
@@ -1522,13 +1556,13 @@
       const sale = { kind: D.kind, value: Number(String(D.value).replace(",", ".")), scope: D.scope, cats: D.cats, items: D.items, from: D.from, to: D.to, title: D.title };
       t.disabled = true;
       try { saleData = await api("/api/staff/sale", { sale }); saleDraft = null; toast(saleData.sale && saleData.sale.live ? "🔥 Discount on: customers see the new prices now" : "✅ Saved: it starts " + niceDay(sale.from)); haptic("ok"); }
-      catch (err) { toast(err.message); t.disabled = false; return; }
+      catch (err) { toast(SE(err.message)); t.disabled = false; return; }
       G.refreshMenu && G.refreshMenu(true);
       lastSig = ""; paint(); return;
     }
     if (t.hasAttribute("data-saleoff")) {
       return confirmThen("End the discount now? Prices go back to normal.", async () => {
-        try { saleData = await api("/api/staff/sale", { off: true }); saleDraft = null; toast("Discount ended"); } catch (err) { toast(err.message); }
+        try { saleData = await api("/api/staff/sale", { off: true }); saleDraft = null; toast("Discount ended"); } catch (err) { toast(SE(err.message)); }
         G.refreshMenu && G.refreshMenu(true);
         lastSig = ""; paint();
       });
@@ -1538,12 +1572,12 @@
       const kindV = v("pr-kind"), days = Number(v("pr-days") || 0);
       const promo = { kind: kindV, value: kindV === "percent" ? Number(v("pr-value")) : cents(v("pr-value") || 0), min_total: cents(v("pr-min") || 0),
         max_uses: Number(v("pr-max") || 0), once_per_customer: true, active: true, until: days ? Date.now() / 1000 + days * 86400 : 0 };
-      try { promoList = (await api("/api/staff/promos", { code: v("pr-code"), promo })).promos; toast("Code added ✅"); annCollect(); annData = null; } catch (err) { toast(err.message); }
+      try { promoList = (await api("/api/staff/promos", { code: v("pr-code"), promo })).promos; toast("Code added ✅"); annCollect(); annData = null; } catch (err) { toast(SE(err.message)); }
       lastSig = ""; paint(); return;
     }
     if (d.delpromo) {
       return confirmThen("Delete code " + d.delpromo + "?", async () => {
-        try { promoList = (await api("/api/staff/promos", { code: d.delpromo, delete: true })).promos; annCollect(); annData = null; } catch (err) { toast(err.message); }
+        try { promoList = (await api("/api/staff/promos", { code: d.delpromo, delete: true })).promos; annCollect(); annData = null; } catch (err) { toast(SE(err.message)); }
         lastSig = ""; paint();
       });
     }
@@ -1551,7 +1585,7 @@
     if (t.hasAttribute("data-adddish")) return addDishSheet();
     if (d.savedish) {
       const vs = document.querySelectorAll("[data-vprice]");
-      if (vs.length) { for (const i of vs) { try { edits = await api("/api/staff/menu-edit", { item: d.savedish, variant: i.dataset.vprice, price: i.value }); } catch (err) { toast(err.message); return; } } return editDish({ item: d.savedish }, "Saved ✅"); }
+      if (vs.length) { for (const i of vs) { try { edits = await api("/api/staff/menu-edit", { item: d.savedish, variant: i.dataset.vprice, price: i.value }); } catch (err) { toast(SE(err.message)); return; } } return editDish({ item: d.savedish }, "Saved ✅"); }
       return editDish({ item: d.savedish, price: ($("#dish-price") || {}).value || "" }, "Saved ✅");
     }
     if (d.hidedish) return confirmThen("Hide this dish from the menu?", () => editDish({ item: d.hidedish, hidden: true }, "Hidden"));
@@ -1573,16 +1607,16 @@
       try {
         if (d.setshop === "me") p = await G.locate();
         else { const fm = G.maps().fleet; p = fm ? { lat: fm.map.getCenter().lat, lon: fm.map.getCenter().lng } : null; }
-      } catch (err) { toast(err.message); return; }
+      } catch (err) { toast(SE(err.message)); return; }
       if (!p) return;
       return confirmThen("Save this as the shop's location?", async () => {
-        try { await api("/api/staff/menu", { shop_location: [p.lat, p.lon] }); toast("Shop location saved 📍"); G.refreshMenu().catch(() => {}); } catch (err) { toast(err.message); }
+        try { await api("/api/staff/menu", { shop_location: [p.lat, p.lon] }); toast("Shop location saved 📍"); G.refreshMenu().catch(() => {}); } catch (err) { toast(SE(err.message)); }
         refresh(true);
       });
     }
     if (t.hasAttribute("data-savephone")) {
       const v = ($("#my-phone") || {}).value || "";
-      try { await api("/api/staff/profile", { phone: v }); toast("Saved ✅"); } catch (err) { toast(err.message); return; }
+      try { await api("/api/staff/profile", { phone: v }); toast(S("Saved") + " ✅"); } catch (err) { toast(SE(err.message)); return; }
       $("#my-phone").blur(); refresh(true);
     }
   });

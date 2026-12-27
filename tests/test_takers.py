@@ -185,3 +185,16 @@ async def test_a_ready_delivery_needs_no_rider_yet(tmp_path):
         await api.ok("/api/staff/action", RIDER, id=o.id, action="take")
         assert (await api.act(RIDER2, o.id, "take")).status_code == 409          # first one wins
         assert (await api.ok("/api/staff/board", RIDER2))["orders"] == []
+
+
+async def test_a_phone_order_carries_the_pin_and_the_place_in_words_to_the_cashier(tmp_path):
+    """The operator pins the map while the caller explains, and writes the place as they say it: a pin alone
+    is refused (the cashier and rider need the words), and with both the cashier's card shows the words and the pin."""
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await crew(h, api)
+        bad = await api.post("/api/staff/order", OPER, **phone_order(address="", lat=7.6761, lon=36.8352, order_key="k-pin1"))
+        assert bad.status_code in (400, 409) and "place" in bad.json()["error"]
+        r = await api.ok("/api/staff/order", OPER, **phone_order(address="Ajip, behind the mosque, blue gate",
+                                                                lat=7.6761, lon=36.8352, order_key="k-pin2"))
+        card = next(x for x in (await api.ok("/api/staff/board", ADMIN))["orders"] if x["id"] == r["order"]["id"])
+        assert "Ajip, behind the mosque, blue gate" in card["address"] and (card["lat"], card["lon"]) == (7.6761, 36.8352)

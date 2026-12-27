@@ -995,6 +995,8 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 pin = valid_point(data.get("lat"), data.get("lon"))
                 if not address and not pin:
                     raise ValueError("Where should it go? Write the address (or pin it on the map).")
+                if not address:   # a pin alone isn't enough: the cashier and the rider need the place in words
+                    raise ValueError("Write the place as the caller tells it (area, landmarks), as well as the pin.")
                 if pin:
                     address = (address or "Pinned on the map") + f" · 📍 https://maps.google.com/?q={pin[0]:.6f},{pin[1]:.6f}"
             name = name or "Phone customer"

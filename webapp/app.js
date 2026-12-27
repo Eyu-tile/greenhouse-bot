@@ -906,7 +906,11 @@
     document.documentElement.lang = lang;
     if (initData) api("/api/lang", { lang }).catch(() => {});
     closeSheet();
-    go(["cart", "track", "history", "chapa", "rider", "build"].includes(view) ? view : "menu");
+    if (view === "staff" && lang !== "en" && !window.GH_STAFF_I18N) {   // the team screens' words, then the screen again
+      const w = document.createElement("script"); w.src = "/app/static/staff_i18n.js?v=" + VER;
+      w.onload = () => { if (view === "staff") go("staff"); }; document.body.appendChild(w);
+    }
+    go(["cart", "track", "history", "chapa", "rider", "build", "staff"].includes(view) ? view : "menu");
   }
 
   // ---------------- render: cart / checkout ----------------
@@ -1037,7 +1041,7 @@
         '<div class="card"><h3>' + T("how_h") + '</h3><div class="seg" style="margin-top:0"><button data-ful="delivery" class="' + (f === "delivery" ? "on" : "") + '">' + T("delivery_opt") + "<small>" +
         (delFee ? money(delFee) : T("free")) + '</small></button><button data-ful="pickup" class="' + (f === "pickup" ? "on" : "") + '">' + T("pickup_opt") + "<small>" + esc(M.restaurant.address || t("at_shop")) + "</small></button></div>" +
         (f === "delivery" ? '<div class="take-where"><b>📍 Where it goes</b><small>Pin it on the map while the caller explains, and write the place as they tell it. The cashier and the rider see both.</small></div>' +
-          pinCard() + '<textarea class="field" id="address" rows="3" style="margin-top:8px" placeholder="The place as the caller tells it: area, street, landmarks (e.g. Ajip, behind the mosque, blue gate)">' + esc(form.address) + "</textarea>" : "") + "</div>";
+          pinCard() + '<textarea class="field" id="address" rows="3" style="margin-top:8px" placeholder="The place as the caller tells it (needed): area, street, landmarks, e.g. Ajip, behind the mosque, blue gate">' + esc(form.address) + "</textarea>" : "") + "</div>";
     }
     const pays = payments();
     if (!pays.some((p) => p.id === form.payment)) form.payment = pays[0] ? pays[0].id : "";
@@ -1059,7 +1063,10 @@
     if (take === "table" && !String(form.table || "").trim()) return fail("Enter the table number.");
     if (take === "phone") {
       if (form.phone.replace(/\D/g, "").length < 9) return fail("Enter the caller's phone number.");
-      if (form.fulfillment === "delivery" && !form.address.trim() && form.lat == null) return fail("Write where it goes, or pin it on the map.");
+      if (form.fulfillment === "delivery" && !form.address.trim()) {   // the pin is a help; the words are a must
+        const box = $("#address"); if (box) box.classList.add("need");
+        return fail(form.lat == null ? "Write where it goes, and pin it on the map if you can." : "Write the place as the caller tells it (area, landmarks). The cashier and the rider need it with the pin.");
+      }
     }
     placing = true; cartBits();
     const body = { kind: take, cart, fulfillment: form.fulfillment, name: form.name || "", phone: form.phone, address: form.address,
@@ -1550,7 +1557,10 @@
   function loadStaff() {
     if (window.GHStaff) return Promise.resolve();
     if (!staffJs) staffJs = new Promise((ok, fail) => {
+      // the team screens' words in Amharic and Afaan Oromo come first (only when one of them is chosen)
+      if (lang !== "en" && !window.GH_STAFF_I18N) { const w = document.createElement("script"); w.src = "/app/static/staff_i18n.js?v=" + VER; w.async = false; document.body.appendChild(w); }
       const js = document.createElement("script");
+      js.async = false;
       js.src = "/app/static/staff.js?v=" + VER;
       js.onload = () => (window.GHStaff ? ok() : fail(new Error("staff")));
       js.onerror = () => { staffJs = null; fail(new Error("staff")); };
@@ -1840,6 +1850,7 @@
   });
   // shared with staff.js
   window.GH = { tg, initData, $, esc, api, fetchBlob, store, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack, showAnnouncement, pickFile,
+    lang: () => lang, langShort: () => I.SHORT[lang], langLabel: () => T("language"),
     mountMap, mark, sweep, fit, locate, kmText, distKm, JIMMA, maps: () => maps,
     setView: (v) => { view = v; },
     refreshMenu: (force) => reloadMenu(force),
