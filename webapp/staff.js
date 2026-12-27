@@ -374,7 +374,8 @@
       '<button class="mini" data-cash="' + r.id + '" data-amount="' + money(r.cash.amount) + '" data-name="' + esc(r.name) + '">Received ✓</button></span></div>').join("") + "</div>";
   }
   function riderPicker(o) {
-    if (o.fulfillment !== "delivery" || !["new", "accepted", "ready", "out_for_delivery"].includes(o.status)) {
+    // riders pick a delivery once it's sent out; only then can the cashier give it to one by name
+    if (o.fulfillment !== "delivery" || o.status !== "out_for_delivery") {
       return o.rider_name ? '<div class="oc-rider">🛵 ' + esc(o.rider_name) + "</div>" : "";
     }
     if (!B.riders || !B.riders.length) return '<div class="oc-rider muted">🛵 No riders yet: ' + (OWNER() ? "invite one in Team" : "ask the owner to add one") + "</div>";

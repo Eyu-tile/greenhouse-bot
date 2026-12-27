@@ -159,27 +159,29 @@ async def test_operator_adds_the_receipt_a_caller_sent(tmp_path):
 
 
 async def test_a_ready_delivery_needs_no_rider_yet(tmp_path):
-    """The cashier marks it ready without a rider (riders only see it once it's sent out), or picks one ahead."""
+    """Ready needs no rider and none is picked ahead: once the cashier sends it out, every rider on duty sees
+    it (even one that had a rider set from before) and the first to tap takes it."""
     async with team_harness(tmp_path) as h, Api(h) as api:
         await setup_team(h, api)
         store = h.app.bot_data["restaurant_bot"].store
         await place_delivery(api)
         o = store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=20)
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready", rider=RIDER["id"])   # (a rider is ignored)
         o = store.get_order(o.id)
         assert o.status == "ready" and o.rider_id is None
         await asyncio.sleep(0.05)
         assert o.code not in h.all_text(RIDER["id"]) and o.code not in h.all_text(RIDER2["id"])
-        # a second order: the cashier picks the rider in the same step (only a rider can be picked)
-        await place_delivery(api)
-        o2 = store.latest_order(CUSTOMER["id"])
-        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=20)
-        bad = await api.act(ADMIN, o2.id, "ready", rider=COOK["id"])
-        assert bad.status_code in (400, 409) and store.get_order(o2.id).status == "accepted"
-        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="ready", rider=RIDER["id"])
-        o2 = store.get_order(o2.id)
-        assert o2.status == "ready" and o2.rider_id == RIDER["id"]
+        for r in (RIDER, RIDER2):
+            assert (await api.ok("/api/staff/board", r))["orders"] == []      # nothing before it's out
+        # a rider left on it from before (an older way of working): going out opens it to everyone anyway
+        store.update_order_if(o.id, ("ready",), rider_id=RIDER2["id"], rider_name="Yonas")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        assert store.get_order(o.id).rider_id is None
         await asyncio.sleep(0.05)
-        assert "is ready" in h.all_text(RIDER["id"])
-        assert (await api.ok("/api/staff/board", RIDER))["orders"] == []   # on their board once it's out
+        for r in (RIDER, RIDER2):
+            assert "who takes it" in h.all_text(r["id"])
+            assert [x["id"] for x in (await api.ok("/api/staff/board", r))["orders"]] == [o.id]
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="take")
+        assert (await api.act(RIDER2, o.id, "take")).status_code == 409          # first one wins
+        assert (await api.ok("/api/staff/board", RIDER2))["orders"] == []

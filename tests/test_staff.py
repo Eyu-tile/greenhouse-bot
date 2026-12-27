@@ -176,12 +176,16 @@ async def test_admin_assigns_and_reassigns_riders(tmp_path):
         o = h.app.bot_data["restaurant_bot"].store.latest_order(CUSTOMER["id"])
         await h.press("15 min", chat_id=ADMIN["id"], user=ADMIN)  # quick accept from the private message
         assert "Accepted · 15 min" in h.last(ADMIN["id"]).text
+        # no rider before it's out; once out and nobody picked it, the cashier may give it to one by name
+        assert (await api.act(ADMIN, o.id, "assign", rider=RIDER2["id"])).status_code == 409
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER2["id"])
         assert "You have a delivery" in h.last(RIDER2["id"]).text
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
         assert "given to another rider" in h.last(RIDER2["id"]).text
         assert (await api.act(ADMIN, o.id, "assign", rider=COOK["id"])).status_code == 409  # not a rider
-        # a rider can't reject, a pickup order can't get a rider
+        # a rider can't reject
         assert (await api.act(RIDER, o.id, "reject")).status_code == 409
 
 
@@ -377,10 +381,12 @@ async def test_the_cashier_works_the_orders_and_only_the_owner_runs_the_rest(tmp
         await setup_team(h, api)
         await place_delivery(api)
         o = h.app.bot_data["restaurant_bot"].store.latest_order(CUSTOMER["id"])
-        # the order work: the board, accept, assign a rider, open or close the shop
+        # the order work: the board, accept, send out, give it to a rider, open or close the shop
         board = await api.ok("/api/staff/board", ADMIN)
         assert any(x["id"] == o.id for x in board["orders"])
         assert (await api.act(ADMIN, o.id, "accept", eta=15)).status_code == 200
+        assert (await api.act(ADMIN, o.id, "ready")).status_code == 200
+        assert (await api.act(ADMIN, o.id, "out")).status_code == 200
         assert (await api.act(ADMIN, o.id, "assign", rider=RIDER["id"])).status_code == 200
         await api.ok("/api/staff/menu", ADMIN, open=False)
         await api.ok("/api/staff/menu", ADMIN, open=True)
@@ -410,9 +416,9 @@ async def test_delivered_closes_the_order_for_everyone_and_shows_in_the_day_shee
         store = h.app.bot_data["restaurant_bot"].store
         o = store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=25)
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
         await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="take")
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         for who in (ADMIN, OWNER):
             assert f"{o.code}</b> delivered by Dawit T." in h.all_text(who["id"]) and "cash" in h.last(who["id"]).text

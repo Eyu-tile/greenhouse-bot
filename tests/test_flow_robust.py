@@ -85,16 +85,14 @@ async def test_wrong_codes_lock_the_handover(tmp_path):
         assert bot_of(h).store.get_order(o.id).status == db.DELIVERED
 
 
-async def test_reject_after_accept_tells_kitchen_and_rider(tmp_path):
+async def test_reject_after_accept_tells_kitchen(tmp_path):
     async with team_harness(tmp_path) as h, Api(h) as api:
         await setup_team(h, api)
         await place_delivery(api)
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])   # chosen ahead
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="reject")
         assert o.code in h.last(COOK["id"]).text and "top" in h.last(COOK["id"]).text.lower()
-        assert o.code in h.last(RIDER["id"]).text
 
 
 async def test_removing_a_rider(tmp_path):
@@ -110,13 +108,7 @@ async def test_removing_a_rider(tmp_path):
         r = await api.post("/api/staff/remove", OWNER, id=RIDER["id"])
         assert r.status_code == 409 and "cash" in r.json()["error"]
         await api.ok("/api/staff/cash", ADMIN, rider=RIDER["id"])
-        # a job the cashier gave them that hasn't left the shop goes back to nobody (the cashier sends it out)
-        await place_delivery(api)
-        o2 = bot.store.latest_order(CUSTOMER["id"])
-        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=15)
-        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="assign", rider=RIDER["id"])
         await api.ok("/api/staff/remove", OWNER, id=RIDER["id"])
-        assert bot.store.get_order(o2.id).rider_id is None
         assert (await api.post("/api/staff/board", RIDER)).status_code == 403
 
 

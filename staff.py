@@ -57,7 +57,8 @@ ACTIONS = {
     "pass": ({db.NEW}, None, CHECKERS),   # a customer's cash order is real: the operator passes it to the cashier
     "reject": ({db.NEW, db.ACCEPTED}, db.REJECTED, CHECKERS),   # an operator only for a bad receipt
     "ready": ({db.ACCEPTED}, db.READY, (*MANAGERS, KITCHEN)),
-    "assign": ({db.NEW, db.ACCEPTED, db.READY, db.OUT_FOR_DELIVERY}, None, MANAGERS),
+    # once it's out and nobody picked it up, the cashier may give it to a rider by name (or free it again)
+    "assign": ({db.OUT_FOR_DELIVERY}, None, MANAGERS),
     # the cashier sends a delivery out; riders see it from then on and one picks it up
     "out": ({db.READY}, db.OUT_FOR_DELIVERY, MANAGERS),
     "take": ({db.OUT_FOR_DELIVERY}, None, (RIDER,)),
@@ -431,13 +432,10 @@ class StaffMixin:
             fields["reject_reason"] = clean_reject_reason(reason)
         elif action == "ready":
             fields["ready_at"] = now
-            if o.is_delivery and not o.rider_id and rider_id is not None:   # ready, and who takes it
-                member = self.store.staff_member(rider_id)
-                if not member or member["role"] != RIDER:
-                    raise ActionError("That person isn't a rider.")
-                fields.update(rider_id=rider_id, rider_name=member["name"] or "Rider")
         elif action == "out":
             fields["out_at"] = now
+            if o.rider_id:   # (one set earlier) out means open: every rider on duty sees it and one picks it
+                fields.update(rider_id=None, rider_name="")
         elif action == "done":
             fields["done_at"] = now
             if role in MANAGERS and o.is_delivery:   # the manager finished it themselves: nothing to confirm
@@ -652,9 +650,7 @@ class StaffMixin:
                                         f"{self._brief(o, kitchen=True)}", self.staff_app_button("🍳 Open kitchen tickets"),
                                         skip=me), "kitchen ticket")
         elif action == "ready" and o.is_delivery:
-            if o.rider_id:   # chosen ahead: a heads-up (it's theirs once the cashier sends it out)
-                await self.dm(ctx, [o.rider_id], f"✅ <b>{o.code} is ready</b>: the cashier sends it out to you.\n"
-                              f"{self._brief(o)}", jobs, skip=me)
+            pass   # the cashier sends it out; the riders hear of it then
         elif action == "ready" and o.is_dinein:
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🍽 <b>{o.code}</b> for table {escape(o.table_no)} "
                           "is ready to serve.", skip=me)
@@ -662,11 +658,7 @@ class StaffMixin:
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🍔 <b>{o.code}</b> is ready for pickup.", skip=me)
         if action == "done":
             await self._quietly(self._tell_done(ctx, o, actor, me), "delivered note")
-        if action == "out" and o.rider_id:
-            await self.dm(ctx, [o.rider_id], f"🛵 <b>{o.code} is yours</b>: pick it up at the counter.\n{self._brief(o)}",
-                          jobs, skip=me)
-            await self._ask_live_location(ctx, o, jobs)
-        elif action == "out":
+        if action == "out":   # open to every rider on duty: the first to tap takes it
             await self._quietly(self.offer_job(ctx, o, "🛵 <b>Out for delivery: who takes it?</b>", skip=me), "job offer")
         elif action == "take":
             await self.dm(ctx, self.ids_with_role(*MANAGERS), f"🛵 {escape(o.rider_name)} took <b>{o.code}</b>.",

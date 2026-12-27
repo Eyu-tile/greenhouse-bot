@@ -279,18 +279,17 @@ async def test_report_and_csv_with_cancelled_rejected_and_scheduled(tmp_path):
 
 
 # ---- the team hears about a rejection ------------------------------------------------------
-async def test_rider_and_kitchen_are_told_when_an_accepted_order_is_rejected(tmp_path):
+async def test_kitchen_is_told_when_an_accepted_order_is_rejected(tmp_path):
     async with team_harness(tmp_path) as h, SafeApi(h) as api:
         await setup_team(h, api)
         await api.ok("/api/order", CUSTOMER, **DELIVERY)
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
-        n_rider, n_cook = len(h.fake.texts(RIDER["id"])), len(h.fake.texts(COOK["id"]))
+        # no rider before it goes out: the riders pick it once the cashier sends it out
+        assert (await api.post("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])).status_code == 409
+        n_cook = len(h.fake.texts(COOK["id"]))
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="reject")
-        told_rider = any(o.code in t for t in h.fake.texts(RIDER["id"])[n_rider:])
-        told_cook = any(o.code in t for t in h.fake.texts(COOK["id"])[n_cook:])
-        assert told_rider and told_cook, {"rider told": told_rider, "kitchen told": told_cook}
+        assert any(o.code in t for t in h.fake.texts(COOK["id"])[n_cook:])
 
 
 async def test_customer_cannot_cancel_after_accept(tmp_path):

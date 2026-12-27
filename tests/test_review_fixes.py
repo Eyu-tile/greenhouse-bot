@@ -56,9 +56,9 @@ async def test_rejected_job_leaves_the_riders_list(tmp_path):
         await place_delivery(api)
         o = store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=20)
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="take")
         assert o.id in [x["id"] for x in (await api.ok("/api/staff/board", RIDER))["orders"]]
         store.update_order(o.id, status=db.CANCELLED)
         assert o.id not in [x["id"] for x in (await api.ok("/api/staff/board", RIDER))["orders"]]

@@ -356,15 +356,17 @@ async def test_code_near_message_and_cash_handover(tmp_path):
         assert settled["settled"]["amount"] == o.total and "handed over" in h.last(RIDER["id"]).text
         assert (await api.post("/api/staff/cash", ADMIN, rider=RIDER["id"])).status_code == 409
         assert (await api.ok("/api/staff/board", RIDER))["cash"]["amount"] == 0
-        # ready no longer needs a rider; the cashier may still pick one ahead, and it goes to them when sent out
+        # ready needs no rider and none can be picked ahead: once sent out, a rider on duty takes it
         await place_delivery(api)
         o2 = bot.store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=15)
         await api.ok("/api/staff/action", ADMIN, id=o2.id, action="ready")
         assert bot.store.get_order(o2.id).rider_id is None
-        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="assign", rider=RIDER["id"])
+        assert (await api.act(ADMIN, o2.id, "assign", rider=RIDER["id"])).status_code == 409
         await api.ok("/api/staff/action", ADMIN, id=o2.id, action="out")
-        assert "is yours" in h.all_text(RIDER["id"])
+        assert "who takes it" in h.all_text(RIDER["id"])
+        await api.ok("/api/staff/action", RIDER, id=o2.id, action="take")
+        assert bot.store.get_order(o2.id).rider_id == RIDER["id"]
         # the cashier can't mark a rider's delivery delivered: the rider does, with the code ...
         r = await api.act(ADMIN, o2.id, "done")
         assert r.status_code == 409 and "Only the rider" in r.json()["error"]

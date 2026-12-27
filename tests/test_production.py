@@ -49,11 +49,12 @@ async def test_a_rider_sees_only_their_own_board(tmp_path):
         await place_delivery(api)
         o = {"id": bot_of(h).store.latest_order(CUSTOMER["id"]).id}
         await api.ok("/api/staff/action", ADMIN, id=o["id"], action="accept", eta=15)
-        await api.ok("/api/staff/action", ADMIN, id=o["id"], action="assign", rider=RIDER["id"])
-        # chosen ahead, but still in the kitchen: nothing on the rider's board yet
+        # still in the kitchen: nothing on the rider's board yet
         assert (await api.ok("/api/staff/board", RIDER))["orders"] == []
         await api.ok("/api/staff/action", ADMIN, id=o["id"], action="ready")
+        assert (await api.ok("/api/staff/board", RIDER))["orders"] == []
         await api.ok("/api/staff/action", ADMIN, id=o["id"], action="out")
+        await api.ok("/api/staff/action", RIDER, id=o["id"], action="take")
         mine = await api.ok("/api/staff/board", RIDER)
         assert [x["id"] for x in mine["orders"]] == [o["id"]] and mine["orders"][0]["phone"]
         from tests.test_staff import RIDER2
