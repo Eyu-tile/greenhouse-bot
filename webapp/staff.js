@@ -902,7 +902,7 @@
     const num = (id, v, unit, step) => '<label class="num"><input class="field" id="' + id + '" inputmode="decimal" value="' + esc(v == null ? "" : String(v)) + '"' + dis + (step ? ' step="' + step + '"' : "") + "><small>" + unit + "</small></label>";
     const tog = (id, on) => '<button class="toggle' + (on ? " on" : "") + '" data-rtoggle="' + id + '" aria-pressed="' + !!on + '" aria-label="' + esc(id) + '"' + dis + "><i></i></button>";
     const d = R.delivery, h = R.hours;
-    return annCard() + dailyCard() + '<div class="sub-h">SHOP RULES</div>' + (owner ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
+    return annCard() + saleCard(owner) + dailyCard() + '<div class="sub-h">SHOP RULES</div>' + (owner ? "" : '<div class="closed">Only the owner can change these. You can see them.</div>') +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Opening hours</h3><div class="hint">' + (h.enabled ? "The shop opens and closes by itself." : "Off: only the OPEN / CLOSED switch decides.") + "</div></div>" + tog("hours.enabled", h.enabled) + "</div>" +
         '<div class="grid2"><label>Opens<input class="field" type="time" id="hours.open" value="' + esc(h.open) + '"' + dis + "></label><label>Closes<input class=\"field\" type=\"time\" id=\"hours.close\" value=\"" + esc(h.close) + '"' + dis + "></label></div>" +
         '<div class="hint" style="margin-top:10px">Closed on</div><div class="inv-row">' + DAYS.map((n, i) => '<button class="chip' + (h.closed_days.includes(i) ? " on" : "") + '" data-day="' + i + '"' + dis + ">" + n + "</button>").join("") + "</div></div>" +
@@ -919,7 +919,7 @@
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Loyalty reward</h3><div class="hint">After every N delivered orders, the next one is cheaper.</div></div>' + tog("loyalty.enabled", R.loyalty.enabled) + "</div>" +
         '<div class="grid2" style="margin-top:10px"><label>Every' + num("loyalty.every", R.loyalty.every, "orders") + "</label><label>Reward" + num("loyalty.reward", birr(R.loyalty.reward), "birr off") + "</label></div></div>" +
       (owner ? '<div style="margin:0 16px"><button class="btn block" data-saverules>SAVE SHOP RULES <i>✓</i></button></div>' : "") +
-      saleCard(owner) + promosCard(owner) + builderCard() + paymentsCard() + '<div style="height:40px"></div>';
+      promosCard(owner) + builderCard() + paymentsCard() + '<div style="height:40px"></div>';
   }
   // the owner: what each take-away item is packed in, and what the customer pays for it
   const PACK_LABEL = { box: "📦 Box", foil: "🧻 Foil", none: "— None" };
@@ -1005,6 +1005,7 @@
     const opt = (v, label, cur) => '<option value="' + esc(v) + '"' + (v === cur ? " selected" : "") + ">" + esc(label) + "</option>";
     return '<div class="card ann-edit"><h3>📣 Pop-up in the app</h3>' +
       '<p class="hint" style="margin:0 0 10px">Customers see it in the middle of the screen every time they open the app. Great for holiday offers, a new dish or news.</p>' +
+      '<div class="ann-note">💡 A pop-up is only a message: it doesn\'t change any price. To make dishes cheaper (old price crossed out on the menu), use <b>Menu discount</b> just below.</div>' +
       (live ? '<div class="ann-live"><b>🟢 Showing now:</b> ' + esc(live.emoji + " " + live.title) + (live.until ? " · until " + esc(new Date(live.until * 1000).toLocaleDateString()) : "") +
         '<div class="row-gap"><button class="mini" data-annpreview="live">👁 See it</button><button class="mini danger" data-annoff>Turn off</button></div>' + annSend(live) + "</div>" : a.on && a.starts && a.starts * 1000 > Date.now() ? '<div class="ann-live"><b>🕒 Starts ' + esc(new Date(a.starts * 1000).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })) + ":</b> " + esc((a.emoji || "") + " " + a.title) +
         (a.until ? " · until " + esc(new Date((a.until - 1) * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" })) : "") + '<div class="row-gap"><button class="mini danger" data-annoff>Cancel it</button></div></div>' :

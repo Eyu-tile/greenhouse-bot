@@ -802,3 +802,4 @@ s.was { color: var(--muted, #7a8a80); font-weight: 600; font-size: .72em; margin
 .oc-act { flex-wrap: wrap; }
 .oc-act > .rider-done, .oc-act > .kwait { flex: 1 1 100%; margin-bottom: 6px; }
 .oc-act > .rider-done + .btn { flex: 1 1 100%; }
+.ann-note { margin: 0 0 12px; padding: 9px 12px; border-radius: 12px; background: #FFF6DD; color: #5A4300; font-size: 13px; line-height: 1.4; }
