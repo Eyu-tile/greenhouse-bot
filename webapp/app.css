@@ -73,7 +73,8 @@ img { display: block; }
 .slide .kicker { font-size: 11px; letter-spacing: 3px; color: var(--muted); text-transform: uppercase; }
 .slide .name { margin-top: 8px; font-size: 30px; line-height: .92; color: var(--ink); max-width: 60%; }
 .slide .from { margin-top: 12px; font-size: 11px; color: var(--muted); letter-spacing: 1px; }
-.slide .price { font-size: 26px; }
+/* above the dish photo, with a soft light glow so it reads where the photo reaches under it (narrow phones) */
+.slide .price { font-size: 26px; position: relative; z-index: 1; width: max-content; text-shadow: 0 0 2px #F4F6F2, 0 0 6px #F4F6F2, 0 0 12px #F4F6F2, 0 0 18px rgba(244,246,242,.9); }
 .slide .glow { position: absolute; right: -20px; top: 40px; width: 240px; height: 240px; border-radius: 50%; filter: blur(46px); background: radial-gradient(circle, #3FBF7A 0%, #1E7A4C 45%, rgba(30,122,76,0) 70%); opacity: .45; }
 .slide .dish { position: absolute; right: -14px; top: 54px; width: 230px; height: 190px; object-fit: contain; filter: drop-shadow(0 22px 18px rgba(16,41,30,.35)); }
 .slide .add { position: absolute; left: 20px; bottom: 20px; }
@@ -790,7 +791,8 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .take-where small { display: block; color: var(--muted); font-size: 12px; line-height: 1.35; margin-top: 2px; }
 /* a menu discount: the old price struck through beside the new one, a tag on the dish, a strip on top */
 s.was { color: var(--muted, #7a8a80); font-weight: 600; font-size: .72em; margin-right: 5px; text-decoration-thickness: 2px; }
-.hero s.was { color: rgba(255,255,255,.7); }
+/* on the big card the old price goes on its own line above, so the new price stays clear of the dish photo */
+.hero s.was { display: block; width: max-content; color: var(--muted, #7a8a80); font-size: 14px; margin: 2px 0 0; }
 .tile .badge.sale { left: auto; right: 8px; top: 8px; background: var(--green-2); font-size: 12px; box-shadow: 0 6px 12px -6px rgba(30,122,76,.9); }
 .tile .badge.sale ~ .qtyb { top: 46px; }   /* in the cart: the count under the discount */
 .sale-strip { margin: 10px 16px 0; padding: 10px 14px; border-radius: 14px; background: linear-gradient(90deg, var(--deep), var(--green)); color: #fff; font-size: 13.5px; line-height: 1.35; box-shadow: 0 8px 18px -10px rgba(30,122,76,.8); }
