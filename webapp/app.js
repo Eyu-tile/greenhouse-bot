@@ -500,7 +500,7 @@
   function tile(i) {
     const q = itemQty(i.id);
     const badge = i.sold_out ? '<span class="badge out">' + T("sold_out") + "</span>" : i.best_seller ? '<span class="badge">' + T("best") + "</span>" : i.chef_special ? '<span class="badge chef">' + T("chef") + "</span>" : "";
-    return '<div class="tile' + (i.sold_out ? " soldout" : "") + '" data-item="' + esc(i.id) + '">' + badge + (i.sold_out ? "" : offTag(i)) + (q ? '<span class="qtyb">' + q + "</span>" : "") +
+    return '<div class="tile' + (i.sold_out ? " soldout" : "") + '" data-item="' + esc(i.id) + '">' + (i.sold_out ? "" : offTag(i)) + badge + (q ? '<span class="qtyb">' + q + "</span>" : "") +
       '<div class="pic"><div class="g"></div>' + img(i) + '</div><div class="nm">' + esc(i.name) + '</div><div class="row"><div>' +
       (i.variants.length ? "<small>" + T("from") + "</small>" : "") + '<div class="price">' + priceHtml(i) + '</div></div><button class="plus" data-quick="' +
       esc(i.id) + '" aria-label="' + T("add_aria", { name: i.name }) + '">+</button></div></div>';
