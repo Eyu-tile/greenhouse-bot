@@ -168,6 +168,8 @@ LATER_COLUMNS = (("orders", "rating", "INTEGER"), ("orders", "phone", "TEXT DEFA
                  ("orders", "table_no", "TEXT DEFAULT ''"),       # dine-in: the table
                  ("orders", "receipt_ok_by", "TEXT DEFAULT ''"),  # who checked the payment receipt
                  ("orders", "receipt_ok_at", "REAL"),             # and when (the cashier's wait starts there)
+                 ("orders", "confirmed_by", "TEXT DEFAULT ''"),   # the cashier who confirmed the rider's delivery
+                 ("orders", "confirmed_at", "REAL"),
                  ("receipts", "fp", "TEXT DEFAULT ''"),           # a tiny thumbnail, to spot the same screenshot twice
                  ("staff", "phone", "TEXT DEFAULT ''"),
                  ("staff", "on_duty", "INTEGER DEFAULT 1"),
@@ -206,7 +208,7 @@ ORDER_FIELDS = {"status", "eta_min", "kitchen_msg_id", "paid", "rating", "rating
                 "receipt_file", "accepted_at", "ready_at", "out_at", "done_at", "lat", "lon", "alarms", "drop_code",
                 "discount", "promo", "scheduled_for", "rider_rating", "cash_handover", "payment", "items", "pack",
                 "code_fails", "feedback", "reject_reason", "receipt_check", "receipt_ok_by", "receipt_ok_at",
-                "source", "taken_by", "taken_by_name", "table_no"}
+                "source", "taken_by", "taken_by_name", "table_no", "confirmed_by", "confirmed_at"}
 
 
 def _check(fields, allowed, what: str) -> None:
@@ -341,6 +343,8 @@ class Order:
     table_no: str = ""
     receipt_ok_by: str = ""    # the team member who checked the transfer receipt
     receipt_ok_at: float | None = None
+    confirmed_by: str = ""     # a delivery: the cashier who confirmed it after the rider marked it delivered
+    confirmed_at: float | None = None
 
     @property
     def is_delivery(self) -> bool:
@@ -850,6 +854,7 @@ class Store:
             source=row["source"] or "", taken_by=row["taken_by"], taken_by_name=row["taken_by_name"] or "",
             table_no=row["table_no"] or "", receipt_ok_by=row["receipt_ok_by"] or "",
             receipt_ok_at=row["receipt_ok_at"],
+            confirmed_by=row["confirmed_by"] or "", confirmed_at=row["confirmed_at"],
         )
 
     def board_orders(self, since: float) -> list[Order]:

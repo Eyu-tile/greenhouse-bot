@@ -131,27 +131,33 @@ async def test_one_order_through_the_whole_team(tmp_path):
         ticket = (await api.ok("/api/staff/board", COOK))["orders"][0]
         assert ticket["notes"] == "extra hot" and "phone" not in ticket and "total" not in ticket
 
-        # 3. both riders hear about it; the first to tap gets it
-        assert "Delivery coming up" in h.all_text(RIDER["id"]) and "Delivery coming up" in h.all_text(RIDER2["id"])
+        # 3. still in the kitchen: the riders hear nothing yet, and their boards are empty
+        assert o.code not in h.all_text(RIDER["id"]) and o.code not in h.all_text(RIDER2["id"])
+        assert (await api.ok("/api/staff/board", RIDER))["orders"] == []
+        await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
+        assert o.code not in h.all_text(RIDER["id"])
+        assert (await api.act(RIDER, o.id, "take")).status_code == 409   # at the counter, not out yet
+        assert (await api.act(RIDER, o.id, "out")).status_code == 409    # only the cashier sends it out
+
+        # 4. the cashier sends it out: both riders on duty hear about it and see it; the first to tap gets it
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        assert "who takes it" in h.all_text(RIDER["id"]) and "who takes it" in h.all_text(RIDER2["id"])
+        assert [x["id"] for x in (await api.ok("/api/staff/board", RIDER2))["orders"]] == [o.id]
         await h.press("Take this delivery", chat_id=RIDER["id"], user=RIDER)
-        assert "It's yours" in h.last(RIDER["id"]).text
         await h.press("Take this delivery", chat_id=RIDER2["id"], user=RIDER2)
         alert = [p for a, p in h.fake.calls if a == "answerCallbackQuery"][-1]
         assert "Too late, Dawit T. took" in alert["text"]
         assert "Dawit T. took" in h.all_text(ADMIN["id"])
-        assert (await api.ok("/api/staff/board", RIDER2))["orders"] == []  # not offered to the other rider
+        assert (await api.ok("/api/staff/board", RIDER2))["orders"] == []  # gone from the other rider
+        assert (await api.act(RIDER2, o.id, "done", code=o.drop_code)).status_code == 409
 
-        # 4. kitchen: ready -> the rider is told to come
-        await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
-        assert "is ready" in h.last(RIDER["id"]).text
-        # the other rider can't deliver it
-        assert (await api.act(RIDER2, o.id, "out")).status_code == 409
-
-        # 5. rider: picked up -> the customer gets the rider's name and number
-        await api.ok("/api/staff/action", RIDER, id=o.id, action="out")
-        assert "Your rider <b>Dawit T.</b> is on the way!" in h.all_text() and "0911222333" in h.all_text()
+        # 5. picked up -> the customer gets the rider's name and number
+        assert "Dawit T." in h.all_text() and "0911222333" in h.all_text()
         mine = await api.ok("/api/my-orders", CUSTOMER)
         assert mine["orders"][0]["status"] == "out_for_delivery" and mine["orders"][0]["rider_phone"] == "0911222333"
+        # the cashier can't mark it delivered for the rider
+        r = await api.act(ADMIN, o.id, "done")
+        assert r.status_code == 409 and "Only the rider" in r.json()["error"]
 
         # 6. delivered: the rider's cash for the day adds up, the staff group log followed along
         res = await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
@@ -406,13 +412,23 @@ async def test_delivered_closes_the_order_for_everyone_and_shows_in_the_day_shee
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=25)
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
         await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
-        await api.ok("/api/staff/action", RIDER, id=o.id, action="out")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         for who in (ADMIN, OWNER):
             assert f"{o.code}</b> delivered by Dawit T." in h.all_text(who["id"]) and "cash" in h.last(who["id"]).text
-        for who in (ADMIN, OWNER, RIDER, COOK):
+        for who in (ADMIN, OWNER, COOK):
             b = await api.ok("/api/staff/board", who)
             assert next(x for x in b["orders"] if x["id"] == o.id)["status"] == "delivered"
+        # the rider's board holds only what's out: the delivered job moves to their History
+        assert o.id not in [x["id"] for x in (await api.ok("/api/staff/board", RIDER))["orders"]]
+        # the cashier's card says the rider delivered it and waits for a confirm; it is confirmed once
+        card = next(x for x in (await api.ok("/api/staff/board", ADMIN))["orders"] if x["id"] == o.id)
+        assert card["confirmed_by"] == "" and card["rider_name"] == "Dawit T."
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="confirm")
+        card = next(x for x in (await api.ok("/api/staff/board", OWNER))["orders"] if x["id"] == o.id)
+        assert card["confirmed_by"]
+        assert (await api.act(OWNER, o.id, "confirm")).status_code == 409
+        assert (await api.act(RIDER, o.id, "confirm")).status_code == 409   # riders don't confirm
         assert (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]["status"] == "delivered"
 
         # the rider's History: today's delivery and the cash still to hand in

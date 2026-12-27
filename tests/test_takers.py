@@ -6,7 +6,7 @@ import asyncio
 
 from tests import receipt_pics as pics
 from tests.test_flow import CUSTOMER
-from tests.test_staff import ADMIN, COOK, OWNER, RIDER, Api, join, place_delivery, setup_team, team_harness
+from tests.test_staff import ADMIN, COOK, OWNER, RIDER, RIDER2, Api, join, place_delivery, setup_team, team_harness
 
 OPER = {"id": 5011, "is_bot": False, "first_name": "Hana"}
 WAIT = {"id": 5012, "is_bot": False, "first_name": "Lidya"}
@@ -158,20 +158,28 @@ async def test_operator_adds_the_receipt_a_caller_sent(tmp_path):
         assert (await api.post("/api/staff/attach", WAIT, id=o.id, file=JPEG)).status_code == 403
 
 
-async def test_a_ready_delivery_needs_a_rider(tmp_path):
+async def test_a_ready_delivery_needs_no_rider_yet(tmp_path):
+    """The cashier marks it ready without a rider (riders only see it once it's sent out), or picks one ahead."""
     async with team_harness(tmp_path) as h, Api(h) as api:
         await setup_team(h, api)
         store = h.app.bot_data["restaurant_bot"].store
         await place_delivery(api)
         o = store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=20)
-        r = await api.act(ADMIN, o.id, "ready")
-        assert r.status_code == 409 and r.json()["need_rider"] is True
-        assert store.get_order(o.id).status == "accepted"
-        bad = await api.act(ADMIN, o.id, "ready", rider=COOK["id"])
-        assert bad.status_code in (400, 409) and store.get_order(o.id).status == "accepted"
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready", rider=RIDER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")
         o = store.get_order(o.id)
-        assert o.status == "ready" and o.rider_id == RIDER["id"]
+        assert o.status == "ready" and o.rider_id is None
+        await asyncio.sleep(0.05)
+        assert o.code not in h.all_text(RIDER["id"]) and o.code not in h.all_text(RIDER2["id"])
+        # a second order: the cashier picks the rider in the same step (only a rider can be picked)
+        await place_delivery(api)
+        o2 = store.latest_order(CUSTOMER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=20)
+        bad = await api.act(ADMIN, o2.id, "ready", rider=COOK["id"])
+        assert bad.status_code in (400, 409) and store.get_order(o2.id).status == "accepted"
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="ready", rider=RIDER["id"])
+        o2 = store.get_order(o2.id)
+        assert o2.status == "ready" and o2.rider_id == RIDER["id"]
         await asyncio.sleep(0.05)
         assert "is ready" in h.all_text(RIDER["id"])
+        assert (await api.ok("/api/staff/board", RIDER))["orders"] == []   # on their board once it's out

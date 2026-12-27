@@ -327,6 +327,25 @@ class OpsMixin:
     def promos(self) -> dict:
         return self._json_setting("promos", {})
 
+    @property
+    def sale(self) -> dict:
+        """The owner's discount on the menu (dates, % or birr off, which dishes); {} when there's none."""
+        return self._json_setting("sale", {})
+
+    def sale_info(self, staff: bool = False) -> dict | None:
+        """The discount for the screens: customers see it only while it's on; the owner sees it before too."""
+        s = self.sale
+        w = R.sale_window(s, self.cfg.tz_offset_hours)
+        if not w:
+            return None
+        now = time.time()
+        if now >= w[1] or (now < w[0] and not staff):
+            return None
+        out = {"kind": s["kind"], "value": s["value"], "scope": s["scope"], "cats": s["cats"], "items": s["items"],
+               "from": s["from"], "to": s["to"], "title": s.get("title", ""), "until": w[1], "starts": w[0],
+               "live": w[0] <= now < w[1]}
+        return out
+
     # ---- the pop-up announcement in the app (holiday offers, new dishes, news) ----
     @property
     def announcement(self) -> dict:
@@ -362,6 +381,16 @@ class OpsMixin:
             days = max(0, min(60, int(data.get("days") or 0)))
         except (TypeError, ValueError):
             days = 0
+        starts, until = None, None
+        if data.get("from") or data.get("to"):   # chosen days: from the first day's morning to the last day's night
+            w = R.sale_window({"on": True, "from": data.get("from"), "to": data.get("to")}, self.cfg.tz_offset_hours)
+            if not w or w[1] <= w[0]:
+                raise ValueError("Choose the first and the last day (the last on or after the first).")
+            if w[1] <= time.time():
+                raise ValueError("Those days are over already.")
+            if (w[1] - w[0]) / 86400 > 92:
+                raise ValueError("A pop-up shows for 92 days at most.")
+            starts, until = w
         image = data.get("image")
         if image == "keep":
             image = self.store.get_setting("announcement_image", "")
@@ -376,14 +405,16 @@ class OpsMixin:
         now = time.time()
         ann = {"id": int(now * 1000), "on": bool(data.get("on", True)), "theme": theme, "emoji": emoji,
                "title": title, "text": text, "code": code, "action": action,
-               "until": now + days * 86400 if days else None, "image": bool(image), "by": by, "at": now}
+               "until": until or (now + days * 86400 if days else None), "starts": starts,
+               "image": bool(image), "by": by, "at": now}
         self._save_json("announcement", ann)
         log.info("announcement %s by %s", "posted" if ann["on"] else "saved (off)", by)
         return ann
 
     def public_announcement(self) -> dict | None:
         a = self.announcement
-        if not a or not a.get("on") or (a.get("until") and time.time() > a["until"]):
+        if not a or not a.get("on") or (a.get("until") and time.time() > a["until"]) \
+                or (a.get("starts") and time.time() < a["starts"]):
             return None
         promo = self.promos.get(a.get("code") or "")
         offer = ""
@@ -1277,13 +1308,20 @@ class OpsMixin:
                               else self.ids_with_role(*MANAGERS),
                               f"‼️ <b>{o.code}</b> has waited {int(waited)} min. The customer was told to call "
                               f"if they're in a hurry. Please answer it.")
-        if o.status == db.READY and o.is_delivery and not o.rider_id and o.ready_at \
-                and (now - o.ready_at) / 60 >= a["norider_min"] and "norider" not in flags:
+        # a delivery waits at the counter: ready but not sent out, or sent out and no rider picked it up
+        if o.status == db.READY and o.is_delivery and o.ready_at \
+                and (now - o.ready_at) / 60 >= a["norider_min"] and "notout" not in flags:
+            o = self._mark(o, "notout")
+            await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                          f"🛵❗ <b>{o.code}</b> has been ready for {int((now - o.ready_at) / 60)} min. "
+                          "Send it out for delivery so a rider can pick it up.", self.staff_app_button("📋 Send it out"))
+        if o.status == db.OUT_FOR_DELIVERY and o.is_delivery and not o.rider_id and o.out_at \
+                and (now - o.out_at) / 60 >= a["norider_min"] and "norider" not in flags:
             o = self._mark(o, "norider")
             await self.dm(ctx, self.ids_with_role(*MANAGERS),
-                          f"🛵❗ <b>{o.code}</b> has been ready for {int((now - o.ready_at) / 60)} min and no rider "
-                          f"has taken it. {len(self.riders_on_duty())} rider(s) on duty. Assign one in the app.",
-                          self.staff_app_button("📋 Assign a rider"))
+                          f"🛵❗ <b>{o.code}</b> went out {int((now - o.out_at) / 60)} min ago and no rider "
+                          f"has picked it up. {len(self.riders_on_duty())} rider(s) on duty. Choose one in the app.",
+                          self.staff_app_button("📋 Choose a rider"))
         cook_at = self.cook_at(o)
         if cook_at and o.status in (db.NEW, db.ACCEPTED) and "cook" not in flags and now >= cook_at:
             o = self._mark(o, "cook")
@@ -1296,8 +1334,6 @@ class OpsMixin:
                 await self.dm(ctx, self.ids_with_role(*MANAGERS), start + self._brief(o), self.staff_app_button())
                 await self.dm(ctx, self.ids_with_role(KITCHEN), start + self._brief(o, kitchen=True),
                               self.staff_app_button())
-                if o.is_delivery and not o.rider_id:  # the job offer waited until now
-                    await self.offer_job(ctx, o, f"🛵 <b>Delivery coming up</b> for {self.when_text(o.scheduled_for)}")
         promised = self.promised_at(o)
         if promised and o.status in (db.ACCEPTED, db.READY, db.OUT_FOR_DELIVERY) and "overdue" not in flags \
                 and now > promised + OVERDUE_GRACE:

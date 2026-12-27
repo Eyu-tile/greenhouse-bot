@@ -34,6 +34,9 @@ async def test_two_riders_take_the_same_job_at_once(tmp_path):
         await api.ok("/api/order", CUSTOMER, **DELIVERY)
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
+        assert (await api.act(RIDER, o.id, "take")).status_code == 409   # not out yet: nothing to pick up
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
         r1, r2 = await asyncio.gather(api.act(RIDER, o.id, "take"), api.act(RIDER2, o.id, "take"))
         assert sorted([r1.status_code, r2.status_code]) == [200, 409]
         winner = RIDER if r1.status_code == 200 else RIDER2

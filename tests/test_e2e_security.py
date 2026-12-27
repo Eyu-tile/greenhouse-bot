@@ -20,7 +20,7 @@ STAFF_ENDPOINTS = ["board", "action", "receipt", "team", "invite", "remove", "me
 async def _delivery_out(h, api):
     await api.ok("/api/order", CUSTOMER, **DELIVERY)
     o = bot_of(h).store.latest_order(CUSTOMER["id"])
-    for who, a in ((ADMIN, "accept"), (RIDER, "take"), (COOK, "ready"), (RIDER, "out")):
+    for who, a in ((ADMIN, "accept"), (COOK, "ready"), (ADMIN, "out"), (RIDER, "take")):
         await api.ok("/api/staff/action", who, id=o.id, action=a, eta=15)
     return bot_of(h).store.get_order(o.id)
 
@@ -32,7 +32,7 @@ async def test_user_html_never_reaches_telegram_unescaped(tmp_path):
         await api.ok("/api/order", evil, **{**DELIVERY, "notes": "<script>alert(1)</script>",
                                             "address": "<a href='x'>home</a> & co"})
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
-        for who, a in ((ADMIN, "accept"), (RIDER, "take"), (COOK, "ready"), (RIDER, "out")):
+        for who, a in ((ADMIN, "accept"), (COOK, "ready"), (ADMIN, "out"), (RIDER, "take")):
             await api.ok("/api/staff/action", who, id=o.id, action=a, eta=15)
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         await api.ok("/api/rate", CUSTOMER, id=o.id, food=1, rider=1)

@@ -126,7 +126,12 @@ async def test_watchdog_twice_in_a_row_sends_each_alarm_once(tmp_path):
         bot.store.update_order(o.id, ready_at=time.time() - 5 * 60)
         for _ in range(3):
             await bot.watchdog(bot.ctx)
-        assert h.all_text(ADMIN["id"]).count("no rider has taken it") == 1
+        assert h.all_text(ADMIN["id"]).count("Send it out for delivery") == 1
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        bot.store.update_order(o.id, out_at=time.time() - 5 * 60)
+        for _ in range(3):
+            await bot.watchdog(bot.ctx)
+        assert h.all_text(ADMIN["id"]).count("no rider has picked it up") == 1
 
 
 async def _count_summaries(bot, monkeypatch) -> list[str]:
@@ -280,7 +285,7 @@ async def test_rider_and_kitchen_are_told_when_an_accepted_order_is_rejected(tmp
         await api.ok("/api/order", CUSTOMER, **DELIVERY)
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-        await api.ok("/api/staff/action", RIDER, id=o.id, action="take")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
         n_rider, n_cook = len(h.fake.texts(RIDER["id"])), len(h.fake.texts(COOK["id"]))
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="reject")
         told_rider = any(o.code in t for t in h.fake.texts(RIDER["id"])[n_rider:])

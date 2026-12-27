@@ -188,14 +188,18 @@ class RestaurantBot(StaffMixin, OpsMixin):
     def menu(self) -> Menu:
         """The website menu, with the owner's edits from the staff app (prices, hidden dishes, extras)."""
         base = self.source.menu
+        sale = self.sale
+        live = R.sale_live(sale, time.time(), self.cfg.tz_offset_hours)   # a discount starts and ends by itself
         key = (id(base), self.store.get_setting("menu_edits", ""), self.store.get_setting("payments", ""),
-               self.store.get_setting("builder", ""))
+               self.store.get_setting("builder", ""), self.store.get_setting("sale", "") if live else "")
         if key != self._menu_key:
             m = R.apply_payments(apply_menu_edits(base, self.menu_edits), self.payments if key[2] else None)
             b = self.builder
             if b["on"] or m.builder:
                 m = copy.copy(m)
                 m.builder = b if b["on"] else None
+            if live:
+                m = R.apply_sale(m, sale)
             self._menu = m
             self._menu_key = key
         return self._menu
@@ -1390,6 +1394,15 @@ class RestaurantBot(StaffMixin, OpsMixin):
         track = InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "track"), callback_data="track")]])
         if await self.send(ctx, o.chat_id, tr(lang, "pay_checked", code=o.code), track):
             self._mark(o, "paytold")
+
+    async def tell_rider_coming(self, ctx: Ctx, o: Order) -> None:
+        """A rider picked up the customer's delivery (it went out before anyone had it): who, and their number."""
+        lang = self.lang_for(o.user_id)
+        rider = self.store.staff_member(o.rider_id) if o.rider_id else None
+        who = escape((rider or {}).get("name") or o.rider_name or tr(lang, "your_rider"))
+        call = f"\n📞 {escape(rider['phone'])}" if rider and rider.get("phone") else ""
+        track = InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "track"), callback_data="track")]])
+        await self.send(ctx, o.chat_id, tr(lang, "rider_took", who=who, code=o.code, call=call), track)
 
     async def notify_customer(self, ctx: Ctx, o: Order) -> None:
         if not o.has_chat:

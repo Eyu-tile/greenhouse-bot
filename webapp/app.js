@@ -202,6 +202,29 @@
     .observe(document.body, { childList: true, subtree: true });
   function catOf(it) { return M.categories.find((c) => c.id === it.category) || {}; }
   function fromPrice(it) { return it.variants.length ? Math.min(...it.variants.map((v) => v.price)) : it.price; }
+  // a menu discount is on: the old price struck through, then the new one (the server's prices are the new ones)
+  function fromWas(it) {
+    if (!it.variants.length) return it.was || 0;
+    const v = it.variants.reduce((a, b) => (b.price < a.price ? b : a));
+    return v.was || 0;
+  }
+  function priceHtml(it) {
+    const was = fromWas(it), now = fromPrice(it);
+    return (was && was > now ? '<s class="was">' + money(was) + "</s>" : "") + money(now);
+  }
+  function offTag(it) {
+    const was = fromWas(it), now = fromPrice(it);
+    if (!(was > now)) return "";
+    return '<span class="badge sale">-' + (M.sale && M.sale.kind === "percent" ? M.sale.value + "%" : money(was - now)) + "</span>";
+  }
+  function saleBanner() {
+    const s = M.sale;
+    if (!s || !s.live) return "";
+    const off = s.kind === "percent" ? s.value + "%" : money(s.value);
+    const day = new Date((s.until - 1 + TZ() * 3600) * 1000).toLocaleDateString(lang === "en" ? "en-GB" : lang, { day: "numeric", month: "short", timeZone: "UTC" });
+    return '<div class="sale-strip">🔥 <b>' + esc(s.title || T("sale_off", { off })) + "</b> " + (s.title ? esc(T("sale_off", { off })) + " " : "") +
+      esc(s.scope === "all" ? T("sale_all") : T("sale_some")) + " · " + esc(T("sale_until", { day })) + "</div>";
+  }
 
   // ---------------- maps (Leaflet + OpenStreetMap: free, no key) ----------------
   const JIMMA = [7.6735, 36.8344];
@@ -443,7 +466,7 @@
         '<div class="grid">' + its.map(tile).join("") + "</div></section>";
     }).join("");
     const r = M.restaurant;
-    $("#app").innerHTML = topBar() + (take ? (me.open ? "" : '<div class="closed">The shop is closed: orders can\'t go in right now.</div>') : closedBanner() + liveStrip() + loyaltyCard()) + hero(best) + buildCard() +
+    $("#app").innerHTML = topBar() + (take ? (me.open ? "" : '<div class="closed">The shop is closed: orders can\'t go in right now.</div>') : closedBanner() + liveStrip() + saleBanner() + loyaltyCard()) + hero(best) + buildCard() +
       '<label class="search">' + ICON_SEARCH + '<input id="q" placeholder="' + T("search_ph") + '" aria-label="' + T("search_ph") + '" value="' + esc(query) + '" autocomplete="off"></label>' +
       '<nav class="chips" id="chips">' + M.categories.map((c) => '<button class="chip" data-cat="' + esc(c.id) + '">' + esc(c.emoji) + " " + esc(c.name) + "</button>").join("") + "</nav>" +
       sections + '<div class="empty" id="no-match" hidden></div>' +
@@ -465,7 +488,7 @@
     const slides = best.map((i, n) =>
       '<div class="slide" data-item="' + esc(i.id) + '"><div class="kicker">' + (i.best_seller ? T("best_seller") : i.chef_special ? T("chef_special") : esc(catOf(i).name)) +
       " · " + String(n + 1).padStart(2, "0") + '</div><div class="name display">' + esc(i.name) + '</div><div class="from">' +
-      (i.variants.length ? T("from") : T("price")) + '</div><div class="price">' + money(fromPrice(i)) + '</div><div class="glow"></div>' +
+      (i.variants.length ? T("from") : T("price")) + '</div><div class="price">' + priceHtml(i) + '</div><div class="glow"></div>' +
       // the first two slides at once, the rest as the customer swipes toward them
       '<img class="dish"' + (n === 0 ? ' fetchpriority="high" src="' : n === 1 ? ' decoding="async" src="' : ' decoding="async" data-hero="') + esc(i.hero || i.image) + '" alt=""><button class="btn add" data-item="' + esc(i.id) + '">' + T("order_btn") + " <i>→</i></button></div>").join("");
     const dots = best.length > 1 ? best.map((_, n) => "<i" + (n ? "" : ' class="on"') + "></i>").join("") : "";
@@ -477,9 +500,9 @@
   function tile(i) {
     const q = itemQty(i.id);
     const badge = i.sold_out ? '<span class="badge out">' + T("sold_out") + "</span>" : i.best_seller ? '<span class="badge">' + T("best") + "</span>" : i.chef_special ? '<span class="badge chef">' + T("chef") + "</span>" : "";
-    return '<div class="tile' + (i.sold_out ? " soldout" : "") + '" data-item="' + esc(i.id) + '">' + badge + (q ? '<span class="qtyb">' + q + "</span>" : "") +
+    return '<div class="tile' + (i.sold_out ? " soldout" : "") + '" data-item="' + esc(i.id) + '">' + badge + (i.sold_out ? "" : offTag(i)) + (q ? '<span class="qtyb">' + q + "</span>" : "") +
       '<div class="pic"><div class="g"></div>' + img(i) + '</div><div class="nm">' + esc(i.name) + '</div><div class="row"><div>' +
-      (i.variants.length ? "<small>" + T("from") + "</small>" : "") + '<div class="price">' + money(fromPrice(i)) + '</div></div><button class="plus" data-quick="' +
+      (i.variants.length ? "<small>" + T("from") + "</small>" : "") + '<div class="price">' + priceHtml(i) + '</div></div><button class="plus" data-quick="' +
       esc(i.id) + '" aria-label="' + T("add_aria", { name: i.name }) + '">+</button></div></div>';
   }
 
@@ -869,7 +892,7 @@
       '<div class="idx">[ ' + String(same.indexOf(it) + 1).padStart(2, "0") + " / " + String(same.length).padStart(2, "0") + ' ]</div></div>' +
       '<div class="tags">' + tags.map((x) => "<span>" + esc(x) + "</span>").join("") + "</div>" +
       '<h1 class="display">' + esc(it.name) + "</h1>" + (it.desc ? '<p class="desc">' + esc(it.desc) + "</p>" : "") +
-      (it.variants.length ? '<div class="seg">' + it.variants.map((v) => '<button data-variant="' + v.id + '" class="' + (v.id === variant ? "on" : "") + '">' + esc(v.name) + "<small>" + money(v.price) + "</small></button>").join("") + "</div>" : "") +
+      (it.variants.length ? '<div class="seg">' + it.variants.map((v) => '<button data-variant="' + v.id + '" class="' + (v.id === variant ? "on" : "") + '">' + esc(v.name) + "<small>" + (v.was && v.was > v.price ? '<s class="was">' + money(v.was) + "</s> " : "") + money(v.price) + "</small></button>").join("") + "</div>" : "") +
       '<div class="buy"><div class="stepper"><button data-sq="-1" aria-label="' + T("less") + '">−</button><span aria-live="polite">' + qty + '</span><button data-sq="1" aria-label="' + T("more") + '">+</button></div>' +
       (it.sold_out ? '<button class="btn" disabled>' + T("sold_today") + "</button></div>" : '<button class="btn" id="sheet-add">' + T("add_btn") + " · " + money(price * qty) + " <i>+</i></button></div>");
   }
@@ -1013,7 +1036,8 @@
         '<input class="field" id="phone" inputmode="tel" style="margin-top:8px" placeholder="Phone number (needed)" value="' + esc(form.phone) + '"></div>' +
         '<div class="card"><h3>' + T("how_h") + '</h3><div class="seg" style="margin-top:0"><button data-ful="delivery" class="' + (f === "delivery" ? "on" : "") + '">' + T("delivery_opt") + "<small>" +
         (delFee ? money(delFee) : T("free")) + '</small></button><button data-ful="pickup" class="' + (f === "pickup" ? "on" : "") + '">' + T("pickup_opt") + "<small>" + esc(M.restaurant.address || t("at_shop")) + "</small></button></div>" +
-        (f === "delivery" ? pinCard() + '<textarea class="field" id="address" rows="2" style="margin-top:8px" placeholder="Address and landmarks the caller gives">' + esc(form.address) + "</textarea>" : "") + "</div>";
+        (f === "delivery" ? '<div class="take-where"><b>📍 Where it goes</b><small>Pin it on the map while the caller explains, and write the place as they tell it. The cashier and the rider see both.</small></div>' +
+          pinCard() + '<textarea class="field" id="address" rows="3" style="margin-top:8px" placeholder="The place as the caller tells it: area, street, landmarks (e.g. Ajip, behind the mosque, blue gate)">' + esc(form.address) + "</textarea>" : "") + "</div>";
     }
     const pays = payments();
     if (!pays.some((p) => p.id === form.payment)) form.payment = pays[0] ? pays[0].id : "";
@@ -1113,6 +1137,7 @@
 
   function pinCard() {
     const on = form.lat != null;
+    if (take && !on) return '<button class="pin-card" id="pin-open"><span class="pin-ic">📍</span><span class="t"><b>Pin the place on the map</b><small>Move the map to where the caller says</small></span><span class="arr">' + T("pin") + "</span></button>";
     const shop = shopPoint();
     const km = on && shop ? distKm(shop, [form.lat, form.lon]) : null;
     return '<button class="pin-card' + (on ? " on" : "") + '" id="pin-open"><span class="pin-ic">📍</span><span class="t"><b>' + (on ? T("pinned") : T("pin_door")) + "</b><small>" +
@@ -1817,6 +1842,7 @@
   window.GH = { tg, initData, $, esc, api, fetchBlob, store, money, haptic, toast, clock, items: () => items, menu: () => M, go, syncBack, showAnnouncement, pickFile,
     mountMap, mark, sweep, fit, locate, kmText, distKm, JIMMA, maps: () => maps,
     setView: (v) => { view = v; },
+    refreshMenu: (force) => reloadMenu(force),
     // staff sheets are dialogs too, and Telegram's back button closes them
     setSheet: (html) => { $("#sheet").innerHTML = html; sheetItem = sheetItem || { other: true, staff: true }; showSheet(); syncBack(); },
     closeSheet: () => { closeSheet(); },

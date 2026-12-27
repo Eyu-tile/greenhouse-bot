@@ -49,7 +49,11 @@ async def test_a_rider_sees_only_their_own_board(tmp_path):
         await place_delivery(api)
         o = {"id": bot_of(h).store.latest_order(CUSTOMER["id"]).id}
         await api.ok("/api/staff/action", ADMIN, id=o["id"], action="accept", eta=15)
-        await api.ok("/api/staff/action", RIDER, id=o["id"], action="take")
+        await api.ok("/api/staff/action", ADMIN, id=o["id"], action="assign", rider=RIDER["id"])
+        # chosen ahead, but still in the kitchen: nothing on the rider's board yet
+        assert (await api.ok("/api/staff/board", RIDER))["orders"] == []
+        await api.ok("/api/staff/action", ADMIN, id=o["id"], action="ready")
+        await api.ok("/api/staff/action", ADMIN, id=o["id"], action="out")
         mine = await api.ok("/api/staff/board", RIDER)
         assert [x["id"] for x in mine["orders"]] == [o["id"]] and mine["orders"][0]["phone"]
         from tests.test_staff import RIDER2
@@ -154,12 +158,15 @@ async def test_an_off_duty_rider_cant_take_a_job_from_the_staff_group(tmp_path):
         o = bot.store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
         await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
-        bot.set_duty(RIDER["id"], False)
         me = {"id": RIDER["id"], "role": "rider", "name": "Dawit"}
-        with pytest.raises(ActionError, match="On duty"):
+        with pytest.raises(ActionError):   # still at the counter: the cashier sends it out, not the rider
             await bot.change_order(o.id, "out", me, from_group=True)
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        bot.set_duty(RIDER["id"], False)
+        with pytest.raises(ActionError, match="On duty"):
+            await bot.change_order(o.id, "take", me, from_group=True)
         bot.set_duty(RIDER["id"], True)
-        assert (await bot.change_order(o.id, "out", me, from_group=True)).rider_id == RIDER["id"]
+        assert (await bot.change_order(o.id, "take", me, from_group=True)).rider_id == RIDER["id"]
 
 
 async def test_shutting_down_answers_waiting_phones_at_once():

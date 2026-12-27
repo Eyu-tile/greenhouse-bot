@@ -231,7 +231,11 @@ async def test_full_delivery_flow_with_drink_and_note(tmp_path):
         assert "rider is on the way" in h.last().text
         await h.press("Track order")
         assert "🟢 On the way" in h.last().text
-        await h.press("Delivered", chat_id=STAFF_CHAT, user=STAFF)
+        # once it's out, the group card has no Delivered button: whoever brings it finishes it (here, with no
+        # riders on the team, the owner does it from the staff app)
+        assert not any("Delivered" in x for x, _ in h.last(STAFF_CHAT).buttons())
+        o = h.bot.store.latest_order(CUSTOMER["id"])
+        await h.bot.change_order(o.id, "done", {"id": STAFF["id"], "role": "owner", "name": "Hana"})
         assert "Delivered. Enjoy your meal" in h.all_text()
 
         # Rating request (delay 0 in tests) -> 5 stars -> social links; staff see it

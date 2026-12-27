@@ -772,3 +772,33 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 .li .right { text-align: right; }
 /* small phones: money in the stat boxes keeps its last digits */
 @media (max-width: 400px) { .stats { gap: 6px; } .stats div { padding: 10px 8px; } .stats b { font-size: 13px; letter-spacing: -.5px; } }
+
+/* the operator's phone orders: the whole card takes the colour of where the order is */
+.oc.by-status { border-left: 6px solid #ccc; }
+.oc.by-status.s-new { border-left-color: #E0533F; background: #FFF4F1; }
+.oc.by-status.s-accepted { border-left-color: #F3C24B; background: #FFF9E8; }
+.oc.by-status.s-ready { border-left-color: var(--green-2); background: #EEF8F1; }
+.oc.by-status.s-out_for_delivery { border-left-color: #2F6FD6; background: #EEF3FC; }
+.oc.by-status.s-delivered { border-left-color: var(--deep); background: #F1F5F2; }
+.oc.by-status.s-rejected, .oc.by-status.s-cancelled { border-left-color: #8A2E1F; background: #F8EDEA; opacity: .85; }
+.status-say { margin: 6px 0 4px; font-size: 15px; font-weight: 800; line-height: 1.3; }
+.op-find { margin: 0 14px 10px; width: calc(100% - 28px); }
+/* the cashier: the rider delivered it, waiting for the confirm */
+.rider-done { margin-bottom: 8px; padding: 8px 10px; border-radius: 10px; background: #E6F5EA; color: #1F6B3A; font-weight: 800; font-size: 14px; }
+.take-where { margin: 12px 0 8px; }
+.take-where b { display: block; font-size: 14px; }
+.take-where small { display: block; color: var(--muted); font-size: 12px; line-height: 1.35; margin-top: 2px; }
+/* a menu discount: the old price struck through beside the new one, a tag on the dish, a strip on top */
+s.was { color: var(--muted, #7a8a80); font-weight: 600; font-size: .72em; margin-right: 5px; text-decoration-thickness: 2px; }
+.hero s.was { color: rgba(255,255,255,.7); }
+.tile .badge.sale { left: auto; right: 10px; top: 42px; background: #E0533F; }
+.sale-strip { margin: 10px 16px 0; padding: 10px 14px; border-radius: 14px; background: linear-gradient(90deg, #E0533F, #F08A3C); color: #fff; font-size: 13.5px; line-height: 1.35; box-shadow: 0 8px 18px -10px rgba(224,83,63,.8); }
+.sale-strip b { font-weight: 800; }
+.chk-list { margin-top: 8px; max-height: 320px; overflow: auto; border: 1px solid var(--line, #e3e9e5); border-radius: 12px; padding: 6px 10px; }
+.chk-list .chk { display: flex; align-items: center; gap: 8px; padding: 7px 0; font-size: 14px; }
+.chk-list .chk input { width: 18px; height: 18px; accent-color: var(--green, #2E9E5B); }
+.chk-list .chk-h { margin: 8px 0 2px; font-weight: 800; font-size: 12px; letter-spacing: .5px; color: var(--muted); }
+.tile s.was { display: block; font-size: 11px; margin: 0 0 1px; }
+.oc-act { flex-wrap: wrap; }
+.oc-act > .rider-done, .oc-act > .kwait { flex: 1 1 100%; margin-bottom: 6px; }
+.oc-act > .rider-done + .btn { flex: 1 1 100%; }

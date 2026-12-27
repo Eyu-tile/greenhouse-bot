@@ -27,7 +27,8 @@ async def group_tap(h, user: dict, data: str, o) -> str:
 async def out_for_delivery(h, api, rider=RIDER):
     await place_delivery(api)
     o = bot_of(h).store.latest_order(CUSTOMER["id"])
-    for who, action in ((ADMIN, "accept"), (rider, "take"), (COOK, "ready"), (rider, "out")):
+    # the new flow: the cashier sends it out, then a rider picks it up
+    for who, action in ((ADMIN, "accept"), (COOK, "ready"), (ADMIN, "out"), (rider, "take")):
         await api.ok("/api/staff/action", who, id=o.id, action=action, eta=15)
     return bot_of(h).store.get_order(o.id)
 
@@ -54,6 +55,9 @@ async def test_two_riders_take_the_same_job_at_once(tmp_path):
         await place_delivery(api)
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
+        assert (await api.act(RIDER, o.id, "take")).status_code == 409   # not out yet: nothing to pick up
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
         r1, r2 = await asyncio.gather(api.act(RIDER, o.id, "take"), api.act(RIDER2, o.id, "take"))
         assert sorted([r1.status_code, r2.status_code]) == [200, 409]
         winner = RIDER["id"] if r1.status_code == 200 else RIDER2["id"]
@@ -87,7 +91,7 @@ async def test_reject_after_accept_tells_kitchen_and_rider(tmp_path):
         await place_delivery(api)
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-        await api.ok("/api/staff/action", RIDER, id=o.id, action="take")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])   # chosen ahead
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="reject")
         assert o.code in h.last(COOK["id"]).text and "top" in h.last(COOK["id"]).text.lower()
         assert o.code in h.last(RIDER["id"]).text
@@ -106,15 +110,13 @@ async def test_removing_a_rider(tmp_path):
         r = await api.post("/api/staff/remove", OWNER, id=RIDER["id"])
         assert r.status_code == 409 and "cash" in r.json()["error"]
         await api.ok("/api/staff/cash", ADMIN, rider=RIDER["id"])
-        # a job they took but haven't picked up goes back to the other riders
+        # a job the cashier gave them that hasn't left the shop goes back to nobody (the cashier sends it out)
         await place_delivery(api)
         o2 = bot.store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=15)
-        await api.ok("/api/staff/action", RIDER, id=o2.id, action="take")
-        offers = h.all_text(RIDER2["id"]).count(o2.code)
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="assign", rider=RIDER["id"])
         await api.ok("/api/staff/remove", OWNER, id=RIDER["id"])
         assert bot.store.get_order(o2.id).rider_id is None
-        assert h.all_text(RIDER2["id"]).count(o2.code) > offers
         assert (await api.post("/api/staff/board", RIDER)).status_code == 403
 
 

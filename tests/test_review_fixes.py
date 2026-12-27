@@ -57,6 +57,8 @@ async def test_rejected_job_leaves_the_riders_list(tmp_path):
         o = store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=20)
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
         assert o.id in [x["id"] for x in (await api.ok("/api/staff/board", RIDER))["orders"]]
         store.update_order(o.id, status=db.CANCELLED)
         assert o.id not in [x["id"] for x in (await api.ok("/api/staff/board", RIDER))["orders"]]
@@ -94,7 +96,7 @@ async def test_phone_order_refuses_a_total_the_caller_wasnt_told(tmp_path):
                                                              order_key="x-2"))
 
 
-async def test_no_riders_on_the_team_the_cashier_can_still_mark_ready(tmp_path, monkeypatch):
+async def test_no_riders_on_the_team_the_cashier_can_finish_the_delivery(tmp_path, monkeypatch):
     async with team_harness(tmp_path) as h, Api(h) as api:
         await setup_team(h, api)
         bot = h.app.bot_data["restaurant_bot"]
@@ -102,11 +104,16 @@ async def test_no_riders_on_the_team_the_cashier_can_still_mark_ready(tmp_path, 
         await place_delivery(api)
         o = store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=20)
-        assert (await api.act(ADMIN, o.id, "ready")).status_code == 409   # riders on the team: choose one
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")   # no rider needed to mark it ready
+        assert store.get_order(o.id).status == db.READY
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        r = await api.act(ADMIN, o.id, "done")   # riders on the team: one of them brings it and marks it
+        assert r.status_code == 409 and "Only the rider" in r.json()["error"]
         real = bot.ids_with_role
         monkeypatch.setattr(bot, "ids_with_role", lambda *roles: [] if roles == ("rider",) else real(*roles))
-        await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")   # none: the shop delivers it
-        assert store.get_order(o.id).status == db.READY
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="done")   # none: the shop delivers it
+        done = store.get_order(o.id)
+        assert done.status == db.DELIVERED and done.confirmed_by   # finished by the cashier = confirmed too
 
 
 async def test_alarm_flags_from_an_old_copy_are_kept(tmp_path):

@@ -494,6 +494,4 @@ def kitchen_buttons(menu: Menu, o: Order) -> Kb | None:
         if o.is_delivery:
             return Kb([[Btn("🛵 Out for delivery", callback_data=f"k:out:{o.id}")]])
         return Kb([[Btn("✅ Picked up", callback_data=f"k:done:{o.id}")]])
-    if o.status == db.OUT_FOR_DELIVERY:
-        return Kb([[Btn("✅ Delivered", callback_data=f"k:done:{o.id}")]])
-    return None
+    return None   # on the way: the rider finishes it with the customer's code, in the app

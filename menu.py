@@ -33,6 +33,7 @@ class Variant:
     id: str
     name: str
     price: int  # cents
+    was: int | None = None   # the price before a menu discount, while one is on
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class Item:
     variants: tuple[Variant, ...] = ()
     best_seller: bool = False
     chef_special: bool = False
+    was: int | None = None   # the price before a menu discount, while one is on (cents)
 
     def variant(self, variant_id: str) -> Variant | None:
         return next((v for v in self.variants if v.id == variant_id), None)

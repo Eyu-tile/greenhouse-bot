@@ -41,14 +41,14 @@ async def test_live_rider_on_the_customers_map(tmp_path):
         assert board["orders"][0]["km_from_shop"] == 1.3 and board["shop"]["lat"] == SHOP[0]
 
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-        await api.ok("/api/staff/action", RIDER, id=o.id, action="take")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="assign", rider=RIDER["id"])
         # the rider's phone reports from the app; nothing is shown to the customer before pickup
         await api.ok("/api/staff/location", RIDER, lat=SHOP[0], lon=SHOP[1], accuracy=12)
         mine = (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]
         assert "rider_pos" not in mine and mine["lat"] == HOME[0]
 
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="ready")
-        await api.ok("/api/staff/action", RIDER, id=o.id, action="out")
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")   # the cashier sends it out to them
         assert "Share My Live Location" in h.last(RIDER["id"]).text  # the bot asks for a live location
         # the rider shares a live location in the chat; Telegram then keeps editing it as they ride
         n, msg = h._msg(RIDER["id"], RIDER, location={"latitude": SHOP[0], "longitude": SHOP[1], "live_period": 3600})

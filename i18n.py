@@ -47,6 +47,12 @@ T = {
         "am": "🛵 አድራሽዎ{who} በመንገድ ላይ ነው!{call}",
         "om": "🛵 Geejjibaan keessan{who} karaa irra jira!{call}",
     },
+    "your_rider": {"en": "Your rider", "am": "አድራሽዎ", "om": "Geejjibaan keessan"},
+    "rider_took": {
+        "en": "🛵 <b>{who}</b> is bringing your order <b>{code}</b>.{call}",
+        "am": "🛵 <b>{who}</b> ትዕዛዝዎን <b>{code}</b> እያመጣ ነው።{call}",
+        "om": "🛵 <b>{who}</b> ajaja keessan <b>{code}</b> isiniif fidaa jira.{call}",
+    },
     "code": {
         "en": "\n🔐 Give the rider this code: <b>{code}</b>",
         "am": "\n🔐 ይህን ቁጥር ለአድራሹ ይስጡ: <b>{code}</b>",

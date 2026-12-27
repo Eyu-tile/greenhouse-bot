@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+import db
 import rules as R
 from tests.test_flow import CUSTOMER, STAFF_CHAT, Harness
 from tests.test_maps import HOME, SHOP
@@ -88,8 +89,11 @@ async def test_only_riders_on_duty_get_jobs(tmp_path):
         await place_delivery(api)
         o = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
-        assert "Delivery coming up" in h.last(RIDER["id"]).text
-        assert "Delivery coming up" not in h.all_text(RIDER2["id"])
+        await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
+        assert o.code not in h.all_text(RIDER["id"])   # nothing for the riders until it's sent out
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        assert "Out for delivery: who takes it?" in h.last(RIDER["id"]).text
+        assert o.code not in h.all_text(RIDER2["id"])
         riders = {r["id"]: r for r in (await api.ok("/api/staff/board", ADMIN))["riders"]}
         assert riders[RIDER2["id"]]["on_duty"] is False and riders[RIDER["id"]]["on_duty"] is True
         # nobody on duty: the admins are warned instead
@@ -97,6 +101,8 @@ async def test_only_riders_on_duty_get_jobs(tmp_path):
         await place_delivery(api)
         o2 = bot_of(h).store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=15)
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="ready")
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="out")
         assert "No rider is on duty" in h.all_text(OWNER["id"])
         # /duty in the chat switches back on
         await h.say("/duty", user=RIDER)
@@ -120,12 +126,17 @@ async def test_alarms_for_orders_nobody_answers(tmp_path):
         bot.store._q("UPDATE orders SET created_at = ? WHERE id = ?", (time.time() - 11 * 60, o.id))
         await bot.watchdog(bot.ctx)
         assert "Sorry for the wait" in h.all_text() and "has waited 11 min" in h.all_text(OWNER["id"])
-        # ready, but no rider takes it
+        # ready, but nobody sends it out
         await api.ok("/api/staff/action", ADMIN, id=o.id, action="accept", eta=15)
         await api.ok("/api/staff/action", COOK, id=o.id, action="ready")
         bot.store.update_order(o.id, ready_at=time.time() - 5 * 60)
         await bot.watchdog(bot.ctx)
-        assert "no rider has taken it" in h.all_text(ADMIN["id"])
+        assert "Send it out for delivery" in h.all_text(ADMIN["id"])
+        # sent out, but no rider picks it up
+        await api.ok("/api/staff/action", ADMIN, id=o.id, action="out")
+        bot.store.update_order(o.id, out_at=time.time() - 5 * 60)
+        await bot.watchdog(bot.ctx)
+        assert "no rider has picked it up" in h.all_text(ADMIN["id"])
 
 
 async def test_keep_awake_pings_health(tmp_path, monkeypatch):
@@ -324,7 +335,7 @@ async def test_code_near_message_and_cash_handover(tmp_path):
         o = bot.store.latest_order(CUSTOMER["id"])
         board = await api.ok("/api/staff/board", ADMIN)
         assert board["orders"][0]["drop_code"] == o.drop_code
-        for who, action in ((ADMIN, "accept"), (RIDER, "take"), (COOK, "ready"), (RIDER, "out")):
+        for who, action in ((ADMIN, "accept"), (COOK, "ready"), (ADMIN, "out"), (RIDER, "take")):
             await api.ok("/api/staff/action", who, id=o.id, action=action, eta=15)
         assert o.drop_code in h.all_text()  # the customer has the code
         job = (await api.ok("/api/staff/board", RIDER))["orders"][0]
@@ -345,16 +356,29 @@ async def test_code_near_message_and_cash_handover(tmp_path):
         assert settled["settled"]["amount"] == o.total and "handed over" in h.last(RIDER["id"]).text
         assert (await api.post("/api/staff/cash", ADMIN, rider=RIDER["id"])).status_code == 409
         assert (await api.ok("/api/staff/board", RIDER))["cash"]["amount"] == 0
-        # an admin can mark delivered without the code
+        # ready no longer needs a rider; the cashier may still pick one ahead, and it goes to them when sent out
         await place_delivery(api)
         o2 = bot.store.latest_order(CUSTOMER["id"])
         await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=15)
-        # ready needs a rider in the app: the cashier is asked, and picks one in the same step
-        r = await api.act(ADMIN, o2.id, "ready")
-        assert r.status_code == 409 and r.json()["need_rider"] is True
-        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="ready", rider=RIDER["id"])
-        assert bot.store.get_order(o2.id).rider_id == RIDER["id"]
-        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="done")
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="ready")
+        assert bot.store.get_order(o2.id).rider_id is None
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="assign", rider=RIDER["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="out")
+        assert "is yours" in h.all_text(RIDER["id"])
+        # the cashier can't mark a rider's delivery delivered: the rider does, with the code ...
+        r = await api.act(ADMIN, o2.id, "done")
+        assert r.status_code == 409 and "Only the rider" in r.json()["error"]
+        assert bot.store.get_order(o2.id).status == db.OUT_FOR_DELIVERY
+        assert (await api.act(ADMIN, o2.id, "confirm")).status_code == 409   # nothing to confirm yet
+        await api.ok("/api/staff/action", RIDER, id=o2.id, action="done", code=o2.drop_code)
+        # ... then the cashier confirms it, once
+        board = await api.ok("/api/staff/board", ADMIN)
+        card = next(x for x in board["orders"] if x["id"] == o2.id)
+        assert card["status"] == "delivered" and not card["confirmed_by"]
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="confirm")
+        assert bot.store.get_order(o2.id).confirmed_by and bot.store.get_order(o2.id).confirmed_at
+        r = await api.act(OWNER, o2.id, "confirm")
+        assert r.status_code == 409 and "already confirmed" in r.json()["error"]
 
 
 # ---- reports, history, places, ratings ------------------------------------------------------
@@ -364,7 +388,7 @@ async def test_reports_csv_and_daily_summary(tmp_path):
         bot = bot_of(h)
         await place_delivery(api)
         o = bot.store.latest_order(CUSTOMER["id"])
-        for who, action in ((ADMIN, "accept"), (RIDER, "take"), (ADMIN, "ready"), (RIDER, "out")):
+        for who, action in ((ADMIN, "accept"), (ADMIN, "ready"), (ADMIN, "out"), (RIDER, "take")):
             await api.ok("/api/staff/action", who, id=o.id, action=action, eta=15)
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         await place_delivery(api)
@@ -390,7 +414,7 @@ async def test_history_order_again_places_and_rider_rating(tmp_path):
         bot = bot_of(h)
         await place_delivery(api)
         o = bot.store.latest_order(CUSTOMER["id"])
-        for who, action in ((ADMIN, "accept"), (RIDER, "take"), (ADMIN, "ready"), (RIDER, "out")):
+        for who, action in ((ADMIN, "accept"), (ADMIN, "ready"), (ADMIN, "out"), (RIDER, "take")):
             await api.ok("/api/staff/action", who, id=o.id, action=action, eta=15)
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         hist = (await api.ok("/api/history", CUSTOMER))["orders"]
@@ -433,7 +457,7 @@ async def test_rider_rating_in_the_chat(tmp_path):
         bot = bot_of(h)
         await place_delivery(api)
         o = bot.store.latest_order(CUSTOMER["id"])
-        for who, action in ((ADMIN, "accept"), (RIDER, "take"), (ADMIN, "ready"), (RIDER, "out")):
+        for who, action in ((ADMIN, "accept"), (ADMIN, "ready"), (ADMIN, "out"), (RIDER, "take")):
             await api.ok("/api/staff/action", who, id=o.id, action=action, eta=15)
         await api.ok("/api/staff/action", RIDER, id=o.id, action="done", code=o.drop_code)
         from tests.test_flow import wait_for

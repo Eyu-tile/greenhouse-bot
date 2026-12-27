@@ -361,6 +361,106 @@ def apply_payments(menu: Menu, payments: dict | None) -> Menu:
 
 
 # ---- menu edits ------------------------------------------------------------------
+# ---- a discount on the menu for some days: the prices themselves change, so every total uses them ----
+SALE_MAX_DAYS = 92
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _day_start(day: str, tz_hours: float) -> float:
+    import calendar
+    return calendar.timegm(time.strptime(day, "%Y-%m-%d")) - tz_hours * 3600
+
+
+def sale_window(sale: dict | None, tz_hours: float) -> tuple[float, float] | None:
+    """(start, end) of a menu discount: from the first day's midnight to the night after the last day,
+    in the shop's clock."""
+    if not sale or not sale.get("on"):
+        return None
+    try:
+        return _day_start(sale["from"], tz_hours), _day_start(sale["to"], tz_hours) + 86400
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def sale_live(sale: dict | None, now: float, tz_hours: float) -> bool:
+    w = sale_window(sale, tz_hours)
+    return bool(w) and w[0] <= now < w[1]
+
+
+def clean_sale(d: dict, menu: Menu, tz_hours: float, now: float | None = None) -> dict:
+    """The owner's menu discount, checked: what's off, on which dishes, from which day to which day."""
+    now = time.time() if now is None else now
+    kind = d.get("kind") if d.get("kind") in ("percent", "amount") else None
+    if not kind:
+        raise ValueError("Choose % off or birr off.")
+    try:
+        value = float(d.get("value"))
+    except (TypeError, ValueError):
+        raise ValueError("Write how much off.") from None
+    if kind == "percent":
+        if not 1 <= value <= 90:
+            raise ValueError("A % discount is between 1 and 90.")
+        value = int(round(value))
+    else:
+        if not 1 <= value <= 100000:
+            raise ValueError("Write the birr off, e.g. 20.")
+        value = int(round(value * 100))   # cents
+    scope = d.get("scope") if d.get("scope") in ("all", "cats", "items") else "all"
+    cats = [c for c in (d.get("cats") or []) if isinstance(c, str) and menu.category(c)][:50]
+    items = [i for i in (d.get("items") or []) if isinstance(i, str) and menu.item(i)][:200]
+    if scope == "cats" and not cats:
+        raise ValueError("Choose at least one menu section.")
+    if scope == "items" and not items:
+        raise ValueError("Choose at least one dish.")
+    start, end = d.get("from"), d.get("to")
+    if not (isinstance(start, str) and _DATE.match(start) and isinstance(end, str) and _DATE.match(end)):
+        raise ValueError("Choose the first and the last day.")
+    try:
+        a, b = _day_start(start, tz_hours), _day_start(end, tz_hours)
+    except ValueError:
+        raise ValueError("Those dates don't look right.") from None
+    if b < a:
+        raise ValueError("The last day is before the first day.")
+    if (b - a) / 86400 + 1 > SALE_MAX_DAYS:
+        raise ValueError(f"A discount runs {SALE_MAX_DAYS} days at most.")
+    if b + 86400 <= now:
+        raise ValueError("Those days are over already.")
+    title = re.sub(r"\s+", " ", d.get("title") if isinstance(d.get("title"), str) else "").strip()[:40]
+    return {"on": True, "kind": kind, "value": value, "scope": scope, "cats": cats if scope == "cats" else [],
+            "items": items if scope == "items" else [], "from": start, "to": end, "title": title}
+
+
+def sale_price(sale: dict, price: int) -> int:
+    """A price with the discount: whole birr, and never below 1 birr."""
+    if sale["kind"] == "percent":
+        new = round(price * (100 - sale["value"]) / 100 / 100) * 100
+    else:
+        new = price - sale["value"]
+    return max(100, min(price, int(new)))
+
+
+def apply_sale(menu: Menu, sale: dict) -> Menu:
+    """The menu with a live discount: each dish it covers costs less, and remembers its old price."""
+    def covered(i: Item) -> bool:
+        return sale["scope"] == "all" or (sale["scope"] == "cats" and i.category_id in sale["cats"]) or \
+            (sale["scope"] == "items" and i.id in sale["items"])
+    cats = []
+    for c in menu.categories:
+        new_items = []
+        for i in c.items:
+            if covered(i):
+                if i.variants:
+                    i = replace(i, variants=tuple(replace(v, price=sale_price(sale, v.price), was=v.price)
+                                                  for v in i.variants))
+                elif i.price:
+                    i = replace(i, price=sale_price(sale, i.price), was=i.price)
+            new_items.append(i)
+        cats.append(replace(c, items=tuple(new_items)))
+    out = Menu(menu.restaurant, cats)
+    out.builder = menu.builder
+    return out
+
+
 def apply_menu_edits(menu: Menu, edits: dict) -> Menu:
     """The website menu with the owner's price changes, hidden dishes and extra dishes."""
     items_edits = edits.get("items") or {}

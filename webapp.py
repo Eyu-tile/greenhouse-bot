@@ -173,7 +173,8 @@ def menu_payload(bot) -> dict:
             img, thumb, hero = _images(assets, i.photo)
             items.append({
                 "id": i.id, "name": i.name, "desc": i.desc, "category": c.id,
-                "price": i.price, "variants": [{"id": v.id, "name": v.name, "price": v.price} for v in i.variants],
+                "price": i.price, "was": i.was,
+                "variants": [{"id": v.id, "name": v.name, "price": v.price, "was": v.was} for v in i.variants],
                 "best_seller": i.best_seller, "chef_special": i.chef_special,
                 "image": img, "thumb": thumb, "hero": hero, "cutout": img.startswith("/assets/"),
                 "sold_out": i.id in sold_out,
@@ -186,6 +187,7 @@ def menu_payload(bot) -> dict:
         "open_info": info,
         "bot_username": _bot_username(bot),
         "announcement": bot.public_announcement(),
+        "sale": bot.sale_info(),
         "delivery": {"base_fee": r.delivery_fee if d["base_fee"] is None else d["base_fee"], "per_km": d["per_km"],
                      "free_km": d["free_km"], "max_km": d["max_km"]},
         "schedule": rules["schedule"] if rules["schedule"]["enabled"] else None,
@@ -1144,6 +1146,31 @@ def routes(app) -> list:
         return JSONResponse({"promos": [{"code": c, **p, "used": bot.store.count_promo_uses(c)}
                                         for c, p in sorted(all_.items())]})
 
+    async def sale(request: Request):
+        """The discount on the menu for some days. Managers see it; only the owner sets or ends it."""
+        user, role, body, err = await _staff(request, OWNER, ADMIN)
+        if err:
+            return err
+        from rules import clean_sale
+        if body.get("off") or body.get("sale"):
+            if role != OWNER:
+                return JSONResponse({"error": "Only the owner can change the discount."}, 403)
+            if body.get("off"):
+                bot.store.delete_setting("sale")
+                log.info("menu discount ended by %s", user["id"])
+            else:
+                try:
+                    s = clean_sale(body["sale"] if isinstance(body["sale"], dict) else {}, bot.menu,
+                                   bot.cfg.tz_offset_hours)
+                except ValueError as e:
+                    return JSONResponse({"error": str(e)}, 400)
+                bot._save_json("sale", s)
+                log.info("menu discount set by %s", user["id"])
+        base = bot.menu
+        return JSONResponse({"sale": bot.sale_info(staff=True), "tz": bot.cfg.tz_offset_hours,
+                             "categories": [{"id": c.id, "name": c.name, "emoji": c.emoji} for c in base.categories],
+                             "items": [{"id": i.id, "name": i.name, "category": i.category_id} for i in base.items]})
+
     async def payments(request: Request):
         """Cash on/off and the accounts customers transfer to. Managers see them; only the owner changes them,
         because a changed account number sends customers' money somewhere else."""
@@ -1382,6 +1409,7 @@ def routes(app) -> list:
         r("/api/staff/photo", photo, post),
         r("/api/staff/rules", rules_, post),
         r("/api/staff/promos", promos, post),
+        r("/api/staff/sale", sale, post),
         r("/api/staff/payments", payments, post),
         r("/api/staff/builder", builder_settings, post),
         r("/api/staff/announcement", announcement, post),
