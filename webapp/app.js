@@ -436,8 +436,8 @@
       '<button class="cart-pill" data-go="cart" aria-label="' + T("cart_aria") + '">' + ICON_BAG + (count() ? "<b>" + count() + "</b>" : "") + "</button></div></div>";
   }
   function closedBanner() {
-    const a = M && M.announcement;
-    const notes = (a ? '<button class="ann-pill ann-' + esc(a.theme) + '" data-annopen="1"><span>' + esc(a.emoji) + "</span>" + esc(a.title) + (a.offer ? " · <b>" + T("ann_off", { offer: esc(a.offer) }) + "</b>" : "") + "</button>" : "") + (offline ? '<div class="closed">' + T("offline_note") + "</div>" : "") + (initData ? "" : '<div class="closed">' + T("open_from_bot") + (tgLink() ? ' <a href="' + esc(tgLink()) + '">' + T("open_in_telegram") + "</a>" : "") + "</div>");
+    // (the shop's pop-up comes up on every opening; once closed, no strip of it stays on the menu)
+    const notes = (offline ? '<div class="closed">' + T("offline_note") + "</div>" : "") + (initData ? "" : '<div class="closed">' + T("open_from_bot") + (tgLink() ? ' <a href="' + esc(tgLink()) + '">' + T("open_in_telegram") + "</a>" : "") + "</div>");
     if (me.open) return notes;
     const info = M.open_info || {};
     const msg = info.opens_at ? t("closed_until", { when: info.opens_at }) : t("closed");
@@ -785,7 +785,7 @@
   }
 
   // ---------------- the shop's pop-up: holiday offers, new dishes, news ----------------
-  // In the middle of the screen every time the app is opened (the 🎉 pill on the menu brings it back).
+  // In the middle of the screen every time the app is opened.
   // mode: undefined = on opening the app, "again" = from the pill, "preview" = the staff checking it
   function showAnnouncement(a, mode) {
     a = a || (M && M.announcement);
