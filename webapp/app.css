@@ -791,9 +791,9 @@ select.field { appearance: none; -webkit-appearance: none; background: var(--til
 /* a menu discount: the old price struck through beside the new one, a tag on the dish, a strip on top */
 s.was { color: var(--muted, #7a8a80); font-weight: 600; font-size: .72em; margin-right: 5px; text-decoration-thickness: 2px; }
 .hero s.was { color: rgba(255,255,255,.7); }
-.tile .badge.sale { left: 8px; top: 8px; background: #E0533F; font-size: 12px; }
-.tile .badge.sale + .badge { top: 38px; }   /* best seller / chef under the discount */
-.sale-strip { margin: 10px 16px 0; padding: 10px 14px; border-radius: 14px; background: linear-gradient(90deg, #E0533F, #F08A3C); color: #fff; font-size: 13.5px; line-height: 1.35; box-shadow: 0 8px 18px -10px rgba(224,83,63,.8); }
+.tile .badge.sale { left: auto; right: 8px; top: 8px; background: var(--green-2); font-size: 12px; box-shadow: 0 6px 12px -6px rgba(30,122,76,.9); }
+.tile .badge.sale ~ .qtyb { top: 46px; }   /* in the cart: the count under the discount */
+.sale-strip { margin: 10px 16px 0; padding: 10px 14px; border-radius: 14px; background: linear-gradient(90deg, var(--deep), var(--green)); color: #fff; font-size: 13.5px; line-height: 1.35; box-shadow: 0 8px 18px -10px rgba(30,122,76,.8); }
 .sale-strip b { font-weight: 800; }
 .chk-list { margin-top: 8px; max-height: 320px; overflow: auto; border: 1px solid var(--line, #e3e9e5); border-radius: 12px; padding: 6px 10px; }
 .chk-list .chk { display: flex; align-items: center; gap: 8px; padding: 7px 0; font-size: 14px; }

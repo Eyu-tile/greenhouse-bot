@@ -706,7 +706,7 @@
     document.querySelectorAll(".tile").forEach((el) => {
       const q = itemQty(el.dataset.item);
       let b = $(".qtyb", el);
-      if (q && !b) { b = document.createElement("span"); b.className = "qtyb"; el.prepend(b); }
+      if (q && !b) { b = document.createElement("span"); b.className = "qtyb"; el.append(b); }   // (after the discount tag: it sits under it)
       if (b) { if (q) b.textContent = q; else b.remove(); }
     });
     const pill = $('.cart-pill[data-go="cart"]');
