@@ -169,6 +169,8 @@ def test_the_check_knows_telebirr_and_cbe_screens_and_nothing_else():
     assert receipt_check.kind(pics.cbe()) == "cbe"
     assert receipt_check.kind(pics.cbe_web()) == "cbe"                      # the bank's web receipt
     assert receipt_check.kind(pics.cbe_web(2, heading=False)) == "cbe"      # scrolled: only Download PDF
+    assert receipt_check.kind(pics.dashen()) == "dashen"
+    assert receipt_check.kind(pics.awash()) == "awash"
     assert receipt_check.kind(pics.ussd_android()) == "ussd"
     assert receipt_check.kind(pics.ussd_iphone()) == "ussd"
     assert receipt_check.kind(pics.photo()) is None                       # a camera picture
@@ -333,3 +335,9 @@ async def test_two_copies_uploaded_at_the_same_moment_still_meet(tmp_path):
         assert [r.status_code for r in rs] == [200, 200]
         notes = [bot.store.latest_order(u["id"]).receipt_check for u in (CUSTOMER, second)]
         assert sum("|same:" in n for n in notes) == 1, notes
+
+
+def test_awash_and_dashen_accounts_expect_their_bank_screens():
+    import rules
+    assert [rules.account_kind(n) for n in ("Awash Bank", "AWASH", "Dashen Bank", "CBE", "telebirr", "Abyssinia")] == \
+        ["awash", "awash", "dashen", "cbe", "telebirr", "other"]

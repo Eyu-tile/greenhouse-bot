@@ -147,7 +147,7 @@ class AppReceipt:
     """A payment receipt uploaded in the Mini App. It goes straight into our database, never through a chat."""
     data: bytes
     kind: str        # "photo" or "pdf"
-    check: str = ""  # what receipt_check saw: "telebirr", "cbe", "ussd" or "pdf" ("" when the check is off)
+    check: str = ""  # what receipt_check saw: "telebirr", "cbe", "awash", "dashen", "ussd" or "pdf" ("" when the check is off)
     fp: str = ""     # its fingerprint (receipt_check), to spot the same screenshot sent for another order
 
 
@@ -886,7 +886,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
                 bill = pending.get("bill")
                 return {"total": total, "bill": bill if isinstance(bill, dict) else None,
                         "account": {"index": n, "name": a["name"], "account": a["account"],
-                                    "holder": a.get("holder", ""), "kind": a.get("kind") or R.account_kind(a["name"])}}
+                                    "holder": a.get("holder", ""), "kind": R.account_kind(a["name"])}}
         return None
 
     def _keep_receipt(self, order_id: int, receipt: AppReceipt) -> str:

@@ -1025,7 +1025,7 @@ class StaffMixin:
             # a picture the check couldn't read (or the check is off): say so, so it gets a real look
             return "⚠️ not checked" if o.receipt_file else ""
         kind, _, same = o.receipt_check.partition("|same:")
-        note = {"telebirr": "✓ telebirr screen", "cbe": "✓ CBE screen", "ussd": "✓ USSD message", "pdf": "PDF",
+        note = {"telebirr": "✓ telebirr screen", "cbe": "✓ CBE screen", "awash": "✓ Awash receipt", "dashen": "✓ Dashen screen", "ussd": "✓ USSD message", "pdf": "PDF",
                 "other": "👀 other bank: check it by eye"}.get(kind, "⚠️ not checked")
         other = self.store.get_order(int(same)) if same.isdigit() else None
         if other:

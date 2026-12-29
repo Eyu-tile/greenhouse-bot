@@ -6,6 +6,10 @@ Both apps, and the USSD menus, end a payment on a screen with a fixed look, and 
             or the bank's web receipt (mbreciept.cbe.com.et, often sent as a PDF or a screenshot of one): a white
             page with a table, the round violet bank stamp printed over its middle, and CBE's purple in the
             heading band or the "Download PDF" button
+  Dashen    a dark navy screen, a bright green circle with a white tick at the top centre ("Money Successfully
+            Sent!"), the details in white
+  Awash     a white receipt card between deep indigo bars: the app bar above, a band across the card
+            ("Transaction Successful") and the indigo footer below, with the bank's round stamp over the details
   USSD      the bank's answer to *889# / *127# in the phone's own pop-up (Android: a grey panel of text on a
             darkened screen; iPhone: grey screen, text in the middle, white and black buttons at the bottom)
 It stops selfies, food photos, memes and chat screenshots. It does not prove the money arrived (an edited
@@ -43,7 +47,7 @@ TOP = 0.40                   # the tick circle sits in the top 40% of the screen
 
 
 class Look(NamedTuple):
-    kind: str | None         # "telebirr", "cbe", "ussd", or None: not a payment screen
+    kind: str | None         # "telebirr", "cbe", "dashen", "awash", "ussd", or None: not a payment screen
     fp: str                  # the fingerprint ("" when the picture can't be read)
 
 
@@ -56,6 +60,12 @@ _TB = (_lut(lambda v: 100 <= v <= 190), _lut(lambda v: 165 <= v <= 230), _lut(la
        _lut(lambda v: v >= 35), _lut(lambda v: v >= 85))           # r, g, b, g-r, g-b  ~ (141, 199, 63)
 _CB = (_lut(lambda v: 80 <= v <= 175), _lut(lambda v: v <= 90), _lut(lambda v: 120 <= v <= 215),
        _lut(lambda v: v >= 70), _lut(lambda v: v >= 40))           # r, g, b, b-g, r-g  ~ (123, 30, 161)
+# Dashen: a bright green tick circle on dark navy
+_DG = (_lut(lambda v: v >= 140), _lut(lambda v: v >= 50), _lut(lambda v: v >= 40))   # g, g-r, g-b
+_NAVY = (_lut(lambda v: v <= 75), _lut(lambda v: v >= 8))                            # r and g dark, b-r
+# Awash: deep indigo, e.g. (60, 55, 140)
+_INDIGO = (_lut(lambda v: 20 <= v <= 115), _lut(lambda v: 20 <= v <= 115), _lut(lambda v: 95 <= v <= 215),
+           _lut(lambda v: v >= 40), _lut(lambda v: v >= 40))                         # r, g, b, b-r, b-g
 # the web receipt's round stamp: a blue-violet ink, bluer than CBE's purple, e.g. (96, 64, 128)
 _STAMP = (_lut(lambda v: v >= 12), _lut(lambda v: v >= 30), _lut(lambda v: v >= 5), _lut(lambda v: v >= 85))  # b-r, b-g, r-g, b
 # its heading band and "Download PDF" button: a red purple, e.g. (128, 32, 112)
@@ -212,6 +222,46 @@ def _ussd(grey: Image.Image) -> bool:
     return buttons >= 3 and _text_rows(rows[int(h * 0.25):int(h * 0.8)], w, bg, wide=False) >= 6
 
 
+def _dashen(r: Image.Image, g: Image.Image, b: Image.Image, w: int, h: int) -> bool:
+    """Most of the screen dark navy, a green tick circle in the top third."""
+    navy = _and(r.point(_NAVY[0]), g.point(_NAVY[0]), ImageChops.subtract(b, r).point(_NAVY[1]))
+    if _count(navy) < 0.45 * w * h:
+        return False
+    green = _and(g.point(_DG[0]), ImageChops.subtract(g, r).point(_DG[1]), ImageChops.subtract(g, b).point(_DG[2]))
+    c = _tick_circle(green, w, h)
+    return bool(c and c[1] <= 0.3)
+
+
+def _awash(r: Image.Image, g: Image.Image, b: Image.Image, w: int, h: int, white: int) -> bool:
+    """A white card (a third to three quarters of the screen) with a full-width indigo band across it in the
+    upper half, white just above and below the band, and indigo filling the bottom of the screen."""
+    if not 0.3 * w * h <= white <= 0.8 * w * h:
+        return False
+    ind = _and(r.point(_INDIGO[0]), g.point(_INDIGO[1]), b.point(_INDIGO[2]),
+               ImageChops.subtract(b, r).point(_INDIGO[3]), ImageChops.subtract(b, g).point(_INDIGO[4]))
+    if not 0.12 * w * h <= _count(ind) <= 0.5 * w * h:
+        return False
+    bits = ind.tobytes()
+    wbits = _and(r.point(_WHITE), g.point(_WHITE), b.point(_WHITE)).tobytes()
+    wide = [bits.count(255, y * w, (y + 1) * w) >= 0.75 * w for y in range(h)]
+    whitish = [wbits.count(255, y * w, (y + 1) * w) >= 0.5 * w for y in range(h)]
+    runs, start, last = [], None, -9            # blocks of indigo rows (the band's words leave short gaps)
+    gap = max(4, round(h * 0.025))
+    for y in range(h):
+        if wide[y]:
+            if y - last > gap:
+                if start is not None:
+                    runs.append((start, last))
+                start = y
+            last = y
+    if start is not None:
+        runs.append((start, last))
+    band = any(0.1 * h <= y1 <= 0.55 * h and y2 - y1 + 1 <= 0.06 * h          # a band, not the app bar
+               and any(whitish[max(0, y1 - 6):y1]) and any(whitish[y2 + 1:y2 + 7]) for y1, y2 in runs)
+    bottom = sum(wide[int(h * 0.75):]) >= 0.04 * h
+    return band and bottom
+
+
 def _stamp(img: Image.Image) -> bool:
     """The CBE web receipt's round stamp: a ring of violet ink a tenth to a half of the screen wide, round,
     mostly empty (ring and letters), in the middle across. The ink is found by rows: runs of rows with ink
@@ -294,7 +344,12 @@ def _look(data: bytes) -> Look:
         y1, y2 = int(h * 0.04), int(h * 0.10)
         if _count(purple.crop((0, y1, w, y2))) >= 0.5 * w * (y2 - y1):
             return Look("cbe", fp)
-    if (_count(_and(r.point(_WHITE), g.point(_WHITE), b.point(_WHITE))) >= 0.45 * w * h
+    if _dashen(r, g, b, w, h):
+        return Look("dashen", fp)
+    white = _count(_and(r.point(_WHITE), g.point(_WHITE), b.point(_WHITE)))
+    if _awash(r, g, b, w, h, white):
+        return Look("awash", fp)
+    if (white >= 0.45 * w * h
             and _count(_and(r.point(_WEB[0]), g.point(_WEB[1]), b.point(_WEB[2]),
                             ImageChops.subtract(r, g).point(_WEB[3]))) >= 0.005 * w * h
             and _stamp(full)):
@@ -303,7 +358,7 @@ def _look(data: bytes) -> Look:
 
 
 def kind(data: bytes) -> str | None:
-    """'telebirr', 'cbe', 'ussd', or None when the picture doesn't look like a payment screen."""
+    """'telebirr', 'cbe', 'dashen', 'awash', 'ussd', or None when the picture doesn't look like a payment screen."""
     return look(data).kind
 
 

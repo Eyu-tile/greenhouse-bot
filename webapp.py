@@ -217,7 +217,7 @@ def menu_payload(bot) -> dict:
         "payments": {
             "cash": r.cash,
             "transfers": [{"index": n, "name": a["name"], "account": a["account"], "holder": a.get("holder", ""),
-                           "kind": a.get("kind") or R.account_kind(a["name"])}
+                           "kind": R.account_kind(a["name"])}
                           for n, a in enumerate(r.active_transfer_accounts)],
             "card": bool(bot.cfg.payment_provider_token),
             "chapa": bool(bot.chapa),
@@ -581,7 +581,7 @@ def routes(app) -> list:
         got = await asyncio.to_thread(decode_upload, body.get("file"))   # megabytes of base64: off the loop
         if not got or len(got[0]) > MAX_RECEIPT:
             return JSONResponse({"error": t(lang, "bad_file")}, 400)
-        # Only a telebirr or CBE payment screen gets in: selfies, food photos and the like are turned away
+        # Only a payment screen the check knows (telebirr, CBE, Awash, Dashen, USSD) gets in: selfies, food photos and the like are turned away
         # here, in a few milliseconds and without keeping them. PDFs (the bank's receipt) go to the cashier.
         # Other banks and wallets the owner added have screens the check doesn't know: those go to the cashier.
         check, fp = "pdf", ""
@@ -589,7 +589,7 @@ def routes(app) -> list:
             seen = await asyncio.to_thread(receipt_check.look, got[0])   # one decode: the check and the fingerprint
             check, fp = seen.kind or "", seen.fp
             wait = bot.awaiting_receipt(user["id"])
-            known = not wait or (wait["account"].get("kind") or R.account_kind(wait["account"]["name"])) != "other"
+            known = not wait or R.account_kind(wait["account"]["name"]) != "other"
             if not check and not known:
                 check = "other"
             if not check and RECEIPT_CHECK:

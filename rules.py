@@ -266,13 +266,17 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f<>]")
 
 
 def account_kind(name: str) -> str:
-    """Which payment screen a receipt for this account should look like: 'telebirr' and 'cbe' screens are
-    recognised by the receipt check; any other bank or wallet is 'other' and the cashier checks it by eye."""
+    """Which payment screen a receipt for this account should look like: telebirr, CBE, Awash and Dashen screens
+    are recognised by the receipt check; any other bank or wallet is 'other' and the cashier checks it by eye."""
     n = " ".join(str(name or "").lower().split())
     if "telebirr" in n or n in ("tele birr", "tele"):
         return "telebirr"
     if n in ("cbe", "commercial bank", "commercial bank of ethiopia", "cbe mobile") or (n.startswith("cbe ") and "birr" not in n):
         return "cbe"
+    if "awash" in n:
+        return "awash"
+    if "dashen" in n:
+        return "dashen"
     return "other"
 
 

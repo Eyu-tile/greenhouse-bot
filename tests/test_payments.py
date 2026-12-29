@@ -20,6 +20,7 @@ from webapp import sign_init_data
 TOKEN = "123:TEST"
 TELEBIRR = {"name": "telebirr", "account": "0917000000", "holder": "Green House", "on": True}
 AWASH = {"name": "Awash Bank", "account": "0132 0045 1234 00", "holder": "Green House", "on": True}
+ABYSSINIA = {"name": "Bank of Abyssinia", "account": "1234 5678 90", "holder": "Green House", "on": True}
 THIEF = {"name": "telebirr", "account": "0999999999", "holder": "Green House", "on": True}
 
 
@@ -58,7 +59,7 @@ async def test_a_new_account_waits_for_the_owners_confirm_in_telegram(tmp_path):
         await h.press("✅ Confirm", chat_id=STAFF["id"], user=STAFF)
         assert "customers see the new payment accounts" in h.last(STAFF["id"]).text
         pay = (await c.get("/api/menu")).json()["payments"]
-        assert [(a["index"], a["name"], a["kind"]) for a in pay["transfers"]] == [(0, "telebirr", "telebirr"), (1, "Awash Bank", "other")]
+        assert [(a["index"], a["name"], a["kind"]) for a in pay["transfers"]] == [(0, "telebirr", "telebirr"), (1, "Awash Bank", "awash")]
         assert "changed the payment accounts" in h.all_text(STAFF["id"])
 
         # hiding and switching cash off take away ways to pay: no confirm needed, and the order flow follows
@@ -183,15 +184,32 @@ async def test_only_the_owner_may_put_a_number_in_messages_to_customers(tmp_path
 
 async def test_a_receipt_for_another_bank_goes_to_the_cashier_to_check_by_eye(tmp_path):
     async with Harness(tmp_path, transfer=True) as h, await _client(h) as c:
+        assert (await _pay(c, STAFF, save={"cash": True, "accounts": [ABYSSINIA]})).status_code == 200
+        await h.press("✅ Confirm", chat_id=STAFF["id"], user=STAFF)
+        auth = sign_init_data(CUSTOMER, TOKEN)
+        r = await c.post("/api/order", json={"initData": auth, "cart": {"burger-3": 1}, "fulfillment": "pickup", "payment": "tr:0"})
+        assert r.json()["next"] == "receipt", r.text
+        # a bank the check doesn't know: its screen is not turned away
+        r = await c.post("/api/receipt", json={"initData": auth, "file": pics.data_url(pics.photo())})
+        assert r.status_code == 200, r.text
+        o = _bot(h).store.latest_order(CUSTOMER["id"])
+        assert o.payment == "transfer:Bank of Abyssinia" and o.receipt_check == "other" and not o.paid
+        board = (await c.post("/api/staff/board", json={"initData": sign_init_data(STAFF, TOKEN)})).json()
+        assert [x["receipt_note"] for x in board["orders"] if x["id"] == o.id] == ["👀 other bank: check it by eye"]
+
+
+async def test_an_awash_account_takes_an_awash_screen_and_turns_away_a_photo(tmp_path):
+    async with Harness(tmp_path, transfer=True) as h, await _client(h) as c:
         assert (await _pay(c, STAFF, save={"cash": True, "accounts": [AWASH]})).status_code == 200
         await h.press("✅ Confirm", chat_id=STAFF["id"], user=STAFF)
         auth = sign_init_data(CUSTOMER, TOKEN)
         r = await c.post("/api/order", json={"initData": auth, "cart": {"burger-3": 1}, "fulfillment": "pickup", "payment": "tr:0"})
         assert r.json()["next"] == "receipt", r.text
-        # an Awash app screen looks like nothing the check knows: it is not turned away
         r = await c.post("/api/receipt", json={"initData": auth, "file": pics.data_url(pics.photo())})
+        assert r.status_code == 400                                       # not a payment screen
+        r = await c.post("/api/receipt", json={"initData": auth, "file": pics.data_url(pics.awash())})
         assert r.status_code == 200, r.text
         o = _bot(h).store.latest_order(CUSTOMER["id"])
-        assert o.payment == "transfer:Awash Bank" and o.receipt_check == "other" and not o.paid
+        assert o.receipt_check == "awash" and not o.paid
         board = (await c.post("/api/staff/board", json={"initData": sign_init_data(STAFF, TOKEN)})).json()
-        assert [x["receipt_note"] for x in board["orders"] if x["id"] == o.id] == ["👀 other bank: check it by eye"]
+        assert [x["receipt_note"] for x in board["orders"] if x["id"] == o.id] == ["✓ Awash receipt"]
