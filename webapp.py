@@ -424,7 +424,7 @@ def routes(app) -> list:
     from telegram.error import TelegramError
 
     from ops import NeedPhone
-    from staff import ADMIN, OPERATOR, OWNER, RIDER, WAITER, ActionError, NeedRider, pin_from_address, valid_point
+    from staff import ADMIN, KITCHEN, OPERATOR, OWNER, RIDER, WAITER, ActionError, NeedRider, pin_from_address, valid_point
     from starlette.routing import Mount, Route
     from starlette.staticfiles import StaticFiles
 
@@ -676,6 +676,8 @@ def routes(app) -> list:
             return err
         if not await _waiting(request, ANY_ORDER, body, user["id"]):
             return Response(status_code=204)
+        if role == OWNER and body.get("as") in (ADMIN, OPERATOR, KITCHEN, RIDER, WAITER):
+            role = body["as"]   # the owner looks at what that job's screen shows (look only: actions use their real role)
         v = bot.watch.version(ANY_ORDER)
         now = time.time()
         # riders, operators and waiters see their own orders; everyone else in a job sees the same board
@@ -1279,6 +1281,33 @@ def routes(app) -> list:
             return JSONResponse({"error": f"Couldn't send the file: {e}"}, 502)
         return JSONResponse({"ok": True})
 
+    async def dish_photo_upload(request: Request):
+        """A dish photo straight from the owner's phone: made into a plain JPEG (no hidden data), kept in the
+        database, and given back as a link the menu can use."""
+        _, _, body, err = await _staff(request, OWNER, limit=MAX_RECEIPT_JSON)
+        if err:
+            return err
+        got = await asyncio.to_thread(decode_upload, body.get("file"))
+        if not got or got[1] != "photo":
+            return JSONResponse({"error": "Pick a photo (JPEG, PNG or WebP)."}, 400)
+        data = await asyncio.to_thread(dish_jpeg, got[0])
+        if not data:
+            return JSONResponse({"error": "That photo couldn't be read. Try another one."}, 400)
+        pid = hashlib.sha256(data).hexdigest()[:20]
+        await asyncio.to_thread(bot.store.save_dish_photo, pid, data)
+        origin = bot.cfg.webapp_url.rsplit("/app", 1)[0] if bot.cfg.webapp_url.startswith("https://") else ""
+        return JSONResponse({"ok": True, "url": f"{origin}/app/dish/{pid}.jpg"})
+
+    async def dish_photo(request: Request):
+        pid = request.path_params["pid"]
+        if not re.fullmatch(r"[0-9a-f]{20}", pid):
+            return Response(status_code=404)
+        data = await asyncio.to_thread(bot.store.get_dish_photo, pid)
+        if not data:
+            return Response(status_code=404)
+        # the name is the photo's own fingerprint: a new photo gets a new name, so phones keep it a long time
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000, immutable"})
+
     async def menu_edit(request: Request):
         """Change a price, hide a dish, or add / remove an extra dish (on top of the website menu)."""
         user, role, body, err = await _staff(request, OWNER)
@@ -1309,6 +1338,11 @@ def routes(app) -> list:
                         price = as_price(body["price"])
                         price_changes.append((custom["name"], "", custom.get("price"), price))
                         custom["price"] = price
+                    if "photo" in body:
+                        photo = str(body.get("photo") or "").strip()
+                        if photo and not photo.startswith("https://"):
+                            return JSONResponse({"error": "The photo must be an https:// link."}, 400)
+                        custom["photo"] = photo[:500]
             else:
                 e = edits["items"].setdefault(item_id, {})
                 if "hidden" in body:
@@ -1317,14 +1351,18 @@ def routes(app) -> list:
                     price = as_price(body["price"]) if body["price"] not in (None, "") else None
                     if item.variants:
                         variant = str(body.get("variant") or item.variants[0].id)
-                        if not item.variant(variant):
+                        added = variant == "s" and not item.variant("s")   # a small size added here
+                        if not item.variant(variant) and not added:
                             return JSONResponse({"error": "No such size."}, 400)
-                        old = (e.get("prices") or {}).get(variant) or item.variant(variant).price
+                        old = (e.get("prices") or {}).get(variant) or (None if added else item.variant(variant).price)
                         if price is None:
-                            e.pop("prices", None)
+                            (e.get("prices") or {}).pop(variant, None)
+                            if not e.get("prices"):
+                                e.pop("prices", None)
                         else:
                             e.setdefault("prices", {})[variant] = price
-                        price_changes.append((item.name, item.variant(variant).name, old, price))
+                        if price is not None or old is not None:
+                            price_changes.append((item.name, "Small" if added else item.variant(variant).name, old, price))
                     else:
                         old = e.get("price") or item.price
                         if price is None:
@@ -1368,6 +1406,7 @@ def routes(app) -> list:
         r("/app", page, ["GET", "HEAD"], page=True),
         Route("/app/", lambda _: RedirectResponse("/app"), methods=["GET"]),
         Route("/app/banner.jpg", guarded(banner), methods=["GET", "HEAD"], middleware=[Middleware(Guard)]),
+        Route("/app/dish/{pid}.jpg", guarded(dish_photo), methods=["GET", "HEAD"], middleware=[Middleware(Guard)]),
         Mount("/app/static", StaticFiles(directory=WEBAPP_DIR), name="webapp",
               middleware=[Middleware(Guard, cache="static"), Middleware(GZipMiddleware, **gzip)]),
         # a dish's cut-out is named after its photo: a new photo is a new name, so phones keep them a month
@@ -1388,6 +1427,7 @@ def routes(app) -> list:
         r("/api/staff/order", staff_order, post),
         r("/api/staff/quote", staff_quote, post),
         r("/api/staff/attach", attach_receipt, post),
+        r("/api/staff/dish-photo", dish_photo_upload, post),
         r("/api/staff/team", team, post),
         r("/api/staff/invite", invite, post),
         r("/api/staff/remove", remove, post),
@@ -1430,15 +1470,39 @@ def _menu_edits_json(bot, edits: dict) -> dict:
     for c in base.categories:
         for i in c.items:
             e = (edits.get("items") or {}).get(i.id, {})
+            small = ([{"id": "s", "name": "Small", "price": None, "new_price": (e.get("prices") or {}).get("s"),
+                       "added": True}] if i.variants and not i.variant("s") else [])
             items.append({"id": i.id, "name": i.name, "category": c.name, "price": i.from_price,
-                          "variants": [{"id": v.id, "name": v.name, "price": v.price,
-                                        "new_price": (e.get("prices") or {}).get(v.id)} for v in i.variants],
+                          "variants": small + [{"id": v.id, "name": v.name, "price": v.price,
+                                                "new_price": (e.get("prices") or {}).get(v.id)} for v in i.variants],
                           "new_price": e.get("price"), "hidden": bool(e.get("hidden")), "custom": False})
     for d in edits.get("custom") or []:
         items.append({"id": d["id"], "name": d["name"], "category": "Extra: " + (d.get("category") or "Specials"),
                       "price": d["price"], "variants": [], "new_price": None, "hidden": bool(d.get("hidden")),
-                      "custom": True})
+                      "custom": True, "photo": d.get("photo") or ""})
     return {"items": items, "categories": [{"id": c.id, "name": c.name} for c in base.categories]}
+
+
+DISH_SIDE = 1000   # a dish photo is kept at most this wide or tall
+
+
+def dish_jpeg(data: bytes) -> bytes | None:
+    """A phone photo as a plain JPEG at most DISH_SIDE px: turned upright, without its hidden data (place,
+    phone model). None if it isn't a picture we can read (or is too big to be a photo: a decompression bomb)."""
+    import io
+    from PIL import Image, ImageOps
+    try:
+        img = Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP"))
+        if img.width * img.height > 40_000_000:
+            return None
+        img.draft("RGB", (DISH_SIDE, DISH_SIDE))
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        img.thumbnail((DISH_SIDE, DISH_SIDE))
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=84, optimize=True)
+        return out.getvalue()
+    except Exception:   # noqa: BLE001 - not a picture we can read
+        return None
 
 
 def _full_name(user: dict) -> str:

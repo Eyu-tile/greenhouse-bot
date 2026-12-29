@@ -313,3 +313,56 @@ async def test_extra_dish_price_edits_are_checked(tmp_path):
         assert r.status_code == 400, r.status_code
         r = await api.post("/api/staff/menu-edit", OWNER, item=dish, price=-5)
         assert r.status_code == 400 and bot_of(h).menu.item(dish) is not None, r.status_code
+
+
+async def test_the_owner_adds_a_small_size_to_a_dish_with_medium_and_large(tmp_path):
+    async with team_harness(tmp_path) as h, SafeApi(h) as api:
+        await setup_team(h, api)
+        edits = await api.ok("/api/staff/menu-edit", OWNER)
+        cheese = next(i for i in edits["items"] if i["id"] == "extra-0")
+        assert [v["id"] for v in cheese["variants"]] == ["s", "m", "l"] and cheese["variants"][0]["added"]
+        assert bot_of(h).menu.item("extra-0").variant("s") is None          # not sold until it has a price
+        await api.ok("/api/staff/menu-edit", OWNER, item="extra-0", variant="s", price=70)
+        item = bot_of(h).menu.item("extra-0")
+        assert [(v.id, v.name) for v in item.variants] == [("s", "Small"), ("m", "Medium"), ("l", "Large")]
+        assert item.variant("s").price == 7000
+        q = await api.ok("/api/quote", CUSTOMER, cart={"extra-0:s": 2}, fulfillment="pickup")
+        assert q["subtotal"] == 14000
+        # changing medium leaves small alone; emptying small takes it off again
+        await api.ok("/api/staff/menu-edit", OWNER, item="extra-0", variant="m", price=120)
+        assert bot_of(h).menu.item("extra-0").variant("s").price == 7000
+        await api.ok("/api/staff/menu-edit", OWNER, item="extra-0", variant="s", price="")
+        item = bot_of(h).menu.item("extra-0")
+        assert item.variant("s") is None and item.variant("m").price == 12000
+
+
+async def test_a_dish_added_here_that_the_website_also_has_shows_once(tmp_path):
+    async with team_harness(tmp_path) as h, SafeApi(h) as api:
+        await setup_team(h, api)
+        base = bot_of(h).source.menu.item("extra-8")   # on the website
+        await api.ok("/api/staff/menu-edit", OWNER, add={"name": base.name.upper(), "price": 65, "category": "extra"})
+        await api.ok("/api/staff/menu-edit", OWNER, add={"name": "Ketchup", "price": 65, "category": "extra"})
+        names = [i.name for i in bot_of(h).menu.category("extra").items]
+        assert names.count(base.name) == 1 and base.name.upper() not in names and "Ketchup" in names
+
+
+async def test_a_dish_photo_from_the_phone(tmp_path):
+    from tests import receipt_pics as pics
+    async with team_harness(tmp_path, webapp_url="https://gh.example/app") as h, SafeApi(h) as api:
+        await setup_team(h, api)
+        r = await api.ok("/api/staff/dish-photo", OWNER, file=pics.data_url(pics.photo()))
+        assert r["url"].startswith("https://gh.example/app/dish/") and r["url"].endswith(".jpg")
+        path = r["url"].split("gh.example", 1)[1]
+        got = await api.c.get(path)
+        assert got.status_code == 200 and got.content[:3] == b"\xff\xd8\xff" and "immutable" in got.headers["cache-control"]
+        edits = await api.ok("/api/staff/menu-edit", OWNER, add={"name": "Ketchup", "price": 65, "category": "extra", "photo": r["url"]})
+        dish = next(i for i in edits["items"] if i["custom"])
+        assert dish["photo"] == r["url"] and bot_of(h).menu.item(dish["id"]).photo == r["url"]
+        # a new photo for it later
+        r2 = await api.ok("/api/staff/dish-photo", OWNER, file=pics.data_url(pics.photo(2)))
+        await api.ok("/api/staff/menu-edit", OWNER, item=dish["id"], photo=r2["url"])
+        assert bot_of(h).menu.item(dish["id"]).photo == r2["url"]
+        # not a picture, or not the owner: refused
+        assert (await api.post("/api/staff/dish-photo", OWNER, file="data:image/jpeg;base64,aGVsbG8=")).status_code == 400
+        assert (await api.post("/api/staff/dish-photo", ADMIN, file=pics.data_url(pics.photo()))).status_code == 403
+        assert (await api.c.get("/app/dish/../../etc.jpg")).status_code == 404

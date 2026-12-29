@@ -123,6 +123,11 @@ CREATE TABLE IF NOT EXISTS receipts (
     data        BLOB,
     created_at  REAL
 );
+CREATE TABLE IF NOT EXISTS dish_photos (
+    id          TEXT PRIMARY KEY,
+    data        BLOB,
+    created_at  REAL
+);
 CREATE TABLE IF NOT EXISTS payments (
     tx_ref      TEXT PRIMARY KEY,
     user_id     INTEGER NOT NULL,
@@ -651,7 +656,8 @@ class Store:
         _check(extra, ORDER_FIELDS, "order")
         if discount:
             extra["discount"] = discount
-        if s.fulfillment == "delivery":
+        if s.fulfillment == "delivery" and extra.get("source") != "operator":
+            # (a phone order has no customer app to show a code in: its rider just marks it delivered)
             extra["drop_code"] = f"{secrets.randbelow(9000) + 1000}"
         if items is not None:
             extra["items"] = items
@@ -742,6 +748,23 @@ class Store:
         else:
             self._write_all(stmt)
             self._commit()
+
+    def save_dish_photo(self, photo_id: str, data: bytes) -> None:
+        """A dish photo the owner took or picked on their phone (kept on Turso, not in the memory copy)."""
+        stmts = [("INSERT OR REPLACE INTO dish_photos (id, data, created_at) VALUES (?, ?, ?)",
+                  (photo_id, data, time.time()))]
+        remote = self._on_turso()
+        if remote is not None:
+            remote.transaction(stmts)
+        else:
+            self._write_all(stmts)
+            self._commit()
+
+    def get_dish_photo(self, photo_id: str) -> bytes | None:
+        remote = self._on_turso()
+        sql, args = "SELECT data FROM dish_photos WHERE id = ?", (photo_id,)
+        row = (remote.execute(sql, args) if remote is not None else self._q(sql, args)).fetchone()
+        return bytes(row["data"]) if row and row["data"] is not None else None
 
     def get_receipt(self, order_id: int) -> tuple[str, bytes] | None:
         remote = self._on_turso()

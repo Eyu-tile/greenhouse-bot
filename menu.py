@@ -17,7 +17,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-SIZE_NAMES = {"m": "Medium", "l": "Large"}
+SIZE_NAMES = {"s": "Small", "m": "Medium", "l": "Large"}
 
 
 def to_cents(amount: float) -> int:
@@ -281,8 +281,9 @@ def build_menu(restaurant: Restaurant, data: dict) -> Menu:
             if not prices:
                 continue
             variants = ()
-            if len(prices) >= 2:
-                variants = tuple(Variant(vid, SIZE_NAMES[vid], to_cents(pr)) for vid, pr in zip(("m", "l"), prices))
+            if len(prices) >= 2:   # two prices: medium and large; three: small, medium and large
+                ids = ("s", "m", "l") if len(prices) >= 3 else ("m", "l")
+                variants = tuple(Variant(vid, SIZE_NAMES[vid], to_cents(pr)) for vid, pr in zip(ids, prices))
             items.append(Item(
                 id=str(p["id"]),
                 name=p["name"].strip(),

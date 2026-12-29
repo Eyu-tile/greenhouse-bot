@@ -19,7 +19,7 @@ import secrets
 import time
 from dataclasses import replace
 
-from menu import Category, Item, Menu, slug
+from menu import SIZE_NAMES, Category, Item, Menu, Variant, slug
 
 DEFAULT_RULES = {
     # base_fee None = the delivery_fee from restaurant.json
@@ -483,8 +483,13 @@ def apply_menu_edits(menu: Menu, edits: dict) -> Menu:
             elif e.get("prices") and i.variants:
                 prices = e["prices"]
                 i = replace(i, variants=tuple(replace(v, price=int(prices.get(v.id) or v.price)) for v in i.variants))
+                if prices.get("s") and not i.variant("s"):   # a small size the website doesn't have
+                    i = replace(i, variants=(Variant("s", SIZE_NAMES["s"], int(prices["s"])),) + i.variants)
             new_items.append(i)
-        extra = [_custom_item(d, c.id) for d in custom if d.get("category") == c.id and not d.get("hidden")]
+        # a dish added here that the website now has too (same name, same section) shows once: the website's
+        names = {i.name.strip().lower() for i in c.items}
+        extra = [_custom_item(d, c.id) for d in custom if d.get("category") == c.id and not d.get("hidden")
+                 and str(d.get("name") or "").strip().lower() not in names]
         new_items += [x for x in extra if x]
         if new_items:
             cats.append(replace(c, items=tuple(new_items)))

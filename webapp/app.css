@@ -811,3 +811,11 @@ s.was { color: var(--muted, #7a8a80); font-weight: 600; font-size: .72em; margin
 .oc-act > .rider-done + .btn { flex: 1 1 100%; }
 .ann-note { margin: 0 0 12px; padding: 9px 12px; border-radius: 12px; background: #FFF6DD; color: #5A4300; font-size: 13px; line-height: 1.4; }
 .field.need { border-color: #E0533F; box-shadow: 0 0 0 3px rgba(224,83,63,.18); }
+
+/* the owner looking at another job's screen */
+.viewas { margin: 8px 12px 4px; padding: 10px 12px; border-radius: 16px; background: #FFF6DB; border: 1px solid #F1D27A; font-size: 13px; color: #5B4A12; display: flex; flex-direction: column; gap: 8px; }
+.viewas .chip.on { background: var(--deep, #0F3D2E); color: #fff; }
+/* a dish photo in the menu editor */
+.nd-photo-row { display: flex; align-items: center; gap: 12px; margin: 10px 0 4px; }
+.nd-thumb { width: 64px; height: 64px; border-radius: 14px; object-fit: cover; flex: none; background: #EEF2EC; }
+.nd-thumb.none { display: grid; place-items: center; font-size: 26px; }

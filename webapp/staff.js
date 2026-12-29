@@ -10,6 +10,7 @@
   const { $, esc, api, money, haptic, toast, clock, tg } = G;
 
   let role = null;
+  let viewAs = null;         // the owner looking at another job's screen (look only)
   let tab = "orders";        // managers: orders | map | menu | team | reports | shop
   let B = null;              // the last board from the server
   let team = null;
@@ -155,7 +156,7 @@
     inFlight = true;
     let nb;
     try {
-      nb = await api("/api/staff/board", wait && boardV != null ? { since: boardV, wait } : {}, wait ? (wait + 15) * 1000 : 15000, ctl && ctl.signal);
+      nb = await api("/api/staff/board", Object.assign(wait && boardV != null ? { since: boardV, wait } : {}, viewAs ? { as: viewAs } : {}), wait ? (wait + 15) * 1000 : 15000, ctl && ctl.signal);
     } catch (e) {
       if (boardCtl === ctl) boardCtl = null;
       if (seq === reqSeq) inFlight = false;
@@ -173,7 +174,7 @@
     if (seq !== reqSeq || gen !== actGen) return "old";   // an action changed things after this left
     if (nb.v != null) boardV = nb.v;
     // an owner changed this person's job (or took it away) while the app was open: follow at once
-    const moved = nb.role && role && nb.role !== role;
+    const moved = !viewAs && nb.role && role && nb.role !== role;
     if (moved) { role = nb.role; tab = "orders"; lastSig = ""; toast("Your job here is now: " + (ROLE_LABEL[role] || role)); }
     B = nb;
     if (nb.cfg != null) { const was = cfgSeen; cfgSeen = nb.cfg; if (was != null && was !== nb.cfg && !moved) configChanged(); }
@@ -272,7 +273,7 @@
     if (!OWNER() && !mine.includes(tab)) tab = "orders";
     document.documentElement.dataset.tab = tab;
     document.documentElement.dataset.role = role;
-    const tabs = OWNER() ? [["orders", "Orders"], ["sales", "Sales"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] :
+    const tabs = viewAs ? [] : OWNER() ? [["orders", "Orders"], ["sales", "Sales"], ["map", "Map"], ["menu", "Menu"], ["team", "Team" + (B && B.applications ? " •" : "")], ["reports", "Stats"], ["shop", "Shop"]] :
       role === "rider" ? [["orders", S("My jobs")], ["history", S("History")]] : role === "admin" ? [["orders", S("Orders")], ["sales", S("Sales")]] : [];
     $("#app").innerHTML =
       '<div class="top staff-top"><div class="brand"><img src="/assets/logo-192.webp" alt="">' + S("STAFF") + '</div><div class="top-r">' +
@@ -281,6 +282,8 @@
       (B && MANAGER() ? '<button class="shop-switch' + (B.shop_open ? " on" : "") + '" data-shop="' + (B.shop_open ? 0 : 1) + '" aria-pressed="' + !!B.shop_open + '"><i></i>' + S(B.shop_open ? "OPEN" : "CLOSED") + "</button>" : "") +
       '<button class="cart-pill" data-go="menu" title="' + S("Customer menu") + '" aria-label="' + S("Customer menu") + '">🍔</button></div></div>' +
       (tabs.length ? '<div class="seg staff-tabs">' + tabs.map(([id, t]) => '<button data-tab="' + id + '" class="' + (tab === id ? "on" : "") + '">' + t + "</button>").join("") + "</div>" : "") +
+      (viewAs ? '<div class="viewas"><div>👁 Looking at the <b>' + esc(ROLE_LABEL[viewAs] || viewAs) + "</b> screen · look only</div>" + screenChips() +
+        '<button class="btn block sm" data-viewas="owner">← BACK TO OWNER</button></div>' : "") +
       '<div id="staff-body">' + (B ? body() : '<div class="empty">' + S("Loading…") + "</div>") + "</div>";
     showOffline();
     formDirty = false;   // whatever was typed is in the new screen now (or was saved)
@@ -646,7 +649,7 @@
   function riderCard(o, mine) {
     let action = "";
     if (!mine) action = '<button class="btn block sm" data-act="take" data-id="' + o.id + '">' + S("I'LL TAKE IT · PICK UP") + " <i>→</i></button>";
-    else if (o.status === "out_for_delivery") action = '<button class="btn block sm" data-deliver="' + o.id + '">' + S("DELIVERED · ENTER CODE") + " <i>✓</i></button>";
+    else if (o.status === "out_for_delivery") action = '<button class="btn block sm" data-deliver="' + o.id + '">' + S(o.needs_code === false ? "DELIVERED" : "DELIVERED · ENTER CODE") + " <i>✓</i></button>";
     return '<div class="oc rider-job' + (mine ? " mine" : "") + '">' +
       '<div class="oc-h"><b class="code">' + esc(o.code) + "</b>" + statusPill(o) + '<span class="ago">' + ago(o.created) + "</span></div>" + schedTag(o) +
       '<div class="addr-big">📍 ' + esc(cleanAddress(o.address)) + "</div>" +
@@ -809,6 +812,11 @@
   }
 
   // ---------------- managers: team ----------------
+  // the owner can look at every job's screen, as that person sees it now
+  const SCREENS = [["admin", "🧾 Cashier"], ["operator", "📞 Operator"], ["kitchen", "🍳 Kitchen"], ["rider", "🛵 Rider"], ["waiter", "🍽 Waiter"]];
+  function screenChips() {
+    return '<div class="inv-row">' + SCREENS.map(([r, label]) => '<button class="chip' + (viewAs === r ? " on" : "") + '" data-viewas="' + r + '">' + label + "</button>").join("") + "</div>";
+  }
   function teamTab() {
     if (!team) { loadTeam(); return '<div class="empty">Loading…</div>'; }
     const labels = { admin: "🧾 Cashier", operator: "📞 Operator", waiter: "🍽 Waiter", kitchen: "🍳 Kitchen", rider: "🛵 Rider" };
@@ -824,6 +832,7 @@
       '<div class="inv-row">' + team.can_invite.map((r) => '<button class="chip" data-invite="' + r + '">+ ' + labels[r] + "</button>").join("") + "</div>" +
       (invite ? '<div class="inv-link"><small>' + esc(labels[invite.role]) + ' invite</small><code>' + esc(invite.link) + '</code><div class="rj-btns"><button class="mini" data-share="' + esc(invite.link) +
         '">📤 Send in Telegram</button><button class="mini" data-copy="' + esc(invite.link) + '">⧉ Copy</button></div></div>' : "") + "</div>" +
+      '<div class="card"><h3>See their screens</h3><p class="hint" style="margin:0 0 10px">What each job sees right now, live. Look only: nothing you tap there changes an order.</p>' + screenChips() + "</div>" +
       '<div class="sub-h">THE TEAM · ' + team.members.length + "</div>" +
       '<div class="card list">' + team.members.map((m) => '<div class="li"><span><b>' + esc(m.name || "Owner") + "</b>" + (m.username ? ' <small class="muted">@' + esc(m.username) + "</small>" : "") +
         "<br><small class=\"muted\">" + esc(ROLE_LABEL[m.role] || m.role) + (m.role === "rider" ? (m.on_duty ? " · 🟢 on duty" : " · ⚪️ off duty") : "") + (m.phone ? " · " + esc(m.phone) : "") + (m.plate ? " · " + esc(m.plate) : "") + "</small></span>" +
@@ -1293,6 +1302,12 @@
       '<button class="btn block danger-btn" style="margin-top:14px" data-confirmreject="' + o.id + '">' + S("REJECT ORDER") + " <i>✕</i></button>");
   }
   function deliverSheet(o) {
+    const pay = o.payment === "cash" ? S("Collect <b>{x}</b> cash.", { x: money(o.total) }) : S("It's paid: nothing to collect.");
+    if (o.needs_code === false) {   // a phone order: no customer app with a code, the rider just confirms
+      return G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">' + S("Delivered {code}?", { code: esc(o.code) }) + "</h3>" +
+        '<p class="hint" style="margin:0 0 12px">' + S("A phone order: no code needed.") + " " + pay + "</p>" +
+        '<button class="btn block" style="margin-top:6px" data-confirmdrop="' + o.id + '" data-nocode="1">' + S("CONFIRM DELIVERED") + " <i>✓</i></button>");
+    }
     G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 6px;font-size:18px">' + S("Delivered {code}?", { code: esc(o.code) }) + "</h3>" +
       '<p class="hint" style="margin:0 0 12px">' + S("Ask the customer for the <b>4-digit code</b> in their app or chat.") + " " + (o.payment === "cash" ? S("Collect <b>{x}</b> cash.", { x: money(o.total) }) : S("It's paid: nothing to collect.")) + "</p>" +
       '<input class="field code-in" id="drop-code" inputmode="numeric" maxlength="4" placeholder="• • • •" autocomplete="one-time-code">' +
@@ -1303,11 +1318,13 @@
   function dishSheet(id) {
     const x = ((edits && edits.items) || []).find((i) => i.id === id);
     if (!x) return toast("Loading the menu… try again in a second.");
-    const prices = x.variants.length ? x.variants.map((v) => '<label>' + esc(v.name) + ' (website ' + money(v.price) + ')<input class="field" data-vprice="' + esc(v.id) + '" inputmode="decimal" placeholder="' + birr(v.price) + '" value="' + birr(v.new_price) + '"></label>').join("") :
+    const prices = x.variants.length ? x.variants.map((v) => '<label>' + esc(v.name) + (v.added ? " (new size: empty = not sold)" : " (website " + money(v.price) + ")") + '<input class="field" data-vprice="' + esc(v.id) + '" inputmode="decimal" placeholder="' + (v.added ? "—" : birr(v.price)) + '" value="' + birr(v.new_price) + '"></label>').join("") :
       '<label>' + (x.custom ? "Price" : "New price (website " + money(x.price) + ")") + '<input class="field" id="dish-price" inputmode="decimal" placeholder="' + birr(x.price) + '" value="' + birr(x.custom ? x.price : x.new_price) + '"></label>';
     G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">' + esc(x.name) + "</h3>" + '<div class="grid2">' + prices + "</div>" +
       '<p class="hint">Leave empty to use the website price.</p>' +
       '<button class="btn block" data-savedish="' + esc(id) + '">SAVE PRICE <i>✓</i></button>' +
+      (x.custom ? '<div class="nd-photo-row">' + (x.photo ? '<img class="nd-thumb" src="' + esc(x.photo) + '" alt="">' : '<div class="nd-thumb none">📷</div>') +
+        '<button class="mini" data-dishphoto="' + esc(id) + '">📷 ' + (x.photo ? "Change the photo" : "Add a photo") + "</button></div>" : "") +
       '<div class="rj-btns"><button class="mini" data-hidedish="' + esc(id) + '">🙈 Hide from the menu</button>' + (x.custom ? '<button class="mini danger" data-deldish="' + esc(id) + '">Delete this dish</button>' : "") + "</div>");
   }
   function addDishSheet() {
@@ -1315,8 +1332,19 @@
     G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">Add a dish</h3>' +
       '<input class="field" id="nd-name" placeholder="Name, e.g. Avocado Toast"><div class="grid2" style="margin-top:8px"><label>Price (birr)<input class="field" id="nd-price" inputmode="decimal"></label>' +
       '<label>Category<select class="field" id="nd-cat">' + cats.map((c) => '<option value="' + esc(c.id) + '">' + esc(c.name) + "</option>").join("") + "</select></label></div>" +
-      '<textarea class="field" id="nd-desc" rows="2" placeholder="Description (optional)"></textarea><input class="field" id="nd-photo" placeholder="Photo link https://… (optional)">' +
+      '<textarea class="field" id="nd-desc" rows="2" placeholder="Description (optional)"></textarea>' +
+      '<div class="nd-photo-row"><div class="nd-thumb none" id="nd-thumb">📷</div><button class="mini" data-ndphoto>📷 Photo from your phone</button></div><input type="hidden" id="nd-photo">' +
       '<button class="btn block" style="margin-top:12px" data-savenew>ADD TO THE MENU <i>＋</i></button><p class="hint">It shows in the app and the bot right away, on top of the website menu.</p>');
+  }
+  // a photo from the phone: shrunk here, made a plain JPEG and kept by the server, which gives back its link
+  function dishPhoto(then) {
+    G.pickFile("image/*", false, async (file) => {
+      let f;
+      try { f = await G.prepFile(file, 1200, false); } catch (err) { toast(SE(err.message)); return; }
+      toast("Uploading the photo…");
+      try { const r = await api("/api/staff/dish-photo", { file: f.data }, 60000); haptic("ok"); then(r.url); }
+      catch (err) { haptic("heavy"); toast(SE(err.message)); }
+    });
   }
   async function editDish(body, msg) {
     try { edits = await api("/api/staff/menu-edit", body); toast(msg); G.closeSheet(); await G.refreshMenu(); } catch (err) { toast(SE(err.message)); }
@@ -1340,6 +1368,16 @@
     }
     if (t.hasAttribute("data-kfull")) { try { tg.requestFullscreen(); } catch (err) { /* not offered here */ } setTimeout(() => { lastSig = ""; paint(); }, 600); return; }
     if (t.hasAttribute("data-open")) { e.preventDefault(); if (tg && tg.openLink) tg.openLink(t.href); else window.open(t.href); return; }
+    if (d.viewas) {
+      const back = d.viewas === "owner";
+      viewAs = back ? null : d.viewas; role = back ? "owner" : d.viewas; tab = back ? "team" : "orders";
+      B = null; boardV = null; lastSig = ""; if (back) team = null; stopGps();
+      paint(); window.scrollTo(0, 0); haptic("light"); refresh(true).finally(() => schedule());
+      return;
+    }
+    if (viewAs && (d.act || d.deliver || d.attach || d.verify || d.duty !== undefined || d.take || d.shop !== undefined || d.gps || d.confirmdrop || d.confirmreject || t.hasAttribute("data-savephone"))) {
+      haptic("heavy"); toast("👁 Look only. Tap BACK TO OWNER to work on orders."); return;
+    }
     if (d.tab) { if (tab === "team" && d.tab !== "team") dropPhotos(); tab = d.tab; invite = null; if (tab === "team") team = null; if (tab === "reports") report = null; if (tab === "sales" || tab === "history") { sheet = null; sheetBack = 0; } if (tab === "shop") { shopRules = null; promoList = null; annData = null; annDraft = null; dmData = null; dmDraft = null; } if (tab === "menu") edits = null; lastSig = ""; paint(); window.scrollTo(0, 0); G.syncBack(); return; }
     if (t.hasAttribute("data-cfgreload")) { cfgStrip(false); dropLoaded(null); lastSig = ""; paint(); haptic("light"); return; }
     if (d.dayback) { sheetBack = Math.max(0, Math.min(60, sheetBack + Number(d.dayback))); sheet = null; lastSig = ""; paint(); haptic("light"); return; }
@@ -1491,8 +1529,8 @@
       lastSig = ""; paint(); return;
     }
     if (d.confirmdrop) {
-      const code = (($("#drop-code") || {}).value || "").trim();
-      if (!/^\d{4}$/.test(code)) { haptic("heavy"); toast(S("Type the 4 digits")); return; }
+      const code = d.nocode ? "" : (($("#drop-code") || {}).value || "").trim();
+      if (!d.nocode && !/^\d{4}$/.test(code)) { haptic("heavy"); toast(S("Type the 4 digits")); return; }
       t.disabled = true;
       busy = true; actGen++;
       try { const r = await api("/api/staff/action", { id: Number(d.confirmdrop), action: "done", code }); actGen++; B = r.board; haptic("ok"); G.closeSheet(); toast(S("Delivered") + " ✅"); }
@@ -1612,6 +1650,12 @@
     if (d.hidedish) return confirmThen("Hide this dish from the menu?", () => editDish({ item: d.hidedish, hidden: true }, "Hidden"));
     if (d.unhide) return editDish({ item: d.unhide, hidden: false }, "Back on the menu ✅");
     if (d.deldish) return confirmThen("Delete this dish?", () => editDish({ item: d.deldish, delete: true }, "Deleted"));
+    if (t.hasAttribute("data-ndphoto")) return dishPhoto((url) => {
+      const i = $("#nd-photo"), th = $("#nd-thumb"); if (i) i.value = url;
+      if (th) { th.outerHTML = '<img class="nd-thumb" id="nd-thumb" src="' + esc(url) + '" alt="">'; }
+      toast("📷 Photo ready");
+    });
+    if (d.dishphoto) return dishPhoto((url) => editDish({ item: d.dishphoto, photo: url }, "📷 Photo saved ✅"));
     if (t.hasAttribute("data-savenew")) {
       const v = (id) => ($("#" + id) || {}).value || "";
       return editDish({ add: { name: v("nd-name"), price: v("nd-price"), category: v("nd-cat"), desc: v("nd-desc"), photo: v("nd-photo") } }, "Added ✅");
@@ -1718,14 +1762,17 @@
   // ---------------- open / close ----------------
   window.GHStaff = {
     open(r) {
-      role = r; G._view = "staff"; G.setView("staff");
+      role = r; viewAs = null; G._view = "staff"; G.setView("staff");
       window.onscroll = null;
       lastSig = ""; lastNew = -1; kSeen = null;
       paint(); refresh(true).finally(() => schedule());
       window.scrollTo(0, 0);
     },
     stop() { clearTimeout(timer); timer = null; loop++; if (boardCtl) boardCtl.abort(); G._view = null; stopGps(); dropPhotos(); if (kLock) { kLock.release().catch(() => {}); kLock = null; } },
-    canGoBack() { return MANAGER() && tab !== "orders"; },
-    back() { if (MANAGER() && tab !== "orders") { tab = "orders"; lastSig = ""; paint(); return true; } return false; },
+    canGoBack() { return !!viewAs || (MANAGER() && tab !== "orders"); },
+    back() {
+      if (viewAs) { viewAs = null; role = "owner"; tab = "team"; team = null; B = null; boardV = null; lastSig = ""; paint(); refresh(true); return true; }
+      if (MANAGER() && tab !== "orders") { tab = "orders"; lastSig = ""; paint(); return true; } return false;
+    },
   };
 })();

@@ -1078,6 +1078,7 @@ class StaffMixin:
             "rider_id": o.rider_id, "rider_name": o.rider_name, "rating": o.rating,
             "scheduled_for": o.scheduled_for, "later": self.waiting_to_cook(o), "cook_at": cook_at,
             "source": o.source, "taken_by": o.taken_by, "taken_by_name": o.taken_by_name, "table": o.table_no,
+            "needs_code": bool(o.is_delivery and o.drop_code),   # phone orders: the rider just marks it delivered
         }
         if role == KITCHEN:   # dishes and notes only: no money (the customer's own tracker keeps its prices)
             if not prices:

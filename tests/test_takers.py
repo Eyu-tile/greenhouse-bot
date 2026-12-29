@@ -207,3 +207,45 @@ async def test_a_phone_order_carries_the_pin_and_the_place_in_words_to_the_cashi
                                                                 lat=7.6761, lon=36.8352, order_key="k-pin2"))
         card = next(x for x in (await api.ok("/api/staff/board", ADMIN))["orders"] if x["id"] == r["order"]["id"])
         assert "Ajip, behind the mosque, blue gate" in card["address"] and (card["lat"], card["lon"]) == (7.6761, 36.8352)
+
+
+async def test_a_phone_delivery_needs_no_code_the_rider_just_marks_it_delivered(tmp_path):
+    """A caller has no app to read a code from: the rider marks it delivered and the cashier is told."""
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await crew(h, api)
+        store = h.app.bot_data["restaurant_bot"].store
+        o = store.get_order((await api.ok("/api/staff/order", OPER, **phone_order()))["order"]["id"])
+        assert o.drop_code == ""
+        for step in ("accept", "ready", "out"):
+            await api.ok("/api/staff/action", ADMIN, id=o.id, action=step, eta=20)
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="take")
+        card = next(x for x in (await api.ok("/api/staff/board", RIDER))["orders"] if x["id"] == o.id)
+        assert card["needs_code"] is False
+        await api.ok("/api/staff/action", RIDER, id=o.id, action="done")          # no code
+        assert store.get_order(o.id).status == "delivered"
+        await asyncio.sleep(0.05)
+        assert o.code in h.all_text(ADMIN["id"]) and "delivered" in h.last(ADMIN["id"]).text.lower()
+        # an online customer's delivery still needs the customer's code
+        await place_delivery(api)
+        c = store.latest_order(CUSTOMER["id"])
+        assert len(c.drop_code) == 4
+        await api.ok("/api/staff/action", OPER, id=c.id, action="pass")       # the operator passes it on first
+        for step in ("accept", "ready", "out"):
+            await api.ok("/api/staff/action", ADMIN, id=c.id, action=step, eta=20)
+        await api.ok("/api/staff/action", RIDER, id=c.id, action="take")
+        assert next(x for x in (await api.ok("/api/staff/board", RIDER))["orders"] if x["id"] == c.id)["needs_code"]
+        r = await api.act(RIDER, c.id, "done")
+        assert r.status_code == 409 and "code" in r.json()["error"]
+
+
+async def test_the_owner_looks_at_each_jobs_screen(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await crew(h, api)
+        await api.ok("/api/staff/order", OPER, **phone_order())
+        for job in ("admin", "operator", "kitchen", "rider", "waiter"):
+            b = await api.ok("/api/staff/board", OWNER, **{"as": job})
+            assert b["role"] == job
+        assert (await api.ok("/api/staff/board", OWNER, **{"as": "operator"}))["stats"]["to_check"] == 0
+        # only the owner can: anyone else gets their own screen
+        assert (await api.ok("/api/staff/board", ADMIN, **{"as": "operator"}))["role"] == "admin"
+        assert (await api.ok("/api/staff/board", OWNER, **{"as": "nobody"}))["role"] == "owner"

@@ -872,7 +872,8 @@
   function openSheet(id, variant) {
     const it = items[id];
     if (!it) return;
-    sheetItem = { it, variant: variant || (it.variants[0] && it.variants[0].id) || "", qty: 1 };
+    // the usual size is picked first (medium, when there's a small one too)
+    sheetItem = { it, variant: variant || ((it.variants.find((v) => v.id === "m") || it.variants[0]) || {}).id || "", qty: 1 };
     renderSheet();
     showSheet();
     syncBack();
