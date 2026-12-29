@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import random
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 LIME, PURPLE = (141, 199, 63), (123, 30, 161)
+WEB_PURPLE, STAMP = (128, 32, 112), (92, 62, 150)    # the CBE web receipt's heading band and its stamp's ink
 
 
 def _jpeg(img: Image.Image) -> bytes:
@@ -51,6 +53,32 @@ def cbe(seed: int = 1) -> bytes:
     _tick(d, w // 2, 225, 66, PURPLE)
     d.rounded_rectangle((30, 360, w - 30, 1060), 18, fill=(242, 242, 242))
     _lines(d, w, 440, 8, seed)
+    return _jpeg(img)
+
+
+def cbe_web(seed: int = 1, heading: bool = True) -> bytes:
+    """The CBE web receipt (mbreciept.cbe.com.et): a white page with a table, the round blue-violet bank stamp
+    over its middle, and CBE's purple in the heading band (or, scrolled down, only the Download PDF button)."""
+    w, h = 576, 1280
+    img = Image.new("RGB", (w, h), "white")
+    d = ImageDraw.Draw(img)
+    if heading:
+        d.rectangle((40, 190, w - 40, 260), fill=WEB_PURPLE)
+    for i in range(16):                                                          # the table
+        y = 300 + i * 52
+        d.line((40, y, w - 40, y), fill=(60, 60, 60), width=1)
+    _lines(d, w, 318, 16, seed)
+    cx, cy, r = w // 2 - 10, 760, 118                                             # the stamp: two rings, letters, the emblem
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=STAMP, width=5)
+    d.ellipse((cx - r + 46, cy - r + 46, cx + r - 46, cy + r - 46), outline=STAMP, width=4)
+    font = ImageFont.load_default(size=26)
+    for k, ch in enumerate("Commercial Bank of Ethiopia"):
+        a = math.radians(200 + k * 11)
+        d.text((cx + math.cos(a) * (r - 24) - 7, cy + math.sin(a) * (r - 24) - 12), ch, fill=STAMP, font=font)
+    for k in range(9):
+        d.arc((cx - 50 + k * 4, cy - 46 + k * 3, cx + 46 - k * 4, cy + 46 - k * 3), 200, 520, fill=STAMP, width=2)
+    if not heading:
+        d.rounded_rectangle((190, 1100, 385, 1160), 12, fill=WEB_PURPLE)        # Download PDF
     return _jpeg(img)
 
 

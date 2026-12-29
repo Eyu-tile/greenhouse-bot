@@ -765,7 +765,7 @@ def routes(app) -> list:
         return JSONResponse({"ok": True, "board": bot.board(user["id"], role), "v": bot.watch.version(ANY_ORDER)})
 
     async def receipt(request: Request):
-        _, _, body, err = await _staff(request, OWNER, ADMIN, OPERATOR)
+        user, _, body, err = await _staff(request, OWNER, ADMIN, OPERATOR)
         if err:
             return err
         o = bot.store.get_order(as_int(body.get("id") or 0))
@@ -778,6 +778,7 @@ def routes(app) -> list:
             kind, data = got
             media = ("application/pdf" if kind == "pdf" else "image/png" if data[:4] == b"\x89PNG"
                      else "image/webp" if data[:4] == b"RIFF" else "image/jpeg")
+            bot.receipt_opened(o.id, user["id"])   # shown on their screen: they may now tap VERIFIED
             return Response(data, media_type=media, headers={"Cache-Control": "private, max-age=3600"})
         try:
             f = await app.bot.get_file(o.receipt_file)
@@ -785,6 +786,7 @@ def routes(app) -> list:
         except TelegramError as e:
             return JSONResponse({"error": f"Couldn't load the receipt: {e}"}, 502)
         kind = "application/pdf" if data[:4] == b"%PDF" else "image/jpeg"
+        bot.receipt_opened(o.id, user["id"])
         return Response(data, media_type=kind, headers={"Cache-Control": "private, max-age=3600"})
 
     async def team(request: Request):

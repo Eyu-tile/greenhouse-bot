@@ -8,7 +8,7 @@ import time
 
 from tests.test_flow import CUSTOMER
 from tests.test_staff import ADMIN, COOK, OWNER, Api, place_delivery, setup_team, team_harness
-from tests.test_takers import JPEG, OPER, WAIT, crew
+from tests.test_takers import JPEG, OPER, WAIT, crew, verify
 
 
 def bot_of(h):
@@ -41,6 +41,18 @@ async def test_the_cashier_gets_a_transfer_only_after_the_operator_approves_it(t
         for action in ("receipt_ok", "accept"):
             r = await api.act(ADMIN, o.id, action, eta=15)
             assert r.status_code == 409 and "operator is checking" in r.json()["error"]
+        # the operator can't approve before opening the receipt and tapping VERIFIED inside it
+        r = await api.act(OPER, o.id, "receipt_ok")
+        assert r.status_code == 409 and "Verify the receipt first" in r.json()["error"]
+        r = await api.act(OPER, o.id, "verify")               # not opened yet: VERIFIED is refused too
+        assert r.status_code == 409 and "Open the receipt first" in r.json()["error"]
+        assert card(await api.ok("/api/staff/board", OPER), o.id)["verified"] is False
+        assert (await api.post("/api/staff/receipt", OPER, id=o.id)).status_code == 200
+        r = await api.act(OPER, o.id, "receipt_ok")            # opened, but VERIFIED not tapped yet
+        assert r.status_code == 409 and "Verify the receipt first" in r.json()["error"]
+        await api.ok("/api/staff/action", OPER, id=o.id, action="verify")
+        assert card(await api.ok("/api/staff/board", OPER), o.id)["verified"] is True
+        assert not store.get_order(o.id).paid                  # verifying alone passes nothing on
         # approved: the customer hears the payment arrived, the cashier gets it with accept buttons
         await api.ok("/api/staff/action", OPER, id=o.id, action="receipt_ok")
         await asyncio.sleep(0.05)
@@ -142,6 +154,7 @@ async def test_an_order_stays_with_the_operator_however_long_it_waits(tmp_path):
             r = await api.act(ADMIN, x.id, "accept", eta=15)
             assert r.status_code == 409 and "operator is checking" in r.json()["error"]
         await api.ok("/api/staff/action", OPER, id=cash.id, action="pass")
+        await verify(api, OPER, o.id)
         await api.ok("/api/staff/action", OPER, id=o.id, action="receipt_ok")
         for x in (cash, o):
             await api.ok("/api/staff/action", ADMIN, id=x.id, action="accept", eta=15)
@@ -176,6 +189,7 @@ async def test_the_cashiers_reminder_counts_from_the_approval(tmp_path):
         bot = bot_of(h)
         o = await transfer_order(api, bot.store)
         bot.store._q("UPDATE orders SET created_at = ? WHERE id = ?", (time.time() - 4 * 60, o.id))
+        await verify(api, OPER, o.id)
         await api.ok("/api/staff/action", OPER, id=o.id, action="receipt_ok")
         await bot.watchdog(bot.ctx)
         assert "Still waiting" not in h.all_text(ADMIN["id"])   # approved just now
@@ -190,3 +204,19 @@ async def test_the_operator_alarm_is_a_shop_rule(tmp_path):
         r = await api.ok("/api/staff/rules", OWNER, rules={"alarms": {"operator_min": 8}})
         assert r["rules"]["alarms"]["operator_min"] == 8 and r["rules"]["alarms"]["new_min"] == 3
         assert (await api.post("/api/staff/rules", OWNER, rules={"alarms": {"operator_min": 0}})).status_code == 400
+
+
+async def test_a_new_receipt_must_be_verified_again(tmp_path):
+    async with team_harness(tmp_path, transfer=True) as h, Api(h) as api:
+        await crew(h, api)
+        bot = bot_of(h)
+        o = await transfer_order(api, bot.store)
+        await verify(api, OPER, o.id)
+        assert bot.receipt_mark(o.id, OPER["id"]) == "verified"
+        bot.receipt_replaced(o.id)            # the customer sent another screenshot
+        r = await api.act(OPER, o.id, "receipt_ok")
+        assert r.status_code == 409 and "Verify the receipt first" in r.json()["error"]
+        # opening it again doesn't undo a verification, and the cashier never needs one
+        await verify(api, OPER, o.id)
+        bot.receipt_opened(o.id, OPER["id"])
+        assert bot.receipt_mark(o.id, OPER["id"]) == "verified"

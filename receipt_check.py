@@ -2,7 +2,10 @@
 
 Both apps, and the USSD menus, end a payment on a screen with a fixed look, and that look is what we test:
   telebirr  white screen, a lime-green circle with a tick at the top centre ("Successful" under it)
-  CBE       a purple band across the top, a purple circle with a tick at the top centre, in a white ring
+  CBE       a purple band across the top, a purple circle with a tick at the top centre, in a white ring;
+            or the bank's web receipt (mbreciept.cbe.com.et, often sent as a PDF or a screenshot of one): a white
+            page with a table, the round violet bank stamp printed over its middle, and CBE's purple in the
+            heading band or the "Download PDF" button
   USSD      the bank's answer to *889# / *127# in the phone's own pop-up (Android: a grey panel of text on a
             darkened screen; iPhone: grey screen, text in the middle, white and black buttons at the bottom)
 It stops selfies, food photos, memes and chat screenshots. It does not prove the money arrived (an edited
@@ -53,6 +56,11 @@ _TB = (_lut(lambda v: 100 <= v <= 190), _lut(lambda v: 165 <= v <= 230), _lut(la
        _lut(lambda v: v >= 35), _lut(lambda v: v >= 85))           # r, g, b, g-r, g-b  ~ (141, 199, 63)
 _CB = (_lut(lambda v: 80 <= v <= 175), _lut(lambda v: v <= 90), _lut(lambda v: 120 <= v <= 215),
        _lut(lambda v: v >= 70), _lut(lambda v: v >= 40))           # r, g, b, b-g, r-g  ~ (123, 30, 161)
+# the web receipt's round stamp: a blue-violet ink, bluer than CBE's purple, e.g. (96, 64, 128)
+_STAMP = (_lut(lambda v: v >= 12), _lut(lambda v: v >= 30), _lut(lambda v: v >= 5), _lut(lambda v: v >= 85))  # b-r, b-g, r-g, b
+# its heading band and "Download PDF" button: a red purple, e.g. (128, 32, 112)
+_WEB = (_lut(lambda v: 85 <= v <= 160), _lut(lambda v: v <= 75), _lut(lambda v: 75 <= v <= 160), _lut(lambda v: v >= 45))
+STAMP_W = 240                # the stamp is checked at this width: a small one is thin lines at 120
 _WHITE = _lut(lambda v: v >= 232)
 _DARK = bytes(1 if v < 22 else 0 for v in range(256))
 _Q6 = bytes(v // 6 for v in range(256))
@@ -204,6 +212,55 @@ def _ussd(grey: Image.Image) -> bool:
     return buttons >= 3 and _text_rows(rows[int(h * 0.25):int(h * 0.8)], w, bg, wide=False) >= 6
 
 
+def _stamp(img: Image.Image) -> bool:
+    """The CBE web receipt's round stamp: a ring of violet ink a tenth to a half of the screen wide, round,
+    mostly empty (ring and letters), in the middle across. The ink is found by rows: runs of rows with ink
+    (small gaps allowed) are the candidates, and each one's width is read from its columns."""
+    w, h = img.size
+    img = img.resize((STAMP_W, max(1, round(STAMP_W * h / w))), Image.BILINEAR)
+    w, h = img.size
+    r, g, b = img.split()
+    ink = _and(ImageChops.subtract(b, r).point(_STAMP[0]), ImageChops.subtract(b, g).point(_STAMP[1]),
+               ImageChops.subtract(r, g).point(_STAMP[2]), b.point(_STAMP[3]))
+    x1, x2 = int(w * 0.15), int(w * 0.85)
+    bits = ink.crop((x1, 0, x2, h)).tobytes()
+    cw = x2 - x1
+    rows = [bits.count(255, y * cw, (y + 1) * cw) for y in range(h)]
+    runs, start, last, gap = [], None, -1, int(w * 0.04)
+    for y, n in enumerate(rows):
+        if n >= 2:
+            if start is None or y - last > gap:
+                if start is not None:
+                    runs.append((start, last))
+                start = y
+            last = y
+    if start is not None:
+        runs.append((start, last))
+    for y1, y2 in runs:
+        n = sum(rows[y1:y2 + 1])
+        if n < 0.002 * w * w:
+            continue
+        cols = ink.crop((x1, y1, x2, y2 + 1)).transpose(Image.Transpose.ROTATE_90).tobytes()
+        rh = y2 - y1 + 1
+        per = [cols.count(255, i * rh, (i + 1) * rh) for i in range(cw)][::-1]   # left to right
+        acc, lo, hi = 0, None, None
+        for x, c in enumerate(per):
+            acc += c
+            if lo is None and acc >= 0.03 * n:
+                lo = x
+            if acc >= 0.97 * n:
+                hi = x
+                break
+        if lo is None or hi is None:
+            continue
+        bw = hi - lo + 1
+        cx, cy = (x1 + (lo + hi) / 2) / w, (y1 + y2) / 2 / h
+        if (0.1 * w <= bw <= 0.5 * w and 0.65 <= bw / rh <= 1.4 and 0.1 <= n / (bw * rh) <= 0.45
+                and 0.35 <= cx <= 0.65 and 0.12 <= cy <= 0.92):
+            return True
+    return False
+
+
 def look(data: bytes) -> Look:
     """What the picture is, and its fingerprint: one decode for both."""
     with _AT_ONCE:
@@ -219,6 +276,7 @@ def _look(data: bytes) -> Look:
     w, h = img.size
     if h < w * 1.2:              # a phone screen is tall; a landscape photo is not
         return Look(None, fp)
+    full = img
     img = img.resize((W, max(1, round(W * h / w))), Image.BILINEAR)
     grey = img.convert("L")
     w, h = img.size
@@ -236,6 +294,11 @@ def _look(data: bytes) -> Look:
         y1, y2 = int(h * 0.04), int(h * 0.10)
         if _count(purple.crop((0, y1, w, y2))) >= 0.5 * w * (y2 - y1):
             return Look("cbe", fp)
+    if (_count(_and(r.point(_WHITE), g.point(_WHITE), b.point(_WHITE))) >= 0.45 * w * h
+            and _count(_and(r.point(_WEB[0]), g.point(_WEB[1]), b.point(_WEB[2]),
+                            ImageChops.subtract(r, g).point(_WEB[3]))) >= 0.005 * w * h
+            and _stamp(full)):
+        return Look("cbe", fp)
     return Look("ussd" if _ussd(grey) else None, fp)
 
 

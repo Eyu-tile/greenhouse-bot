@@ -13,6 +13,13 @@ WAIT = {"id": 5012, "is_bot": False, "first_name": "Lidya"}
 JPEG = pics.data_url(pics.telebirr())
 
 
+async def verify(api, user: dict, order_id: int) -> None:
+    """The operator opens the receipt in the app and taps VERIFIED inside it (APPROVE works only after)."""
+    r = await api.post("/api/staff/receipt", user, id=order_id)
+    assert r.status_code == 200, r.text
+    await api.ok("/api/staff/action", user, id=order_id, action="verify")
+
+
 async def crew(h, api):
     await setup_team(h, api)
     await join(h, api, OWNER, OPER, "operator")
@@ -114,6 +121,7 @@ async def test_operator_checks_every_receipt(tmp_path):
         assert "New order" not in h.all_text(ADMIN["id"])   # the cashier hears once it's approved
         # the operator can't accept the order itself
         assert (await api.act(OPER, o.id, "accept", eta=15)).status_code == 409
+        await verify(api, OPER, o.id)
         await api.ok("/api/staff/action", OPER, id=o.id, action="receipt_ok")
         o = store.get_order(o.id)
         assert o.paid and o.receipt_ok_by == "Hana" and o.status == "new"   # the cashier still accepts it
@@ -151,6 +159,7 @@ async def test_operator_adds_the_receipt_a_caller_sent(tmp_path):
         res = await api.ok("/api/staff/attach", OPER, id=o.id, file=JPEG)
         assert next(x for x in res["board"]["orders"] if x["id"] == o.id)["has_receipt"]
         assert store.get_order(o.id).receipt_file
+        await verify(api, OPER, o.id)
         await api.ok("/api/staff/action", OPER, id=o.id, action="receipt_ok")
         assert store.get_order(o.id).paid
         # not on someone else's order, nor once it's paid

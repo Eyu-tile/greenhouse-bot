@@ -854,6 +854,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             try:
                 note = await asyncio.to_thread(self._keep_receipt, order.id, receipt)
                 order = self.store.update_order(order.id, receipt_file=db.APP_RECEIPT, receipt_check=note)
+                self.receipt_replaced(order.id)
             except Exception:  # the order stands; the team is told to ask for the receipt
                 log.exception("could not save the receipt of %s", order.code)
                 warning = (warning + "\n" if warning else "") + "⚠️ The receipt could not be saved: ask the customer for it."
@@ -862,6 +863,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
                        receipt.document.file_id if receipt.document else "")
             if file_id:
                 order = self.store.update_order(order.id, receipt_file=file_id)
+                self.receipt_replaced(order.id)
         s.reset_order()
         self.store.save_session(s)
         # the order is saved: from here on, one failing message must not stop the next
@@ -1038,6 +1040,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         # like a customer's upload: spot a screenshot already used for another order; off the event loop
         note = await asyncio.to_thread(self._keep_receipt, o.id, AppReceipt(data, kind, check, fp))
         o = self.store.update_order(o.id, receipt_file=db.APP_RECEIPT, receipt_check=note or "")
+        self.receipt_replaced(o.id)
         self._order_changed(None)
         who = ([u for u in self.operators() if u != actor["id"]] if self.with_operator(o)
                else self.ids_with_role("operator", "owner", "admin"))   # (the cashier only once it's theirs)

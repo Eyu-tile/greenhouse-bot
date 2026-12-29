@@ -167,6 +167,8 @@ async def test_rider_on_foot_needs_no_plate_or_photo(tmp_path):
 def test_the_check_knows_telebirr_and_cbe_screens_and_nothing_else():
     assert receipt_check.kind(pics.telebirr()) == "telebirr"
     assert receipt_check.kind(pics.cbe()) == "cbe"
+    assert receipt_check.kind(pics.cbe_web()) == "cbe"                      # the bank's web receipt
+    assert receipt_check.kind(pics.cbe_web(2, heading=False)) == "cbe"      # scrolled: only Download PDF
     assert receipt_check.kind(pics.ussd_android()) == "ussd"
     assert receipt_check.kind(pics.ussd_iphone()) == "ussd"
     assert receipt_check.kind(pics.photo()) is None                       # a camera picture

@@ -311,6 +311,10 @@ img { display: block; }
 .pay-tag.ok { background: #D8F0E2; color: var(--deep); }
 .rc-note { font-size: 12px; font-weight: 600; color: var(--deep); padding: 5px 2px; }
 .rc-note.warn { color: #9A3412; }
+/* the operator verified the receipt in the viewer: APPROVE is ready */
+.rc-verified { flex: 1 1 100%; margin: 6px 0; padding: 8px 10px; border-radius: 10px; background: #E7F5EC; color: var(--deep); font-size: 13px; font-weight: 800; text-align: center; }
+.ghost.dim { opacity: .55; }
+.rc-actions { position: sticky; bottom: calc(-18px - var(--safe-b, 0px)); display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding: 10px 0 calc(18px + var(--safe-b, 0px)); background: var(--bg); box-shadow: 0 -10px 14px -12px rgba(0,0,0,.3); }
 .pay-tag.warn { background: #FDE7E3; color: #B4382B; }
 .mini { display: inline-flex; align-items: center; min-height: 40px; padding: 0 12px; border-radius: 20px; background: var(--tile); color: var(--deep); font-weight: 700; font-size: 12px; text-decoration: none; }
 .mini.danger, .ghost.danger { color: #B4382B; }

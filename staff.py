@@ -54,6 +54,8 @@ SOURCE_LABEL = {"": "Online", "operator": "Operator", "waiter": "Waiter"}
 ACTIONS = {
     "accept": ({db.NEW}, db.ACCEPTED, MANAGERS),
     "receipt_ok": ({db.NEW, db.ACCEPTED}, None, CHECKERS),   # the transfer receipt is good: marks it paid
+    # the operator opened the receipt and says it's right (inside the receipt viewer); then APPROVE passes it on
+    "verify": ({db.NEW}, None, CHECKERS),
     "pass": ({db.NEW}, None, CHECKERS),   # a customer's cash order is real: the operator passes it to the cashier
     "reject": ({db.NEW, db.ACCEPTED}, db.REJECTED, CHECKERS),   # an operator only for a bad receipt
     "ready": ({db.ACCEPTED}, db.READY, (*MANAGERS, KITCHEN)),
@@ -319,6 +321,31 @@ class StaffMixin:
         no operator at all leaves it to the cashier.)"""
         return self.to_check(o) and bool(self.operators())
 
+    # ---- who has opened / verified which receipt (in memory: after a restart the operator verifies again) ----
+    @property
+    def _receipt_marks(self) -> dict[int, dict[int, str]]:
+        return self.__dict__.setdefault("_receipt_marks_d", {})
+
+    def receipt_mark(self, order_id: int, user_id: int) -> str:
+        """"" (not opened), "opened" (the receipt was shown to them) or "verified" (they tapped VERIFIED)."""
+        return self._receipt_marks.get(order_id, {}).get(user_id, "")
+
+    def _mark_receipt(self, order_id: int, user_id: int, mark: str) -> None:
+        marks = self._receipt_marks
+        if order_id not in marks and len(marks) >= 2000:
+            marks.pop(next(iter(marks)))   # the oldest: long since checked
+        if mark == "opened" and marks.get(order_id, {}).get(user_id) == "verified":
+            return
+        marks.setdefault(order_id, {})[user_id] = mark
+
+    def receipt_opened(self, order_id: int, user_id: int) -> None:
+        """The receipt was sent to this staff member's screen."""
+        self._mark_receipt(order_id, user_id, "opened")
+
+    def receipt_replaced(self, order_id: int) -> None:
+        """A new receipt on the order: whoever looked at the old one looks again."""
+        self._receipt_marks.pop(order_id, None)
+
     def staff_app_button(self, label: str = "📋 Open the staff app") -> Kb | None:
         if not self.cfg.webapp_url.startswith("https://"):
             return None
@@ -378,6 +405,17 @@ class StaffMixin:
         if action in ("assign", "take", "out", "confirm") and not o.is_delivery:
             raise ActionError("That's a pickup order." if not o.is_dinein else "That's a table order.")
         transfer = o.payment.startswith("transfer")
+        if action == "verify":
+            if not (transfer and not o.paid and o.receipt_file):
+                raise ActionError(f"{o.code} has no receipt to verify.")
+            if not self.receipt_mark(o.id, actor["id"]):
+                raise ActionError("Open the receipt first, check it, then tap VERIFIED.")
+            self._mark_receipt(o.id, actor["id"], "verified")
+            self._order_changed(None)   # their board shows it verified (boards are kept until something changes)
+            return o
+        if action == "receipt_ok" and role == OPERATOR and self.receipt_mark(o.id, actor["id"]) != "verified":
+            # the operator must look at the receipt before the cashier gets the order
+            raise ActionError("Verify the receipt first: open it, check it, and tap VERIFIED.")
         if action == "receipt_ok":
             if not transfer:
                 raise ActionError("This order isn't paid by transfer.")
@@ -999,7 +1037,10 @@ class StaffMixin:
         """One order for a screen. `ctx` (from board_context) lets an order that hasn't changed be built once:
         every staff screen asks for the same orders every few seconds."""
         if ctx is None:
-            return self._order_json(o, role, viewer, prices)
+            out = self._order_json(o, role, viewer, prices)
+            if role == OPERATOR and viewer is not None and out.get("has_receipt"):
+                out["verified"] = self.receipt_mark(o.id, viewer) == "verified"
+            return out
         key = (o.id, role, viewer if role == RIDER else None, prices)
         hit = self._oj_cache.get(key)
         if hit is not None and hit[0] is o and hit[1] == ctx:
@@ -1010,6 +1051,8 @@ class StaffMixin:
                 self._oj_cache.clear()
             self._oj_cache[key] = (o, ctx, dict(out))
         out["later"] = self.waiting_to_cook(o)   # (changes with the clock alone)
+        if role == OPERATOR and viewer is not None and out.get("has_receipt"):
+            out["verified"] = self.receipt_mark(o.id, viewer) == "verified"   # (theirs alone: not cached)
         return out
 
     @property

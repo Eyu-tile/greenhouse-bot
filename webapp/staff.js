@@ -463,8 +463,14 @@
     if (checking && o.to_pass) {   // a customer's cash order: is it real? (call them if it looks wrong)
       actions = '<button class="btn block sm" data-act="pass" data-id="' + o.id + '">' + S("PASS ON") + " <i>→</i></button>" +
         '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">' + S("Problem") + "</button>";
+    } else if (checking && o.has_receipt && role === "operator") {
+      // the operator opens the receipt and taps VERIFIED inside it; only then does APPROVE send it to the cashier
+      actions = (o.verified ? '<div class="rc-verified">✓ ' + S("Receipt verified") + "</div>" :
+        '<button class="btn block sm" data-receipt="' + o.id + '">🧾 ' + S("OPEN THE RECEIPT") + "</button>") +
+        '<button class="' + (o.verified ? "btn block sm" : "ghost dim") + '" data-act="receipt_ok" data-id="' + o.id + '">' + S("APPROVE") + " <i>✓</i></button>" +
+        '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">' + S("Problem") + "</button>";
     } else if (checking && o.has_receipt) {
-      actions = '<button class="btn block sm" data-act="receipt_ok" data-id="' + o.id + '">' + S(role === "operator" ? "APPROVE" : "RECEIPT OK") + " <i>✓</i></button>" +
+      actions = '<button class="btn block sm" data-act="receipt_ok" data-id="' + o.id + '">' + S("RECEIPT OK") + " <i>✓</i></button>" +
         '<button class="ghost danger" data-act="reject" data-id="' + o.id + '">' + S("Problem") + "</button>";
     } else if (checking && o.source === "operator" && role === "operator") {
       actions = '<button class="btn block sm" data-attach="' + o.id + '">📎 ' + S("ADD THE RECEIPT") + "</button>";
@@ -1407,6 +1413,10 @@
         const c = document.getElementById("gps-card"); if (c) c.scrollIntoView({ behavior: "smooth", block: "start" });
       });
       if (d.act === "reject") { const o = B.orders.find((x) => String(x.id) === String(d.id)); if (o) rejectSheet(o); return; }
+      if (d.act === "receipt_ok" && role === "operator") {
+        const o = B.orders.find((x) => String(x.id) === String(d.id));
+        if (o && !o.verified) { haptic("heavy"); toast("🧾 " + S("Verify the receipt first: open it and tap VERIFIED.")); return showReceipt(o.id); }
+      }
       if (d.confirm) return confirmThen(d.confirm, go);
       return go();
     }
@@ -1437,6 +1447,17 @@
       });
     }
     if (d.receipt) return showReceipt(Number(d.receipt));
+    if (d.verify) {   // inside the receipt viewer: the operator says the receipt is right
+      if (busy) return;
+      const id = Number(d.verify);
+      t.disabled = true; busy = true; actGen++;
+      try {
+        const r = await api("/api/staff/action", { id, action: "verify" });
+        actGen++; B = r.board; if (r.v != null) boardV = r.v; haptic("ok"); G.closeSheet();
+        toast("✓ " + S("Verified. Now tap APPROVE to send it to the cashier."));
+      } catch (err) { haptic("heavy"); toast(SE(err.message)); t.disabled = false; }
+      busy = false; lastSig = ""; paint(); return;
+    }
     if (t.hasAttribute("data-guide")) { guideOpen = true; lastSig = ""; paint(); return; }
     if (t.hasAttribute("data-openbot")) {
       const u = "https://t.me/" + ((G.menu() || {}).bot_username || "");
@@ -1657,9 +1678,10 @@
   });
 
   async function showReceipt(id) {
-    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">Receipt</h3><div class="empty">Loading…</div>');
+    G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">' + S("Receipt") + '</h3><div class="empty">' + S("Loading…") + "</div>");
     try {
-      let got = receipts.get(id);
+      // the operator's copy always comes from the server: opening it there is what lets them tap VERIFIED
+      let got = role === "operator" ? null : receipts.get(id);
       if (!got) {
         const blob = await G.fetchBlob("/api/staff/receipt", { id });
         got = { url: URL.createObjectURL(blob), type: blob.type };
@@ -1671,9 +1693,15 @@
       }
       const url = got.url;
       const o = B.orders.find((x) => x.id === id);
-      G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">Receipt · ' + esc(o ? o.code : "") + "</h3>" +
-        (got.type === "application/pdf" ? '<a class="btn" href="' + url + '" target="_blank">OPEN PDF</a>' : '<img class="receipt-img" src="' + url + '" alt="">') +
-        (o ? '<p class="hint">Check it shows <b>' + money(o.total) + "</b> sent to the right account before accepting.</p>" : ""));
+      const toVerify = role === "operator" && o && o.status === "new" && (o.payment || "").startsWith("transfer") && !o.paid;
+      G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">' + S("Receipt") + " · " + esc(o ? o.code : "") + "</h3>" +
+        (o ? '<p class="hint" style="margin:0 0 8px">' + S("Check it shows {amount} sent to the right account before accepting.", { amount: "<b>" + money(o.total) + "</b>" }) + "</p>" : "") +
+        (o && o.receipt_note ? '<p class="rc-note" style="margin:0 0 8px">' + esc(o.receipt_note) + "</p>" : "") +
+        (got.type === "application/pdf" ? '<a class="btn" href="' + url + '" target="_blank">' + S("OPEN PDF") + "</a>" : '<img class="receipt-img" src="' + url + '" alt="">') +
+        // pinned to the bottom of the sheet: in reach without scrolling past a long screenshot
+        (toVerify ? '<div class="rc-actions">' + (o.verified ? '<div class="rc-verified">✓ ' + S("Receipt verified") + "</div>" :
+          '<button class="btn block" data-verify="' + o.id + '">' + S("VERIFIED") + " <i>✓</i></button>") +
+          '<button class="ghost danger block" data-act="reject" data-id="' + o.id + '">' + S("Problem with the receipt") + "</button></div>" : ""));
     } catch (err) {
       G.setSheet('<div class="grab"></div><div class="empty">' + esc(err.message) + "</div>");
     }
