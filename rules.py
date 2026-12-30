@@ -431,7 +431,29 @@ def clean_sale(d: dict, menu: Menu, tz_hours: float, now: float | None = None) -
         raise ValueError("Those days are over already.")
     title = re.sub(r"\s+", " ", d.get("title") if isinstance(d.get("title"), str) else "").strip()[:40]
     return {"on": True, "kind": kind, "value": value, "scope": scope, "cats": cats if scope == "cats" else [],
-            "items": items if scope == "items" else [], "from": start, "to": end, "title": title}
+            "items": items if scope == "items" else [], "from": start, "to": end, "title": title,
+            # also off the take-away box / foil charge and the delivery fee (both on unless the owner unticks)
+            "pack": d.get("pack") is not False, "fee": d.get("fee") is not False}
+
+
+def sale_on_pack(sale: dict | None) -> bool:
+    """The discount also takes its share off each box / foil (a discount saved before the choice existed: yes)."""
+    return bool(sale) and sale.get("pack", True) is not False
+
+
+def sale_on_fee(sale: dict | None) -> bool:
+    return bool(sale) and sale.get("fee", True) is not False
+
+
+def sale_packaging(packaging: dict, sale: dict | None) -> dict:
+    """The box and foil prices with the discount, when it covers them."""
+    if not sale_on_pack(sale):
+        return packaging
+    out = dict(packaging)
+    for kind in ("box", "foil"):
+        if out.get(kind):
+            out[kind] = sale_price(sale, int(out[kind]))
+    return out
 
 
 def sale_price(sale: dict, price: int) -> int:
@@ -478,6 +500,8 @@ def apply_menu_edits(menu: Menu, edits: dict) -> Menu:
             e = items_edits.get(i.id) or {}
             if e.get("hidden"):
                 continue
+            if e.get("photo"):   # the owner's own photo of it, taken on their phone
+                i = replace(i, photo=str(e["photo"]))
             if e.get("price") and not i.variants:
                 i = replace(i, price=int(e["price"]))
             elif e.get("prices") and i.variants:

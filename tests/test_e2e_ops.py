@@ -366,3 +366,16 @@ async def test_a_dish_photo_from_the_phone(tmp_path):
         assert (await api.post("/api/staff/dish-photo", OWNER, file="data:image/jpeg;base64,aGVsbG8=")).status_code == 400
         assert (await api.post("/api/staff/dish-photo", ADMIN, file=pics.data_url(pics.photo()))).status_code == 403
         assert (await api.c.get("/app/dish/../../etc.jpg")).status_code == 404
+
+
+async def test_a_phone_photo_for_a_website_dish(tmp_path):
+    from tests import receipt_pics as pics
+    async with team_harness(tmp_path, webapp_url="https://gh.example/app") as h, SafeApi(h) as api:
+        await setup_team(h, api)
+        url = (await api.ok("/api/staff/dish-photo", OWNER, file=pics.data_url(pics.photo())))["url"]
+        edits = await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", photo=url)
+        x = next(i for i in edits["items"] if i["id"] == "burger-3")
+        assert x["photo"] == url and x["own_photo"] and bot_of(h).menu.item("burger-3").photo == url
+        edits = await api.ok("/api/staff/menu-edit", OWNER, item="burger-3", photo="")
+        assert bot_of(h).menu.item("burger-3").photo == bot_of(h).source.menu.item("burger-3").photo
+        assert not next(i for i in edits["items"] if i["id"] == "burger-3")["own_photo"]

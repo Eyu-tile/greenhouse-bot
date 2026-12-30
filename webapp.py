@@ -182,13 +182,17 @@ def menu_payload(bot) -> dict:
     rules = bot.rules
     d = rules["delivery"]
     info = bot.open_info()
+    sale = bot.live_sale()
+    base_fee = r.delivery_fee if d["base_fee"] is None else d["base_fee"]
+    pack = R.sale_packaging(rules["packaging"], sale)
     return {
         "open": info["open"],
         "open_info": info,
         "bot_username": _bot_username(bot),
         "announcement": bot.public_announcement(),
         "sale": bot.sale_info(),
-        "delivery": {"base_fee": r.delivery_fee if d["base_fee"] is None else d["base_fee"], "per_km": d["per_km"],
+        "delivery": {"base_fee": R.sale_price(sale, base_fee) if base_fee and R.sale_on_fee(sale) else base_fee,
+                     "was": base_fee if base_fee and R.sale_on_fee(sale) else None, "per_km": d["per_km"],
                      "free_km": d["free_km"], "max_km": d["max_km"]},
         "schedule": rules["schedule"] if rules["schedule"]["enabled"] else None,
         "hours": rules["hours"] if rules["hours"]["enabled"] else None,
@@ -197,7 +201,8 @@ def menu_payload(bot) -> dict:
         "loyalty": ({"every": rules["loyalty"]["every"], "reward": rules["loyalty"]["reward"]}
                     if rules["loyalty"]["enabled"] else None),
         # take-away packing: what each menu section goes in, and the price of each box / foil (cents)
-        "packaging": {"box": rules["packaging"]["box"], "foil": rules["packaging"]["foil"],
+        "packaging": {"box": pack["box"], "foil": pack["foil"],
+                      "was": ({"box": rules["packaging"]["box"], "foil": rules["packaging"]["foil"]} if pack is not rules["packaging"] else None),
                       "kinds": {c.id: R.pack_kind(rules["packaging"], c.id, c.name) for c in m.categories}},
         "restaurant": {
             "name": r.name, "tagline": r.tagline,
@@ -1347,6 +1352,14 @@ def routes(app) -> list:
                 e = edits["items"].setdefault(item_id, {})
                 if "hidden" in body:
                     e["hidden"] = bool(body["hidden"])
+                if "photo" in body:   # a photo of our own for a website dish ("" = the website's again)
+                    photo = str(body.get("photo") or "").strip()
+                    if photo and not photo.startswith("https://"):
+                        return JSONResponse({"error": "The photo must be an https:// link."}, 400)
+                    if photo:
+                        e["photo"] = photo[:500]
+                    else:
+                        e.pop("photo", None)
                 if "price" in body:
                     price = as_price(body["price"]) if body["price"] not in (None, "") else None
                     if item.variants:
@@ -1475,7 +1488,8 @@ def _menu_edits_json(bot, edits: dict) -> dict:
             items.append({"id": i.id, "name": i.name, "category": c.name, "price": i.from_price,
                           "variants": small + [{"id": v.id, "name": v.name, "price": v.price,
                                                 "new_price": (e.get("prices") or {}).get(v.id)} for v in i.variants],
-                          "new_price": e.get("price"), "hidden": bool(e.get("hidden")), "custom": False})
+                          "new_price": e.get("price"), "hidden": bool(e.get("hidden")), "custom": False,
+                          "photo": e.get("photo") or i.photo, "own_photo": bool(e.get("photo"))})
     for d in edits.get("custom") or []:
         items.append({"id": d["id"], "name": d["name"], "category": "Extra: " + (d.get("category") or "Specials"),
                       "price": d["price"], "variants": [], "new_price": None, "hidden": bool(d.get("hidden")),

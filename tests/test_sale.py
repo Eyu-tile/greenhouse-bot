@@ -92,3 +92,30 @@ async def test_a_pop_up_can_show_on_chosen_days(tmp_path):
         assert got["live"]["title"] == "Holiday week"
         r = await api.post("/api/staff/announcement", OWNER, save={**base, "from": day(3), "to": day(1)})
         assert r.status_code == 400
+
+
+async def test_the_discount_covers_box_foil_and_delivery_unless_the_owner_unticks_them(tmp_path):
+    async with team_harness(tmp_path) as h, SafeApi(h) as api:
+        await setup_team(h, api)
+        await api.ok("/api/staff/rules", OWNER, rules={"packaging": {"box": 10000, "foil": 5000},
+                                                       "delivery": {"base_fee": 5000}})
+        cart = {"pizza-0:l": 1, "burger-0": 1}
+        before = await api.ok("/api/quote", CUSTOMER, cart=cart, fulfillment="delivery")
+        assert before["fee"] == 5000 and before["fee_was"] is None
+        await api.ok("/api/staff/sale", OWNER, sale={"kind": "percent", "value": 10, "scope": "all", "from": day(0), "to": day(2)})
+        q = await api.ok("/api/quote", CUSTOMER, cart=cart, fulfillment="delivery")
+        assert q["fee"] == 4500 and q["fee_was"] == 5000
+        assert {x["kind"]: x["unit"] for x in q["pack"]} == {"box": 9000, "foil": 4500}
+        assert q["total"] == q["subtotal"] + 4500 + 9000 + 4500
+        menu = (await api.c.get("/api/menu")).json()
+        assert menu["delivery"]["base_fee"] == 4500 and menu["delivery"]["was"] == 5000
+        assert menu["packaging"]["box"] == 9000 and menu["packaging"]["was"] == {"box": 10000, "foil": 5000}
+        # the owner can leave them out
+        await api.ok("/api/staff/sale", OWNER, sale={"kind": "percent", "value": 10, "scope": "all", "from": day(0), "to": day(2),
+                                                     "pack": False, "fee": False})
+        q = await api.ok("/api/quote", CUSTOMER, cart=cart, fulfillment="delivery")
+        assert q["fee"] == 5000 and {x["kind"]: x["unit"] for x in q["pack"]} == {"box": 10000, "foil": 5000}
+        menu = (await api.c.get("/api/menu")).json()
+        assert menu["delivery"]["was"] is None and menu["packaging"]["was"] is None
+        # a discount saved before these choices existed covers them
+        assert R.sale_on_pack({"kind": "percent", "value": 5}) and R.sale_on_fee({"kind": "percent", "value": 5})

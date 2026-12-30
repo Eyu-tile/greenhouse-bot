@@ -332,6 +332,11 @@ class OpsMixin:
         """The owner's discount on the menu (dates, % or birr off, which dishes); {} when there's none."""
         return self._json_setting("sale", {})
 
+    def live_sale(self) -> dict | None:
+        """The discount, while it's on (None before its first day and after its last)."""
+        s = self.sale
+        return s if R.sale_live(s, time.time(), self.cfg.tz_offset_hours) else None
+
     def sale_info(self, staff: bool = False) -> dict | None:
         """The discount for the screens: customers see it only while it's on; the owner sees it before too."""
         s = self.sale
@@ -343,7 +348,7 @@ class OpsMixin:
             return None
         out = {"kind": s["kind"], "value": s["value"], "scope": s["scope"], "cats": s["cats"], "items": s["items"],
                "from": s["from"], "to": s["to"], "title": s.get("title", ""), "until": w[1], "starts": w[0],
-               "live": w[0] <= now < w[1]}
+               "live": w[0] <= now < w[1], "pack": R.sale_on_pack(s), "fee": R.sale_on_fee(s)}
         return out
 
     # ---- the pop-up announcement in the app (holiday offers, new dishes, news) ----
@@ -859,6 +864,10 @@ class OpsMixin:
             if pin and shop:
                 km = distance_km(shop, pin)
             fee, error = R.delivery_fee(r["delivery"], m.restaurant.delivery_fee, km, lang)
+        sale = self.live_sale()
+        fee_was = fee
+        if fee and R.sale_on_fee(sale):
+            fee = R.sale_price(sale, fee)   # the discount covers the delivery fee too
         discount, promo, promo_error = 0, "", ""
         code = R.clean_code(promo_code if isinstance(promo_code, str) else "")
         if code:
@@ -878,9 +887,10 @@ class OpsMixin:
             discount, promo = min(r["loyalty"]["reward"], subtotal + fee), "LOYALTY"
         discount = min(discount, subtotal + fee)
         # a box per pizza, foil per other dish; nothing for food eaten here at a table
-        pack = [] if fulfillment == db.DINEIN else R.packaging_lines(m, cart, r["packaging"])
+        pack = [] if fulfillment == db.DINEIN else R.packaging_lines(m, cart, R.sale_packaging(r["packaging"], sale))
         packaging = R.packaging_total(pack)
-        return {"subtotal": subtotal, "fee": fee, "km": round(km, 1) if km is not None else None,
+        return {"subtotal": subtotal, "fee": fee, "fee_was": fee_was if fee_was != fee else None,
+                "km": round(km, 1) if km is not None else None,
                 "pack": pack, "packaging": packaging,
                 "discount": discount, "promo": promo, "promo_error": promo_error,
                 "total": subtotal + fee + packaging - discount, "error": error, "loyalty": loyalty}

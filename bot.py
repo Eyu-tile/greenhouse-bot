@@ -223,7 +223,9 @@ class RestaurantBot(StaffMixin, OpsMixin):
     @property
     def base_delivery_fee(self) -> int:
         """The delivery fee before any distance extra, from the shop rules."""
-        return R.delivery_fee(self.rules["delivery"], self.menu.restaurant.delivery_fee, None)[0]
+        fee = R.delivery_fee(self.rules["delivery"], self.menu.restaurant.delivery_fee, None)[0]
+        sale = self.live_sale()
+        return R.sale_price(sale, fee) if fee and R.sale_on_fee(sale) else fee
 
     @property
     def pin_required(self) -> bool:

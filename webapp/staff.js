@@ -1015,8 +1015,8 @@
   function saleCard(owner) {
     if (!saleData) { api("/api/staff/sale", {}).then((r) => { saleData = r; lastSig = ""; paint(); }).catch(() => {}); return ""; }
     const s = saleData.sale;
-    if (!saleDraft) saleDraft = s ? { kind: s.kind, value: s.kind === "percent" ? String(s.value) : String(s.value / 100), scope: s.scope, cats: s.cats.slice(), items: s.items.slice(), from: s.from, to: s.to, title: s.title || "" } :
-      { kind: "percent", value: "", scope: "all", cats: [], items: [], from: dayStr(0), to: dayStr(6), title: "" };
+    if (!saleDraft) saleDraft = s ? { kind: s.kind, value: s.kind === "percent" ? String(s.value) : String(s.value / 100), scope: s.scope, cats: s.cats.slice(), items: s.items.slice(), from: s.from, to: s.to, title: s.title || "", pack: s.pack !== false, fee: s.fee !== false } :
+      { kind: "percent", value: "", scope: "all", cats: [], items: [], from: dayStr(0), to: dayStr(6), title: "", pack: true, fee: true };
     const D = saleDraft;
     const off = (x) => (x.kind === "percent" ? x.value + "%" : money(x.value)) + " off";
     const where = (x) => x.scope === "all" ? "the whole menu" : x.scope === "cats" ? x.cats.map((c) => { const k = saleData.categories.find((y) => y.id === c); return k ? k.name : c; }).join(", ") : x.items.length + " dish" + (x.items.length > 1 ? "es" : "");
@@ -1036,13 +1036,17 @@
       (D.scope === "cats" ? '<div class="chk-list">' + saleData.categories.map((c) => chk("cats", c.id, c.emoji + " " + c.name, D.cats.includes(c.id))).join("") + "</div>" : "") +
       (D.scope === "items" ? '<div class="chk-list">' + saleData.categories.map((c) => '<div class="chk-h">' + esc(c.emoji + " " + c.name) + "</div>" +
         saleData.items.filter((i) => i.category === c.id).map((i) => chk("items", i.id, i.name, D.items.includes(i.id))).join("")).join("") + "</div>" : "") +
+      '<div class="hint" style="margin-top:12px">Also off, by the same amount</div><div class="chk-list">' +
+        '<label class="chk"><input type="checkbox" id="sl-pack"' + (D.pack ? " checked" : "") + "> 📦 Take-away box and 🧻 foil</label>" +
+        '<label class="chk"><input type="checkbox" id="sl-fee"' + (D.fee ? " checked" : "") + "> 🛵 Delivery fee</label></div>" +
       '<div class="row-gap" style="margin-top:14px">' + (s ? '<button class="ghost" style="flex:1" data-saleoff>End it now</button>' : "") +
         '<button class="btn sm" style="flex:1.6" data-salesave>' + (s ? "SAVE CHANGES" : "PUT IT ON") + " <i>✓</i></button></div></div>";
   }
   function saleCollect() {
     const v = (id) => { const el = document.getElementById(id); return el ? el.value : null; };
     if (!saleDraft || v("sl-kind") === null) return saleDraft;
-    Object.assign(saleDraft, { kind: v("sl-kind"), value: v("sl-value"), from: v("sl-from"), to: v("sl-to"), title: v("sl-title") });
+    const on = (id) => { const el = document.getElementById(id); return el ? el.checked : true; };
+    Object.assign(saleDraft, { kind: v("sl-kind"), value: v("sl-value"), from: v("sl-from"), to: v("sl-to"), title: v("sl-title"), pack: on("sl-pack"), fee: on("sl-fee") });
     return saleDraft;
   }
 
@@ -1323,8 +1327,9 @@
     G.setSheet('<div class="grab"></div><h3 class="display" style="margin:4px 0 12px;font-size:18px">' + esc(x.name) + "</h3>" + '<div class="grid2">' + prices + "</div>" +
       '<p class="hint">Leave empty to use the website price.</p>' +
       '<button class="btn block" data-savedish="' + esc(id) + '">SAVE PRICE <i>✓</i></button>' +
-      (x.custom ? '<div class="nd-photo-row">' + (x.photo ? '<img class="nd-thumb" src="' + esc(x.photo) + '" alt="">' : '<div class="nd-thumb none">📷</div>') +
-        '<button class="mini" data-dishphoto="' + esc(id) + '">📷 ' + (x.photo ? "Change the photo" : "Add a photo") + "</button></div>" : "") +
+      '<div class="nd-photo-row">' + (x.photo ? '<img class="nd-thumb" src="' + esc(x.photo) + '" alt="">' : '<div class="nd-thumb none">📷</div>') +
+        '<button class="mini" data-dishphoto="' + esc(id) + '">📷 ' + (x.photo ? "Change the photo" : "Add a photo") + "</button>" +
+        (x.own_photo ? '<button class="mini" data-dishphotoreset="' + esc(id) + '">↩ Website photo</button>' : "") + "</div>" +
       '<div class="rj-btns"><button class="mini" data-hidedish="' + esc(id) + '">🙈 Hide from the menu</button>' + (x.custom ? '<button class="mini danger" data-deldish="' + esc(id) + '">Delete this dish</button>' : "") + "</div>");
   }
   function addDishSheet() {
@@ -1612,7 +1617,7 @@
     if (d.salescope) { saleCollect(); saleDraft.scope = d.salescope; lastSig = ""; paint(); return; }
     if (t.hasAttribute("data-salesave")) {
       const D = saleCollect();
-      const sale = { kind: D.kind, value: Number(String(D.value).replace(",", ".")), scope: D.scope, cats: D.cats, items: D.items, from: D.from, to: D.to, title: D.title };
+      const sale = { kind: D.kind, value: Number(String(D.value).replace(",", ".")), scope: D.scope, cats: D.cats, items: D.items, from: D.from, to: D.to, title: D.title, pack: D.pack, fee: D.fee };
       t.disabled = true;
       try { saleData = await api("/api/staff/sale", { sale }); saleDraft = null; toast(saleData.sale && saleData.sale.live ? "🔥 Discount on: customers see the new prices now" : "✅ Saved: it starts " + niceDay(sale.from)); haptic("ok"); }
       catch (err) { toast(SE(err.message)); t.disabled = false; return; }
@@ -1656,6 +1661,7 @@
       toast("📷 Photo ready");
     });
     if (d.dishphoto) return dishPhoto((url) => editDish({ item: d.dishphoto, photo: url }, "📷 Photo saved ✅"));
+    if (d.dishphotoreset) return editDish({ item: d.dishphotoreset, photo: "" }, "Back to the website photo");
     if (t.hasAttribute("data-savenew")) {
       const v = (id) => ($("#" + id) || {}).value || "";
       return editDish({ add: { name: v("nd-name"), price: v("nd-price"), category: v("nd-cat"), desc: v("nd-desc"), photo: v("nd-photo") } }, "Added ✅");

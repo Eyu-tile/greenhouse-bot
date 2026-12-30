@@ -125,7 +125,12 @@
   function total() { const q = fresh(); return q ? q.total : subtotal() + fee() + packTotal(); }
   function packRows(pack) {
     return (pack || []).map((x) => '<div class="sum"><span>' + (x.kind === "box" ? "📦 " : "🧻 ") + x.qty + " × " + T("pack_" + x.kind) +
-      ' <small class="muted">· ' + money(x.unit) + "</small></span><span>" + money(x.total) + "</span></div>").join("");
+      ' <small class="muted">· ' + (packWas(x) ? '<s class="was">' + money(packWas(x)) + "</s> " : "") + money(x.unit) + "</small></span><span>" + money(x.total) + "</span></div>").join("");
+  }
+  // the box / foil price before the discount (shown struck through while it's on)
+  function packWas(x) {
+    const w = M && M.packaging && M.packaging.was;
+    return w && w[x.kind] > x.unit ? w[x.kind] : 0;
   }
   function itemQty(id) { return lines().filter((l) => l.r.item.id === id).reduce((a, l) => a + l.qty, 0); }
   function add(key, n) {
@@ -972,6 +977,7 @@
     const pay = payments().find((p) => p.id === form.payment);
     return { lines: lines().map((l) => ({ name: l.r.name, qty: l.qty, total: l.r.price * l.qty })), subtotal: subtotal(), pack: packLines(),
       delivery: form.fulfillment === "delivery", dinein: form.fulfillment === "dinein", fee: fee(), km: q && q.km != null ? q.km : null, discount: discount(), total: total(),
+      fee_was: form.fulfillment !== "delivery" ? null : q ? q.fee_was : (M.delivery && M.delivery.was) || null,
       when: form.when || null, pay: pay ? pay.ic + " " + pay.t : "" };
   }
   // every dish, each box and foil, delivery, discount, the total, and how it's paid
@@ -981,7 +987,7 @@
     return "<h3>" + T("bill_h") + "</h3>" + (b.lines || []).map((l) => '<div class="sum"><span>' + l.qty + " × " + esc(l.name) + "</span><span>" + money(l.total) + "</span></div>").join("") +
       '<div class="sum sub"><span>' + T("subtotal") + "</span><span>" + money(sub) + "</span></div>" + packRows(b.pack) +
       (b.dinein ? "" : '<div class="sum"><span>' + (b.delivery ? T("delivery_l") : T("pickup_l")) + km + "</span>" +
-      (b.fee ? "<span>" + money(b.fee) + "</span>" : '<span class="free">' + T("free") + "</span>") + "</div>") +
+      (b.fee ? "<span>" + (b.fee_was && b.fee_was > b.fee ? '<s class="was">' + money(b.fee_was) + "</s> " : "") + money(b.fee) + "</span>" : '<span class="free">' + T("free") + "</span>") + "</div>") +
       (b.discount ? '<div class="sum disc"><span>' + T("discount") + "</span><span>−" + money(b.discount) + "</span></div>" : "") +
       (b.when ? '<div class="sum"><span>🕒 ' + T("sched_line", { when: whenText(b.when) }) + "</span><span></span></div>" : "") +
       '<div class="sum total"><span>' + T("total") + "</span><b>" + money(b.total) + "</b></div>" +
@@ -1040,7 +1046,7 @@
       who = '<div class="card"><h3>The caller</h3><input class="field" id="t-name" maxlength="60" placeholder="Name" value="' + esc(form.name || "") + '">' +
         '<input class="field" id="phone" inputmode="tel" style="margin-top:8px" placeholder="Phone number (needed)" value="' + esc(form.phone) + '"></div>' +
         '<div class="card"><h3>' + T("how_h") + '</h3><div class="seg" style="margin-top:0"><button data-ful="delivery" class="' + (f === "delivery" ? "on" : "") + '">' + T("delivery_opt") + "<small>" +
-        (delFee ? money(delFee) : T("free")) + '</small></button><button data-ful="pickup" class="' + (f === "pickup" ? "on" : "") + '">' + T("pickup_opt") + "<small>" + esc(M.restaurant.address || t("at_shop")) + "</small></button></div>" +
+        (delFee ? (M.delivery && M.delivery.was > delFee ? '<s class="was">' + money(M.delivery.was) + "</s> " : "") + money(delFee) : T("free")) + '</small></button><button data-ful="pickup" class="' + (f === "pickup" ? "on" : "") + '">' + T("pickup_opt") + "<small>" + esc(M.restaurant.address || t("at_shop")) + "</small></button></div>" +
         (f === "delivery" ? '<div class="take-where"><b>📍 Where it goes</b><small>Pin it on the map while the caller explains, and write the place as they tell it. The cashier and the rider see both.</small></div>' +
           pinCard() + '<textarea class="field" id="address" rows="3" style="margin-top:8px" placeholder="The place as the caller tells it (needed): area, street, landmarks, e.g. Ajip, behind the mosque, blue gate">' + esc(form.address) + "</textarea>" : "") + "</div>";
     }
