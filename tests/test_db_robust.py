@@ -61,7 +61,7 @@ def test_create_order_is_idempotent_per_key_and_keeps_items(store):
     a = store.create_order(s, "GH", 90000, 5000, "cash", False, order_key="k-1", items=ITEMS, promo="X")
     b = store.create_order(s, "GH", 90000, 5000, "cash", False, order_key="k-1", items=ITEMS)
     assert a.id == b.id and _count(store) == 1
-    assert a.code == f"#GH-{200 + a.id}"
+    assert a.code == f"#GH-{a.id}"
     assert a.items == ITEMS and a.order_key == "k-1" and a.promo == "X" and a.code_fails == 0
     assert len(a.drop_code) == 4 and a.total == 95000
     assert store.order_by_key(s.user_id, "k-1").id == a.id

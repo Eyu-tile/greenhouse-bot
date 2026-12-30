@@ -48,11 +48,11 @@ async def test_cash_order_from_the_app(tmp_path):
         r = await c.post("/api/order", json=body)
         assert r.status_code == 200, r.text
         res = r.json()
-        assert res["next"] == "done" and res["code"] == "#GH-201"
+        assert res["next"] == "done" and res["code"] == "#GH-1"
         # the customer gets the confirmation in the chat, the kitchen gets the order card
-        assert "#GH-201" in h.all_text()
+        assert "#GH-1" in h.all_text()
         kitchen = h.all_text(STAFF_CHAT)
-        assert "#GH-201" in kitchen and "NO ONIONS" in kitchen.upper() and "Merkato" in kitchen
+        assert "#GH-1" in kitchen and "NO ONIONS" in kitchen.upper() and "Merkato" in kitchen
         o = h.app.bot_data["restaurant_bot"].store.latest_order(CUSTOMER["id"])
         assert o.cart == {"burger-3": 1, "juice-0": 1, "pizza-0:l": 1} and o.phone == "0917000111"
         # address and phone are remembered for next time
@@ -74,7 +74,7 @@ async def test_transfer_order_waits_for_receipt(tmp_path):
         assert "0917000000" not in h.all_text() and not h.all_text(STAFF_CHAT)   # the app shows it, not the chat
         # a screenshot sent in the chat still completes it, for someone who does that anyway
         await h.send(photo=[{"file_id": "p1", "file_unique_id": "u1", "width": 10, "height": 10}])
-        assert "#GH-201" in h.all_text(STAFF_CHAT)
+        assert "#GH-1" in h.all_text(STAFF_CHAT)
 
 
 async def test_app_rejects_bad_orders(tmp_path):

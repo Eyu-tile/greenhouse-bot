@@ -181,7 +181,7 @@ def test_new_orders_get_the_same_numbers_after_a_reload(remote):
     ready(store)
     o2 = store.create_order(s, "GH", 500, 0, "cash", False)
     ready(store)
-    assert (o.code, o2.code) == ("#GH-204", "#GH-205") and dump(store.conn.local) == dump(remote)
+    assert (o.code, o2.code) == ("#GH-4", "#GH-5") and dump(store.conn.local) == dump(remote)
 
 
 def test_unknown_write_outcome_reloads_the_copy(remote):
@@ -280,7 +280,7 @@ def test_a_lost_answer_is_not_saved_twice(behind):
     o = store.create_order(s, "GH", 500, 0, "cash", False)
     ready(store, timeout=10)
     assert behind.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 1
-    assert dump(store.conn.local) == dump(behind) and o.code == "#GH-201"
+    assert dump(store.conn.local) == dump(behind) and o.code == "#GH-1"
 
 
 def test_a_change_turso_refuses_is_reported_and_the_rest_saved(behind):

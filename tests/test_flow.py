@@ -211,11 +211,11 @@ async def test_full_delivery_flow_with_drink_and_note(tmp_path):
         assert not any("telebirr" in x for x in labels)  # no account numbers filled in
 
         await h.press("Cash on delivery")
-        assert "Order <b>#GH-201</b> placed! Please pay ETB 1,440 on delivery" in h.all_text()
+        assert "Order <b>#GH-1</b> placed! Please pay ETB 1,440 on delivery" in h.all_text()
 
         # Kitchen card: note in red, phone, cash to collect
         card = h.last(STAFF_CHAT)
-        assert "Order #GH-201" in card.text
+        assert "Order #GH-1" in card.text
         assert "🔴🔴 <b>NO ONIONS</b> 🔴🔴" in card.text
         assert "2 × Special Cheese Burger" in card.text and "1 × Mango Juice" in card.text
         assert "CASH — collect ETB 1,440" in card.text and "+251917000111" in card.text
@@ -244,7 +244,7 @@ async def test_full_delivery_flow_with_drink_and_note(tmp_path):
         thanks = h.last()
         assert "Thank you! 💚" in thanks.text
         assert any(url.startswith("https://") for _, url in thanks.buttons())
-        assert "⭐⭐⭐⭐⭐ Abel T rated order #GH-201" in h.all_text(STAFF_CHAT)
+        assert "⭐⭐⭐⭐⭐ Abel T rated order #GH-1" in h.all_text(STAFF_CHAT)
 
         # Next order remembers the address and phone
         await h.say("1 water")
@@ -293,7 +293,7 @@ async def test_telebirr_transfer_with_receipt(tmp_path):
         assert "screenshot" in h.last().text
 
         await h.send(photo=[{"file_id": "rcpt", "file_unique_id": "rcpt", "width": 10, "height": 10}])
-        assert "Receipt received! Order <b>#GH-201</b>" in h.all_text()
+        assert "Receipt received! Order <b>#GH-1</b>" in h.all_text()
         card = h.last(STAFF_CHAT)
         assert "telebirr — ETB 1,100 · ⚠️ CHECK RECEIPT BELOW" in card.text
         copies = [s for s in h.fake.log if s.method == "copyMessage" and s.chat_id == STAFF_CHAT]

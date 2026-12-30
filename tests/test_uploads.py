@@ -54,7 +54,7 @@ async def test_receipt_uploaded_in_the_app_places_the_order(tmp_path):
         r = await c.post("/api/receipt", json={"initData": auth, "file": JPEG})
         assert r.status_code == 200, r.text
         res = r.json()
-        assert res["next"] == "done" and res["code"] == "#GH-201" and res["total"] == 118000
+        assert res["next"] == "done" and res["code"] == "#GH-1" and res["total"] == 118000
         bot = h.app.bot_data["restaurant_bot"]
         o = bot.store.latest_order(CUSTOMER["id"])
         # the receipt is kept in our database: nothing is posted in the customer's chat or the staff group
@@ -62,7 +62,7 @@ async def test_receipt_uploaded_in_the_app_places_the_order(tmp_path):
         assert bot.store.get_receipt(o.id) == ("photo", base64.b64decode(JPEG.split(",", 1)[1]))
         assert not [s for s in h.fake.log if s.method in ("sendPhoto", "sendDocument", "copyMessage")]
         assert "0917000000" not in h.all_text()                               # no payment instructions in the chat
-        assert "#GH-201" in h.all_text(STAFF_CHAT) and "ON THE ORDER BOARD" in h.all_text(STAFF_CHAT)
+        assert "#GH-1" in h.all_text(STAFF_CHAT) and "ON THE ORDER BOARD" in h.all_text(STAFF_CHAT)
         # the cashier opens it on the order board
         got = await c.post("/api/staff/receipt", json={"initData": sign_init_data(STAFF, TOKEN), "id": o.id})
         assert got.status_code == 200 and got.headers["content-type"] == "image/jpeg"
@@ -78,7 +78,7 @@ async def test_pdf_receipt_works_too(tmp_path):
         auth = sign_init_data(CUSTOMER, TOKEN)
         await _transfer_order(c, auth)
         r = await c.post("/api/receipt", json={"initData": auth, "file": PDF})
-        assert r.status_code == 200 and r.json()["code"] == "#GH-201", r.text
+        assert r.status_code == 200 and r.json()["code"] == "#GH-1", r.text
         bot = h.app.bot_data["restaurant_bot"]
         assert bot.store.get_receipt(bot.store.latest_order(CUSTOMER["id"]).id)[0] == "pdf"
 

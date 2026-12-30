@@ -675,7 +675,7 @@ class Store:
                 # one request: insert, number it from its own id, read it back
                 res = self.conn.transaction([
                     insert,
-                    ("UPDATE orders SET code = '#' || ? || '-' || (200 + id) WHERE id = last_insert_rowid()",
+                    ("UPDATE orders SET code = '#' || ? || '-' || id WHERE id = last_insert_rowid()",
                      (prefix,)),
                     ("SELECT * FROM orders WHERE id = last_insert_rowid()", ()),
                 ])
@@ -683,7 +683,7 @@ class Store:
             with self._atomic():
                 cur = self._q(insert[0] + (" RETURNING id" if self.pg else ""), insert[1])
                 order_id = cur.fetchone()["id"] if self.pg else cur.lastrowid
-                self._q("UPDATE orders SET code = ? WHERE id = ?", (f"#{prefix}-{200 + order_id}", order_id))
+                self._q("UPDATE orders SET code = ? WHERE id = ?", (f"#{prefix}-{order_id}", order_id))
             return self._order_changed(self.get_order(order_id))
         except Exception:
             # same key saved by a parallel request, or the reply got lost after the save: return that order
