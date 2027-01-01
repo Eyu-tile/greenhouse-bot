@@ -279,7 +279,7 @@ def order_lines(menu: Menu, cart_: dict[str, int], delivery: bool, quote: dict |
 
 
 def summary(menu: Menu, cart_: dict[str, int], notes: str, fulfillment_: str, address: str, phone: str,
-            card_available: bool, quote: dict | None = None) -> Screen:
+            card_available: bool, quote: dict | None = None, cash: bool = True) -> Screen:
     r = menu.restaurant
     delivery = fulfillment_ == "delivery"
     text = "🧾 <b>Order summary</b>\n\n" + order_lines(menu, cart_, delivery, quote)
@@ -293,7 +293,7 @@ def summary(menu: Menu, cart_: dict[str, int], notes: str, fulfillment_: str, ad
         text += f"\n🏃 Pickup at {escape(r.name)}, {escape(r.address)}"
     text += "\n\nHow would you like to pay?"
     rows = []
-    if r.cash:
+    if r.cash and cash:
         rows.append([Btn("💵 Cash on delivery" if delivery else "💵 Cash at pickup", callback_data="pay:cash")])
     accounts = r.active_transfer_accounts
     if accounts:

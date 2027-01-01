@@ -481,6 +481,9 @@
       actions = '<div class="kwait">' + S("Waiting for the customer to send the receipt") + "</div>";
     }
     if (role === "waiter" && o.status === "ready" && o.fulfillment === "dinein") actions = '<button class="btn block sm" data-act="done" data-id="' + o.id + '">' + S("SERVED") + " <i>✓</i></button>";
+    // the caller changed their mind: the operator cancels a phone order until the cashier sends it to the kitchen
+    if (role === "operator" && o.source === "operator" && o.status === "new")
+      actions += '<button class="ghost danger" data-act="cancel" data-id="' + o.id + '" data-confirm="' + esc(S("Cancel {code}? Only if the caller asked.", { code: o.code })) + '">✕ ' + S("Cancel order") + "</button>";
     const rider = o.rider_name ? "<div>🛵 " + esc(o.rider_name) + "</div>" : "";
     const who = o.fulfillment !== "dinein" || (o.customer && !/^Table /.test(o.customer)) ? "<div>👤 " + esc(o.customer || S("Customer")) + " " + phoneLink(o.phone) + "</div>" : "";
     const tracked = !checking && role === "operator";   // the operator's own phone orders: where each one is
@@ -961,7 +964,8 @@
         "<label>First km free" + num("delivery.free_km", d.free_km, "km") + "</label><label>Furthest we go" + num("delivery.max_km", d.max_km || "", "km") + "</label></div>" +
         '<p class="hint" style="margin:8px 0 0">Example: 3 km away = ' + money(exampleFee(d, 3)) + ". Leave “furthest” empty for no limit.</p></div>" +
       packCard(R.packaging, num, dis) +
-      '<div class="card"><h3>Fake orders</h3><div class="row-between"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div></div>" +
+      '<div class="card"><h3>Cash</h3><div class="row-between"><div><b>Customers can pay cash</b><div class="hint">' + (R.limits.cash_online ? "On: customers ordering in the app or chat can choose cash." : "Off: customers pay by telebirr or bank transfer. Phone orders can still be cash.") + "</div></div>" + tog("limits.cash_online", R.limits.cash_online) + "</div>" +
+      '<div class="row-between" style="margin-top:12px"><div><b>Verify the phone first</b><div class="hint">A customer\'s first cash order needs their Telegram phone number (one tap).</div></div>' + tog("limits.verify_cash", R.limits.verify_cash) + "</div></div>" +
       '<div class="card"><h3>Alarms</h3><div class="grid2"><label>Remind the cashier after' + num("alarms.new_min", R.alarms.new_min, "min") + "</label><label>Apologise to the customer after" + num("alarms.customer_min", R.alarms.customer_min, "min") + "</label>" +
         "<label>Ready, not sent out / no rider after" + num("alarms.norider_min", R.alarms.norider_min, "min") + "</label><label>Remind the operator after" + num("alarms.operator_min", R.alarms.operator_min, "min") + "</label></div></div>" +
       '<div class="card"><div class="row-between"><div><h3 style="margin:0">Order for later</h3><div class="hint">Customers pick a time; the kitchen gets a reminder.</div></div>' + tog("schedule.enabled", R.schedule.enabled) + "</div>" +

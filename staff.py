@@ -67,7 +67,8 @@ ACTIONS = {
     # a delivery: only its rider (with the customer's code); pickups and tables: the cashier, a waiter
     "done": ({db.READY, db.OUT_FOR_DELIVERY}, db.DELIVERED, (*MANAGERS, RIDER, WAITER)),
     "confirm": ({db.DELIVERED}, None, MANAGERS),   # the cashier confirms a delivery the rider marked delivered
-    "cancel": ({db.NEW}, db.CANCELLED, ("customer",)),
+    # the customer, or the operator for a phone order when the caller asks: only before the kitchen has it
+    "cancel": ({db.NEW}, db.CANCELLED, ("customer", OPERATOR)),
 }
 # the old staff-group button names
 # why an order was rejected: quick picks (translated for the customer) or the admin's own words
@@ -398,7 +399,11 @@ class StaffMixin:
         allowed_from, new_status, roles = ACTIONS[action]
         if role not in roles:
             raise ActionError("Your role can't do that.")
+        if action == "cancel" and role == OPERATOR and o.source != "operator":
+            raise ActionError("Operators cancel only phone orders. Ask the cashier.")
         if o.status not in allowed_from:
+            if action == "cancel" and role == OPERATOR:
+                raise ActionError(f"{o.code} is in the kitchen already: ask the cashier to stop it.")
             if action == "cancel":
                 raise ActionError(t(lang, "cant_cancel", phone=self.menu.restaurant.phone))
             raise ActionError(f"Order {o.code} is already {screens.STATUS_LABEL[o.status].lower()}.")
@@ -767,7 +772,8 @@ class StaffMixin:
 
     async def _tell_stop(self, ctx, o: Order, action: str, me: int | None) -> None:
         """A rejected or cancelled order: stop the kitchen and the rider; a paid one needs a refund."""
-        word = "rejected" if action == "reject" else "cancelled by the customer"
+        phone = o.source == "operator"
+        word = "rejected" if action == "reject" else "cancelled (the caller asked)" if phone else "cancelled by the customer"
         if o.accepted_at:
             await self._quietly(self.dm(ctx, self.ids_with_role(KITCHEN), f"❌ <b>{o.code}</b> was {word}. "
                                         "Stop cooking it.", skip=me), "kitchen stop")
@@ -775,7 +781,11 @@ class StaffMixin:
             await self._quietly(self.dm(ctx, [o.rider_id], f"❌ <b>{o.code}</b> was {word}. Don't pick it up.",
                                         skip=me), "rider stop")
         paid = o.paid or o.payment in ("card", "chapa")   # a transfer is paid only once its receipt was checked
-        if action == "cancel":
+        if action == "cancel" and phone:
+            await self.dm(ctx, self.ids_with_role(*MANAGERS),
+                          f"🚫 Phone order <b>{o.code}</b> ({self.menu.money(o.total)}) was cancelled by the operator: "
+                          "the caller asked." + (" ⚠️ It was paid: please refund." if paid else ""), skip=me)
+        elif action == "cancel":
             await self.dm(ctx, self.ids_with_role(*MANAGERS),
                           f"🚫 The customer cancelled <b>{o.code}</b> ({self.menu.money(o.total)})."
                           + (" ⚠️ They already paid: please refund." if paid else ""))

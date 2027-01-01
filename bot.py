@@ -622,7 +622,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         s.stage = "payment"
         self.store.save_session(s)
         await self.render(update, ctx, screens.summary(m, s.cart, s.notes, s.fulfillment, s.address, s.phone,
-                                                       self.card_available, q))
+                                                       self.card_available, q, cash=self.customer_cash))
 
     async def on_contact(self, update: Update, ctx: Ctx) -> None:
         if await self.on_application_message(update, ctx):
@@ -689,7 +689,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
             return await self.send(ctx, s.chat_id, "📱 " + escape(str(e)), kb)
         except ValueError as e:
             return await self.send(ctx, s.chat_id, escape(str(e)))
-        if method == "cash" and m.restaurant.cash:
+        if method == "cash" and self.customer_cash:
             return await self.finalize(update, ctx, s, payment="cash", paid=False)
         if method.startswith("tr:"):
             accounts = m.restaurant.active_transfer_accounts
@@ -1151,7 +1151,7 @@ class RestaurantBot(StaffMixin, OpsMixin):
         total = q["total"]
         ctx = self.ctx
 
-        if method == "cash" and m.restaurant.cash:
+        if method == "cash" and self.customer_cash:
             self._set_pending(s.user_id, None)
             order = await self.create_order_from(s, "cash", False, q, scheduled_for, order_key)
             s.reset_order()

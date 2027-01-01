@@ -249,3 +249,45 @@ async def test_the_owner_looks_at_each_jobs_screen(tmp_path):
         # only the owner can: anyone else gets their own screen
         assert (await api.ok("/api/staff/board", ADMIN, **{"as": "operator"}))["role"] == "admin"
         assert (await api.ok("/api/staff/board", OWNER, **{"as": "nobody"}))["role"] == "owner"
+
+
+async def test_the_operator_cancels_a_phone_order_until_the_kitchen_has_it(tmp_path):
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await crew(h, api)
+        store = h.app.bot_data["restaurant_bot"].store
+        o = store.get_order((await api.ok("/api/staff/order", OPER, **phone_order()))["order"]["id"])
+        await api.ok("/api/staff/action", OPER, id=o.id, action="cancel")
+        assert store.get_order(o.id).status == "cancelled"
+        await asyncio.sleep(0.05)
+        assert "was cancelled by the operator" in h.all_text(ADMIN["id"])
+        # once the cashier has sent it to the kitchen it's theirs to stop
+        o2 = store.get_order((await api.ok("/api/staff/order", OPER, **phone_order(order_key="k-2")))["order"]["id"])
+        await api.ok("/api/staff/action", ADMIN, id=o2.id, action="accept", eta=20)
+        r = await api.act(OPER, o2.id, "cancel")
+        assert r.status_code == 409 and "kitchen already" in r.json()["error"]
+        # an online customer's order isn't the operator's to cancel
+        await place_delivery(api)
+        c = store.latest_order(CUSTOMER["id"])
+        r = await api.act(OPER, c.id, "cancel")
+        assert r.status_code == 409 and "only phone orders" in r.json()["error"]
+        # nor can the cashier or kitchen use the customer's cancel
+        assert (await api.act(ADMIN, c.id, "cancel")).status_code == 409
+
+
+async def test_customers_pay_by_transfer_only_unless_the_owner_allows_cash(tmp_path):
+    async with team_harness(tmp_path, transfer=True, rules={"limits": {"verify_cash": False}}) as h, Api(h) as api:
+        await crew(h, api)
+        bot = h.app.bot_data["restaurant_bot"]
+        assert bot.rules["limits"]["cash_online"] is False                 # off unless the owner turns it on
+        menu = (await api.c.get("/api/menu")).json()
+        assert menu["payments"]["cash"] is False and [t["name"] for t in menu["payments"]["transfers"]] == ["telebirr"]
+        r = await api.post("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")
+        assert r.status_code == 400
+        # phone orders can still be cash: the caller pays the rider
+        o = (await api.ok("/api/staff/order", OPER, **phone_order()))["order"]
+        assert bot.store.get_order(o["id"]).payment == "cash"
+        assert (await api.ok("/api/staff/board", OPER))["cash"] is True
+        # the owner turns it on
+        await api.ok("/api/staff/rules", OWNER, rules={"limits": {"cash_online": True}})
+        assert (await api.c.get("/api/menu")).json()["payments"]["cash"] is True
+        await api.ok("/api/order", CUSTOMER, cart={"burger-3": 1}, fulfillment="pickup", payment="cash")

@@ -332,6 +332,12 @@ class OpsMixin:
         """The owner's discount on the menu (dates, % or birr off, which dishes); {} when there's none."""
         return self._json_setting("sale", {})
 
+    @property
+    def customer_cash(self) -> bool:
+        """Customers ordering themselves may pay cash: cash is on and the owner lets online orders use it.
+        (Orders the team takes on the phone or at a table follow the cash switch alone.)"""
+        return bool(self.menu.restaurant.cash and self.rules["limits"].get("cash_online"))
+
     def live_sale(self) -> dict | None:
         """The discount, while it's on (None before its first day and after its last)."""
         s = self.sale

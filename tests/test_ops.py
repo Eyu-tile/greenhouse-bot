@@ -191,7 +191,7 @@ async def test_cancel_from_the_chat(tmp_path):
 
 
 async def test_fake_order_rules(tmp_path):
-    async with team_harness(tmp_path, rules={"limits": {"max_open": 2, "verify_cash": True}}) as h, Api(h) as api:
+    async with team_harness(tmp_path, rules={"limits": {"max_open": 2, "verify_cash": True, "cash_online": True}}) as h, Api(h) as api:
         await setup_team(h, api)
         body = {"cart": {"burger-3": 1}, "fulfillment": "delivery", "address": "Hermata", "phone": "0917000111",
                 "payment": "cash"}
@@ -225,7 +225,7 @@ async def test_fake_order_rules(tmp_path):
 
 
 async def test_chat_cash_order_asks_for_the_phone_first(tmp_path):
-    async with Harness(tmp_path, rules={"limits": {"verify_cash": True, "max_open": 5}}) as h:
+    async with Harness(tmp_path, rules={"limits": {"verify_cash": True, "max_open": 5, "cash_online": True}}) as h:
         await h.say("1 chips")
         await h.press("Place order")
         await h.press("No thanks")

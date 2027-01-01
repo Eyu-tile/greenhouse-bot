@@ -29,7 +29,8 @@ TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "")
 TABLES = ("sessions", "orders", "support_links", "staff", "invites", "settings", "rider_locations", "applications",
           "cash_handovers", "payments", "replica_sync")
 # most flows test other things than the anti-fake-order rules, which have their own tests
-EASY_RULES = {"limits": {"verify_cash": False, "max_open": 20}}
+# tests place customer cash orders as a shortcut: the owner switch "customers can pay cash" is on here
+EASY_RULES = {"limits": {"verify_cash": False, "max_open": 20, "cash_online": True}}
 
 
 def fresh_test_database() -> str:

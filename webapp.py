@@ -220,7 +220,7 @@ def menu_payload(bot) -> dict:
             "skip": [slug(c) for c in r.upsell_skip_categories],
         },
         "payments": {
-            "cash": r.cash,
+            "cash": bot.customer_cash,   # the customer app (phone and table orders use the cash switch alone)
             "transfers": [{"index": n, "name": a["name"], "account": a["account"], "holder": a.get("holder", ""),
                            "kind": R.account_kind(a["name"])}
                           for n, a in enumerate(r.active_transfer_accounts)],

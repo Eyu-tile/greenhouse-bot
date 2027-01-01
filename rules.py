@@ -25,7 +25,8 @@ DEFAULT_RULES = {
     # base_fee None = the delivery_fee from restaurant.json
     "delivery": {"max_km": 0, "base_fee": None, "per_km": 0, "free_km": 0},
     "hours": {"enabled": False, "open": "08:00", "close": "22:00", "closed_days": []},  # 0 = Monday
-    "limits": {"verify_cash": True},
+    # cash_online: customers ordering themselves may pay cash (off: telebirr / bank only; phone orders still can)
+    "limits": {"verify_cash": True, "cash_online": False},
     # operator_min: an order the operator hasn't checked by then: a reminder to them (it stays theirs)
     "alarms": {"new_min": 3, "customer_min": 10, "norider_min": 3, "operator_min": 5},
     "loyalty": {"enabled": False, "every": 10, "reward": 10000},
@@ -100,7 +101,7 @@ def clean_rules(new: dict, current: dict) -> dict:
                 isinstance(k, str) and _CAT_ID.match(k) and v in PACK_KINDS for k, v in kinds.items()):
             raise ValueError("Packing: each menu section is a box, foil or nothing")
         out["packaging"]["kinds"] = dict(kinds)
-    for group, key in (("limits", "verify_cash"), ("hours", "enabled"), ("loyalty", "enabled"),
+    for group, key in (("limits", "verify_cash"), ("limits", "cash_online"), ("hours", "enabled"), ("loyalty", "enabled"),
                        ("schedule", "enabled")):
         if key in new.get(group, {}):
             out[group][key] = bool(new[group][key])
