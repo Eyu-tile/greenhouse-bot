@@ -105,17 +105,19 @@ async def test_the_discount_covers_box_foil_and_delivery_unless_the_owner_untick
         await api.ok("/api/staff/sale", OWNER, sale={"kind": "percent", "value": 10, "scope": "all", "from": day(0), "to": day(2)})
         q = await api.ok("/api/quote", CUSTOMER, cart=cart, fulfillment="delivery")
         assert q["fee"] == 4500 and q["fee_was"] == 5000
-        assert {x["kind"]: x["unit"] for x in q["pack"]} == {"box": 9000, "foil": 4500}
-        assert q["total"] == q["subtotal"] + 4500 + 9000 + 4500
+        # the box follows the menu's "Takeaway Box" (75, with 10% off: 68); foil has no dish: 50 less 10%
+        assert {x["kind"]: x["unit"] for x in q["pack"]} == {"box": 6800, "foil": 4500}
+        assert q["total"] == q["subtotal"] + 4500 + 6800 + 4500
         menu = (await api.c.get("/api/menu")).json()
         assert menu["delivery"]["base_fee"] == 4500 and menu["delivery"]["was"] == 5000
-        assert menu["packaging"]["box"] == 9000 and menu["packaging"]["was"] == {"box": 10000, "foil": 5000}
+        assert menu["packaging"]["box"] == 6800 and menu["packaging"]["was"] == {"box": 7500, "foil": 5000}
         # the owner can leave them out
         await api.ok("/api/staff/sale", OWNER, sale={"kind": "percent", "value": 10, "scope": "all", "from": day(0), "to": day(2),
                                                      "pack": False, "fee": False})
         q = await api.ok("/api/quote", CUSTOMER, cart=cart, fulfillment="delivery")
-        assert q["fee"] == 5000 and {x["kind"]: x["unit"] for x in q["pack"]} == {"box": 10000, "foil": 5000}
+        # (the box still costs what the menu shows for its "Takeaway Box", which the menu discount covers)
+        assert q["fee"] == 5000 and {x["kind"]: x["unit"] for x in q["pack"]} == {"box": 6800, "foil": 5000}
         menu = (await api.c.get("/api/menu")).json()
-        assert menu["delivery"]["was"] is None and menu["packaging"]["was"] is None
+        assert menu["delivery"]["was"] is None and menu["packaging"]["was"] == {"box": 7500, "foil": 5000}
         # a discount saved before these choices existed covers them
         assert R.sale_on_pack({"kind": "percent", "value": 5}) and R.sale_on_fee({"kind": "percent", "value": 5})

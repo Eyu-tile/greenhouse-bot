@@ -981,12 +981,22 @@
     const secs = shopRules.sections || [];
     return '<div class="card"><h3>Pizza box and foil</h3><p class="hint" style="margin:0 0 8px">Added to the bill for every item: 2 pizzas = 2 boxes. ' +
       "Set a price to 0 to stop charging it.</p>" +
-      '<div class="grid2"><label>Pizza box' + num("packaging.box", birr(P.box), "birr each") + "</label><label>Foil" + num("packaging.foil", birr(P.foil), "birr each") + "</label></div>" +
+      '<div class="grid2">' + ["box", "foil"].map((k) => {
+        const l = (shopRules.pack_linked || {})[k], label = k === "box" ? "Pizza box" : "Foil";
+        // sold on the menu too: one price, the menu's (changed in Menu ✏️)
+        // the price is the menu's; here only whether it's charged (the hidden field keeps the on/off for Save)
+        return l ? "<label>" + label + '<input type="hidden" id="packaging.' + k + '" value="' + (l.on ? birr(l.price) : "0") + '"><div class="pack-linked">' +
+          (l.on ? money(l.price) + " <small>= " + esc(l.name) + " on the menu</small>" : "<small>Not charged</small>") +
+          '<button class="mini" style="margin-top:6px" data-packon="' + k + '"' + dis + ">" + (l.on ? "Stop charging" : "Charge " + money(l.price)) + "</button></div></label>" :
+          "<label>" + label + num("packaging." + k, birr(P[k]), "birr each") + "</label>";
+      }).join("") + "</div>" +
       (secs.length ? '<div class="hint" style="margin-top:12px">Each menu section goes in</div><div class="list">' + secs.map((c) =>
         '<div class="li wrap"><span><b>' + esc(c.name) + '</b></span><span class="inv-row pack">' + ["box", "foil", "none"].map((k) =>
           '<button class="chip' + (c.kind === k ? " on" : "") + '" data-packkind="' + esc(c.id) + '" data-kind="' + k + '"' + dis + ">" + PACK_LABEL[k] + "</button>").join("") + "</span></div>").join("") + "</div>" : "") +
-      '<p class="hint" style="margin:8px 0 0">Example: 2 pizzas and 1 burger = ' + money(2 * P.box + P.foil) + " packing.</p></div>";
+      '<p class="hint" style="margin:8px 0 0">Example: 2 pizzas and 1 burger = ' + money(2 * packPrice("box", P) + packPrice("foil", P)) + " packing." +
+      (Object.keys(shopRules.pack_linked || {}).length ? " A box or foil sold on the menu costs the same on the bill: change its price in Menu." : "") + "</p></div>";
   }
+  function packPrice(k, P) { const l = (shopRules.pack_linked || {})[k]; return l ? (l.on ? l.price : 0) : P[k]; }
   // ---------------- managers: the pop-up in the customer app ----------------
   const ANN_LOOKS = [["holiday", "🎉", "Holiday"], ["hot", "🔥", "Offer"], ["new", "🍔", "New dish"], ["info", "📢", "News"]];
   // Sending the live pop-up to customers as a Telegram message (once a day at most)
@@ -1288,7 +1298,7 @@
     for (const k of ["new_min", "customer_min", "norider_min", "operator_min"]) R.alarms[k] = n("alarms." + k) || R.alarms[k];
     R.schedule.min_ahead = n("schedule.min_ahead") || 30; R.schedule.max_days = n("schedule.max_days") || 2;
     R.loyalty.every = n("loyalty.every") || 10; R.loyalty.reward = cents(val("loyalty.reward") || 0);
-    R.packaging.box = cents(val("packaging.box") || 0); R.packaging.foil = cents(val("packaging.foil") || 0);
+    for (const k of ["box", "foil"]) if (document.getElementById("packaging." + k)) R.packaging[k] = cents(val("packaging." + k) || 0);   // (a menu-linked one has no box here)
     R.packaging.kinds = Object.fromEntries((shopRules.sections || []).map((c) => [c.id, c.kind]));
     return R;
   }
@@ -1580,6 +1590,11 @@
       const [g, k] = d.rtoggle.split(".");
       const R = readRules(); R[g][k] = !R[g][k]; shopRules.rules = R;
       lastSig = ""; paint(); return;
+    }
+    if (d.packon) {   // a box / foil the menu sells: switch charging it on or off (Save keeps it)
+      const l = (shopRules.pack_linked || {})[d.packon]; if (!l) return;
+      const R = readRules(); l.on = !l.on; R.packaging[d.packon] = l.on ? l.price : 0;
+      shopRules.rules = R; lastSig = ""; paint(); haptic("light"); return;
     }
     if (d.packkind) {
       const R = readRules(); const c = (shopRules.sections || []).find((x) => x.id === d.packkind);

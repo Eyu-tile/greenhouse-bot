@@ -156,6 +156,40 @@ def packaging_lines(menu: Menu, cart: dict, pack: dict) -> list[dict]:
     return out
 
 
+_TAKEAWAY = re.compile(r"take[\s-]?away|to[\s-]go|packag|pizza box", re.I)
+
+
+def menu_pack_item(menu: Menu, kind: str) -> Item | None:
+    """The menu's own take-away box or foil (e.g. "Takeaway Box"): one price for it, on the menu and on the bill."""
+    word = re.compile(rf"\b{kind}\b", re.I)
+    for c in menu.categories:
+        for i in c.items:
+            if not i.variants and i.price and word.search(i.name) and _TAKEAWAY.search(i.name):
+                return i
+    return None
+
+
+def menu_packaging(menu: Menu, packaging: dict, sale: dict | None) -> tuple[dict, dict | None, dict]:
+    """(the packing rules with the prices to charge, the prices before a discount or None, the dish each follows).
+    A box or foil the menu sells follows the menu's price (with the discount the menu gives it); otherwise the
+    owner's own price, with the discount if it covers packing."""
+    out, was, linked = dict(packaging), {}, {}
+    own = sale_packaging(packaging, sale)
+    for kind in ("box", "foil"):
+        item = menu_pack_item(menu, kind)
+        if item:
+            on = bool(packaging.get(kind))   # the owner's price only says whether it's charged at all
+            linked[kind] = {"id": item.id, "name": item.name, "price": item.price, "on": on}
+            out[kind] = item.price if on else 0
+            if on and item.was and item.was > item.price:
+                was[kind] = item.was
+        else:
+            out[kind] = own.get(kind, 0)
+            if own.get(kind) != packaging.get(kind):
+                was[kind] = packaging.get(kind)
+    return out, ({**{k: out[k] for k in ("box", "foil")}, **was} if was else None), linked
+
+
 def packaging_total(lines: list | None) -> int:
     return sum(int(x.get("total") or 0) for x in lines or [])
 

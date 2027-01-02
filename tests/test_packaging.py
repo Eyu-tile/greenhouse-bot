@@ -10,7 +10,8 @@ from menu import load_menu_file, load_restaurant
 from tests.e2e_helpers import ADMIN, COOK, CUSTOMER, OWNER, bot_of, setup_team, team_harness
 from tests.test_staff import Api
 
-BOX, FOIL = 1500, 500      # ETB 15 a box, ETB 5 a foil (cents)
+# the test menu sells a "Takeaway Box" at ETB 75: a box on the bill costs what the menu says (foil has no dish here)
+BOX, FOIL = 7500, 500      # ETB 75 a box, ETB 5 a foil (cents)
 CART = {"pizza-0:l": 2, "burger-0": 1, "juice-0": 1, "extra-0:m": 1}
 
 
@@ -75,7 +76,7 @@ async def test_the_bill_shows_every_box_and_foil_and_the_total_adds_up(tmp_path)
         assert o.packaging == 2 * BOX + FOIL and o.total == o.subtotal + o.packaging
         # the customer's chat gets the whole bill
         bill = h.all_text(CUSTOMER["id"])
-        assert "Your bill" in bill and "2 × Pizza box (ETB 15) — ETB 30" in bill and "1 × Foil (ETB 5) — ETB 5" in bill
+        assert "Your bill" in bill and "2 × Pizza box (ETB 75) — ETB 150" in bill and "1 × Foil (ETB 5) — ETB 5" in bill
         assert f"Total — {b.menu.money(o.total)}" in bill
         # their tracking screen lists it too
         mine = (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]
@@ -88,7 +89,7 @@ async def test_the_bill_shows_every_box_and_foil_and_the_total_adds_up(tmp_path)
         assert all("pack" not in x and "total" not in x for x in kitchen["orders"])
         # and the sales sheet has its own column
         csv_text = b.csv_bytes(1).decode("utf-8-sig")
-        assert "packaging" in csv_text.splitlines()[0] and ",35.0," in csv_text
+        assert "packaging" in csv_text.splitlines()[0] and ",155.0," in csv_text
 
 
 async def test_no_price_set_means_no_packing_lines(tmp_path):
@@ -129,7 +130,7 @@ async def test_the_chat_transfer_message_has_the_whole_bill(tmp_path):
         q = b.session_quote(s)
         account = {"name": "telebirr", "account": "0917000000"}
         text = screens.transfer_instructions(b.menu, account, q["total"], "en", b.bill_of(s, q)).text
-        assert "Your bill" in text and "2 × Pizza box (ETB 15) — ETB 30" in text and "1 × Foil (ETB 5) — ETB 5" in text
+        assert "Your bill" in text and "2 × Pizza box (ETB 75) — ETB 150" in text and "1 × Foil (ETB 5) — ETB 5" in text
         assert f"Total — {b.menu.money(q['total'])}" in text
 
 
@@ -163,3 +164,23 @@ async def test_the_customer_sees_the_riders_number_once_one_takes_the_order(tmp_
         b.store.update_order_if(o.id, (o.status,), status="accepted", rider_id=rider["user_id"], rider_name="Abel")
         mine = (await api.ok("/api/my-orders", CUSTOMER))["orders"][0]
         assert mine["rider_name"] == "Abel" and mine["rider_phone"] == "+251911223344"
+
+
+async def test_a_box_the_menu_sells_costs_the_menu_price_on_the_bill(tmp_path):
+    """One box, one price: the "Takeaway Box" dish and the box added for each pizza cost the same, discount too."""
+    async with team_harness(tmp_path) as h, Api(h) as api:
+        await setup_team(h, api)
+        menu_box = bot_of(h).menu.item("extra-7")
+        assert menu_box.name == "Takeaway Box" and menu_box.price == 7500
+        res = await api.ok("/api/staff/rules", OWNER, rules={"packaging": {"box": 10000, "foil": 500}})
+        assert res["pack_linked"]["box"] == {"id": "extra-7", "name": "Takeaway Box", "price": 7500, "on": True}
+        q = await api.ok("/api/quote", CUSTOMER, cart={"pizza-0:l": 1}, fulfillment="pickup")
+        assert q["pack"] == [{"kind": "box", "qty": 1, "unit": 7500, "total": 7500}]    # not the 100 typed in Shop
+        # the owner changes the dish's price in Menu: the bill follows
+        await api.ok("/api/staff/menu-edit", OWNER, item="extra-7", price=80)
+        q = await api.ok("/api/quote", CUSTOMER, cart={"pizza-0:l": 1}, fulfillment="pickup")
+        assert q["pack"][0]["unit"] == 8000
+        assert (await api.c.get("/api/menu")).json()["packaging"]["box"] == 8000
+        # switched off: no box charged at all
+        await api.ok("/api/staff/rules", OWNER, rules={"packaging": {"box": 0}})
+        assert (await api.ok("/api/quote", CUSTOMER, cart={"pizza-0:l": 1}, fulfillment="pickup"))["pack"] == []

@@ -184,7 +184,7 @@ def menu_payload(bot) -> dict:
     info = bot.open_info()
     sale = bot.live_sale()
     base_fee = r.delivery_fee if d["base_fee"] is None else d["base_fee"]
-    pack = R.sale_packaging(rules["packaging"], sale)
+    pack, pack_was, _ = R.menu_packaging(m, rules["packaging"], sale)
     return {
         "open": info["open"],
         "open_info": info,
@@ -202,7 +202,7 @@ def menu_payload(bot) -> dict:
                     if rules["loyalty"]["enabled"] else None),
         # take-away packing: what each menu section goes in, and the price of each box / foil (cents)
         "packaging": {"box": pack["box"], "foil": pack["foil"],
-                      "was": ({"box": rules["packaging"]["box"], "foil": rules["packaging"]["foil"]} if pack is not rules["packaging"] else None),
+                      "was": pack_was,
                       "kinds": {c.id: R.pack_kind(rules["packaging"], c.id, c.name) for c in m.categories}},
         "restaurant": {
             "name": r.name, "tagline": r.tagline,
@@ -1126,6 +1126,7 @@ def routes(app) -> list:
                 return JSONResponse({"error": str(e) or "Check the rules."}, 400)
         pack = bot.rules["packaging"]
         return JSONResponse({"rules": bot.rules, "open_info": bot.open_info(),
+                             "pack_linked": R.menu_packaging(bot.menu, pack, None)[2],
                              "restaurant_fee": bot.menu.restaurant.delivery_fee,
                              "sections": [{"id": c.id, "name": c.name, "kind": R.pack_kind(pack, c.id, c.name)}
                                           for c in bot.menu.categories]})

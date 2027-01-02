@@ -893,7 +893,7 @@ class OpsMixin:
             discount, promo = min(r["loyalty"]["reward"], subtotal + fee), "LOYALTY"
         discount = min(discount, subtotal + fee)
         # a box per pizza, foil per other dish; nothing for food eaten here at a table
-        pack = [] if fulfillment == db.DINEIN else R.packaging_lines(m, cart, R.sale_packaging(r["packaging"], sale))
+        pack = [] if fulfillment == db.DINEIN else R.packaging_lines(m, cart, R.menu_packaging(m, r["packaging"], sale)[0])
         packaging = R.packaging_total(pack)
         return {"subtotal": subtotal, "fee": fee, "fee_was": fee_was if fee_was != fee else None,
                 "km": round(km, 1) if km is not None else None,
